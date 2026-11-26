@@ -1,0 +1,209 @@
+# Extending gx
+
+gx gives agents new abilities through **MCP servers**: small programs that offer the agent tools. A server you add to gx is handed to whichever agent you use (fx, OpenCode, …), so you write a tool once and every agent can use it.
+
+The built-in browser works the same way: gx runs its own MCP server, and that's how an agent opens pages, reads them and clicks around in the browser panel.
+
+> **Coming later:** extensions that add their own panel to gx, like the browser has, plus a manifest to install them with. For now an extension is an MCP server, and it shows its results in the conversation.
+
+## Contents
+
+- [Five-minute extension](#five-minute-extension)
+- [Adding servers to gx](#adding-servers-to-gx)
+- [Writing tools agents use well](#writing-tools-agents-use-well)
+- [Testing](#testing)
+- [The built-in browser tools](#the-built-in-browser-tools)
+- [Example: iOS Simulator](#example-ios-simulator)
+- [Using an agent to build extensions](#using-an-agent-to-build-extensions)
+- [Reference](#reference)
+
+## Five-minute extension
+
+1. Copy the template, a complete server with no dependencies:
+
+   ```bash
+   mkdir -p ~/gx-extensions/notes
+   cp skills/gx-extension/templates/server.py ~/gx-extensions/notes/server.py
+   ```
+
+2. Add a tool. A tool is a Python function with `@tool` on it:
+
+   ```python
+   import os  # at the top, with the other imports
+
+   @tool("Save a note for later.", {"text": ("string", "The note")}, required=["text"])
+   def save_note(text):
+       with open(os.path.expanduser("~/notes.txt"), "a") as f:
+           f.write(text + "\n")
+       return "Saved"
+   ```
+
+   Return a string for text, `image(png_bytes)` to show the agent a picture, or `raise ToolError("…")` to report a problem.
+
+3. Tell gx about it. Open **Settings (⌘,) → Tools → Edit servers…**, or edit `~/.gx/mcp.json` directly:
+
+   ```json
+   {
+     "mcpServers": {
+       "notes": {
+         "command": "python3",
+         "args": ["~/gx-extensions/notes/server.py"]
+       }
+     }
+   }
+   ```
+
+4. Start a new conversation (⌘N) and ask the agent to save a note. Agents pick up tools when a conversation starts, so a running conversation won't see new ones.
+
+## Adding servers to gx
+
+gx reads servers from two places:
+
+| File | Who it's for | Starts |
+| --- | --- | --- |
+| `~/.gx/mcp.json` | You, in every project | On |
+| `.mcp.json` in the project folder | Everyone working on that project | Off until you click **Allow** in settings |
+
+Project servers stay off until you allow them, because cloning a repository shouldn't be enough to run commands on your Mac.
+
+Both files use the `mcpServers` format Claude Desktop, Cursor and Claude Code use, so you can paste existing configs in as they are.
+
+```json
+{
+  "mcpServers": {
+    "local-tool": {
+      "command": "npx",
+      "args": ["-y", "some-mcp-server"],
+      "env": { "API_KEY": "${MY_API_KEY}" }
+    },
+    "remote-tool": {
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer ${TOKEN}" }
+    },
+    "paused": { "command": "python3", "args": ["x.py"], "disabled": true }
+  }
+}
+```
+
+- `${VAR}` takes the value of an environment variable, and `${VAR:-fallback}` gives a fallback if it isn't set. A leading `~/` means your home folder.
+- Settings has an **On/Off** switch for each server. Changes apply from the next conversation.
+- A server with a bad entry is skipped, and settings shows what's wrong.
+
+### Which agents support what
+
+| | Local (`command`) | Remote (`"type": "http"`) | Remote (`"type": "sse"`) |
+| --- | --- | --- | --- |
+| fx | Yes | Yes | No |
+| OpenCode | Yes | Yes | No |
+
+gx reads this from each agent when it starts. A server the current agent can't use is marked in red in settings and isn't passed to it.
+
+## Writing tools agents use well
+
+- **Describe when to use the tool, not just what it does.** The description is all the agent knows. "Take a screenshot of a running simulator" beats "screenshot".
+- **Give parameters plain names and a one-line description each.** Mark only what's truly needed as required.
+- **Return short, useful text.** Summarise, cut long output, and say how to get more (for example "call `x` with `page: 2`").
+- **Report failures as results.** `raise ToolError("No simulator is running. Call sim_boot first.")` tells the agent what to do next. A crash tells it nothing.
+- **Use `INSTRUCTIONS`** to explain how your tools fit together. Agents read it when they connect.
+- **Keep stdout for the protocol.** Write logs to stderr (`print(..., file=sys.stderr)`).
+
+### Things to know
+
+- **PATH.** When gx is opened from the Dock it uses your shell's `PATH`, so `npx`, `uvx` and `node` are found. If a command still isn't found, use its full path (`which npx`).
+- **Images.** Tools can return images. Whether the agent can look at them depends on the model, so check that your model can read images.
+- **Working folder.** The server starts in the agent's working folder, which is the project gx has open.
+- **Lifetime.** The agent starts the server for a conversation and stops it afterwards, so keep state in files if it has to last.
+
+## Testing
+
+You can talk to a server by hand before adding it. Each line in is one JSON-RPC message:
+
+```bash
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"word_count","arguments":{"text":"a b c"}}}' \
+  | python3 server.py
+```
+
+For a visual tester, the official MCP Inspector works with any server:
+
+```bash
+npx @modelcontextprotocol/inspector python3 server.py
+```
+
+Then add the server to gx, start a new conversation, and ask the agent to use the tool. With OpenCode, MCP tools show as an **Execute** step. Expand it to see the call.
+
+## The built-in browser tools
+
+gx's own server, `gx-browser`, lets the agent use the browser panel. You watch it happen as the agent works. It's on by default and can be turned off in **Settings → Tools**.
+
+| Tool | What it does |
+| --- | --- |
+| `browser_open` | Opens a URL (or `example.com`, `localhost:3000`) and waits for it to load |
+| `browser_read` | Returns the page's URL, title and visible text |
+| `browser_find` | Lists links, buttons, fields and other clickable things, each with a `[ref]` number, role, name and state. Covers shadow DOM and same-site frames, and groups controls inside an open dialog. `query` filters by name; `only_new` lists only what appeared since the last call (a menu that just opened) |
+| `browser_click` | Clicks an element by `ref` with the full pointer and mouse event sequence, then waits for any page load it started. Fails if the element is disabled or covered, unless `force: true` |
+| `browser_type` | Types into a field or rich-text editor by `ref`, or picks a `<select>` option by its text; `submit: true` presses Enter |
+| `browser_navigate` | `back`, `forward` or `reload` |
+| `browser_eval` | Runs a JavaScript expression in the page and returns the result |
+
+It's a good model for your own servers: a few small tools, short text results, and refs that let the agent point at things.
+
+A ref keeps naming the same element for as long as it stays on the page, so the agent doesn't need to list the page again before every action. Ref numbers are never reused, even after a navigation, so a ref from an old page fails with a clear error instead of hitting something else. If a framework re-renders an element, a ref still finds it when exactly one control has the same role and name.
+
+How it's wired: gx serves MCP over HTTP on `127.0.0.1`, on a random port. It answers only requests that carry a token gx creates at startup and gives to the agent, so other programs on your Mac can't drive your browser.
+
+## Example: iOS Simulator
+
+[`examples/ios-simulator/server.py`](../examples/ios-simulator/server.py) gives the agent the iOS Simulator. It's the template plus five tools on top of `xcrun simctl`:
+
+| Tool | Does |
+| --- | --- |
+| `sim_list` | Lists simulators and which are running |
+| `sim_boot` | Starts one and opens the Simulator app |
+| `sim_screenshot` | Returns the screen as an image |
+| `sim_open_url` | Opens a web page or deep link |
+| `sim_launch` | Launches an app by bundle ID |
+
+```json
+{ "mcpServers": { "ios-simulator": { "command": "python3", "args": ["/path/to/gx/examples/ios-simulator/server.py"] } } }
+```
+
+Tapping and typing on the simulator need an extra tool such as [idb](https://fbidb.io); add them as more `@tool` functions that call it. An Android version follows the same pattern with `adb`: `adb exec-out screencap -p` for screenshots, and `adb shell input tap X Y` and `adb shell input text …` for input.
+
+## Using an agent to build extensions
+
+[`skills/gx-extension/`](../skills/gx-extension/) is an agent skill: instructions plus the template, which a coding agent loads when you ask it to build a gx extension. It covers scaffolding the server, testing it over stdin and registering it with gx.
+
+To install it for Claude Code, copy the folder into your skills directory:
+
+```bash
+cp -R skills/gx-extension ~/.claude/skills/
+```
+
+Other agents that support the Agent Skills format (a folder with a `SKILL.md`) can use it too. Check your agent's docs for where it loads skills from.
+
+Then ask: *"Make a gx extension that converts currencies."*
+
+## Reference
+
+### Server entry
+
+| Field | For | Meaning |
+| --- | --- | --- |
+| `command` | Local | Program to run (`python3`, `npx`, a full path) |
+| `args` | Local | Its arguments |
+| `env` | Local | Extra environment variables |
+| `url` | Remote | The server's MCP endpoint |
+| `type` | Remote | `"http"` (default for `url`) or `"sse"` |
+| `headers` | Remote | Extra HTTP headers, for example `Authorization` |
+| `disabled` | Both | `true` to skip it without deleting it |
+
+### Files gx keeps
+
+| Path | Holds |
+| --- | --- |
+| `~/.gx/mcp.json` | Your servers |
+| `~/.gx/mcp-state.json` | Which servers you turned off, and which project servers you allowed |

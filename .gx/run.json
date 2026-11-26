@@ -1,0 +1,4 @@
+{
+  "command": "cargo run",
+  "label": "Run"
+}
