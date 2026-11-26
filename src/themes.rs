@@ -1,0 +1,437 @@
+//! The Theme section of Settings: the built-in looks, the presets, and a
+//! Custom theme whose background, text and accent the user picks with a
+//! colour square, a hue strip or a hex code.
+
+use std::{cell::Cell, rc::Rc};
+
+use gpui::{
+    canvas, div, linear_color_stop, linear_gradient, prelude::*, relative, AnyElement, Bounds, Context, ElementId,
+    MouseButton, MouseDownEvent, Pixels, Point,
+};
+
+use crate::{
+    editor::{Editor, PromptElement},
+    save_state,
+    theme::{self, from_hsv, px, rgb, rgba, to_hsv, Appearance, Palette},
+    Gx, ACCENT, BODY, FAINT, HOVER_BG, INK, MUTED,
+};
+
+const SLOTS: [&str; 3] = ["Background", "Text", "Accent"];
+const SQUARE_W: f32 = 268.;
+const SQUARE_H: f32 = 132.;
+
+#[derive(Default)]
+pub struct Picker {
+    /// Which colour of the custom theme is open for picking.
+    pub slot: Option<usize>,
+    /// Kept apart from the colour so the hue survives dragging to grey.
+    pub hsv: (f32, f32, f32),
+    pub hex: Editor,
+    pub editing_hex: bool,
+    /// 0 while dragging in the square, 1 on the hue strip.
+    pub drag: Option<usize>,
+    bounds: Rc<Cell<[Bounds<Pixels>; 2]>>,
+}
+
+impl Gx {
+    /// The custom theme, with a hex code still being typed shown live.
+    pub fn live_custom_theme(&self) -> Palette {
+        let mut p = self.custom_theme;
+        if let (true, true, Some(slot)) = (self.settings, self.picker.editing_hex, self.picker.slot) {
+            if let Some(c) = theme::parse_hex(&self.picker.hex.text) {
+                p.set(slot, c);
+            }
+        }
+        p
+    }
+
+    pub fn save_custom_theme(&self) {
+        save_state("theme_custom", &self.custom_theme.encode());
+        save_state("theme", "custom");
+    }
+
+    fn set_custom(&mut self, slot: usize, c: u32) {
+        self.custom_theme.set(slot, c);
+        self.appearance = Appearance::Custom;
+    }
+
+    fn open_slot(&mut self, slot: usize) {
+        if self.picker.slot == Some(slot) {
+            self.picker.slot = None;
+            self.picker.editing_hex = false;
+            return;
+        }
+        let c = self.custom_theme.get(slot);
+        self.picker.slot = Some(slot);
+        self.picker.hsv = to_hsv(c);
+        self.picker.hex.set_text(&format!("#{}", theme::hex(c)));
+        self.picker.editing_hex = false;
+    }
+
+    /// Enter in the hex field.
+    pub fn apply_hex(&mut self) {
+        let Some(slot) = self.picker.slot else { return };
+        match theme::parse_hex(&self.picker.hex.text) {
+            Some(c) => {
+                self.set_custom(slot, c);
+                self.picker.hsv = to_hsv(c);
+                self.save_custom_theme();
+            }
+            None => self.flash = Some("Use a hex colour like #1e88e5".into()),
+        }
+        self.picker.hex.set_text(&format!("#{}", theme::hex(self.custom_theme.get(slot))));
+        self.picker.editing_hex = false;
+    }
+
+    pub fn picker_drag_to(&mut self, pos: Point<Pixels>) {
+        let (Some(drag), Some(slot)) = (self.picker.drag, self.picker.slot) else { return };
+        let b = self.picker.bounds.get()[drag];
+        let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+        if w <= 0. || h <= 0. {
+            return;
+        }
+        let x = (f32::from(pos.x - b.origin.x) / w).clamp(0., 1.);
+        let y = (f32::from(pos.y - b.origin.y) / h).clamp(0., 1.);
+        if drag == 0 {
+            self.picker.hsv.1 = x;
+            self.picker.hsv.2 = 1. - y;
+        } else {
+            self.picker.hsv.0 = x.min(0.9999);
+        }
+        let (h, s, v) = self.picker.hsv;
+        let c = from_hsv(h, s, v);
+        self.set_custom(slot, c);
+        self.picker.hex.set_text(&format!("#{}", theme::hex(c)));
+        self.picker.editing_hex = false;
+    }
+
+    fn choose_look(&mut self, a: Appearance, cx: &mut Context<Self>) {
+        // The first visit to Custom starts from whatever is on screen now.
+        if a == Appearance::Custom && crate::load_state("theme_custom").is_none() {
+            if let Some(p) = theme::palette() {
+                self.custom_theme = p;
+            }
+            self.save_custom_theme();
+        }
+        if a != Appearance::Custom {
+            self.picker.slot = None;
+            self.picker.editing_hex = false;
+        }
+        self.set_appearance(a, cx);
+    }
+
+    pub fn render_theme_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut chips = div().flex().flex_wrap().gap_y_2();
+        for a in Appearance::all() {
+            chips = chips.child(self.chip(a, cx));
+        }
+        let mut col = div().flex().flex_col().gap_2().child(chips);
+        if self.appearance == Appearance::Custom {
+            let mut slots = div().flex().flex_col().gap_1().pt_1();
+            for i in 0..3 {
+                slots = slots.child(self.slot_row(i, cx));
+                if self.picker.slot == Some(i) {
+                    slots = slots.child(self.render_picker(cx));
+                }
+            }
+            col = col.child(slots);
+        }
+        col.into_any_element()
+    }
+
+    fn chip(&self, a: Appearance, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = a == self.appearance;
+        let (bg, accent) = match a {
+            Appearance::System | Appearance::Light => (0xffffff, 0x4a6cf7),
+            Appearance::Dark => (0x161618, 0x7b93ff),
+            Appearance::Preset(i) => (theme::PRESETS[i].palette.bg, theme::PRESETS[i].palette.accent),
+            Appearance::Custom => (self.custom_theme.bg, self.custom_theme.accent),
+        };
+        let face = div()
+            .size_full()
+            .rounded_full()
+            .border_1()
+            .border_color(rgba(0x0000001c))
+            .flex()
+            .items_center()
+            .justify_center()
+            .map(|d| {
+                if a == Appearance::System {
+                    // Half light, half dark.
+                    d.bg(linear_gradient(90., linear_color_stop(gpui::rgb(0xffffff), 0.5), linear_color_stop(gpui::rgb(0x161618), 0.5)))
+                } else {
+                    d.bg(gpui::rgb(bg))
+                }
+            })
+            .child(div().size(px(8.)).rounded_full().bg(gpui::rgb(accent)));
+        div()
+            .id(ElementId::Name(format!("look-{}", a.id()).into()))
+            .w(px(54.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .group("chip")
+            .child(
+                div()
+                    .size(px(30.))
+                    .p(px(2.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(if active { rgb(ACCENT) } else { gpui::transparent_black().into() })
+                    .group_hover("chip", |s| if active { s } else { s.border_color(rgba(0x00000020)) })
+                    .child(face),
+            )
+            .child(div().text_size(px(10.5)).text_color(rgb(if active { INK } else { MUTED })).child(a.label()))
+            .on_click(cx.listener(move |this, _, _, cx| this.choose_look(a, cx)))
+    }
+
+    fn slot_row(&self, i: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let color = self.live_custom_theme().get(i);
+        let open = self.picker.slot == Some(i);
+        let editing = open && self.picker.editing_hex;
+        let swatch = div()
+            .size(px(18.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgba(0x00000024))
+            .bg(gpui::rgb(color));
+        let hex: AnyElement = if editing {
+            div()
+                .w(px(86.))
+                .h(px(24.))
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(ACCENT))
+                .font_family("Menlo")
+                .text_size(px(11.5))
+                .line_height(relative(1.4))
+                .text_color(rgb(INK))
+                .child(PromptElement {
+                    view: cx.entity(),
+                    placeholder: "#rrggbb".into(),
+                    width: px(70.),
+                    caret_on: self.caret_on,
+                    caret: rgb(ACCENT).into(),
+                    selection: rgba(0x4a6cf733).into(),
+                    placeholder_color: rgb(0xc4c4c9).into(),
+                    pick: |g: &Gx| &g.picker.hex,
+                    pick_mut: |g: &mut Gx| &mut g.picker.hex,
+                    takes_input: self.palette.is_none(),
+                })
+                .into_any_element()
+        } else {
+            div()
+                .id(ElementId::Name(format!("hex-{i}").into()))
+                .w(px(86.))
+                .h(px(24.))
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded_md()
+                .font_family("Menlo")
+                .text_size(px(11.5))
+                .text_color(rgb(BODY))
+                .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(INK)))
+                .cursor(gpui::CursorStyle::IBeam)
+                .child(format!("#{}", theme::hex(color)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus);
+                        if this.picker.slot != Some(i) {
+                            this.open_slot(i);
+                        }
+                        this.bench.editing_message = false;
+                        this.bench.editing_code = false;
+                        this.browser.editing_address = false;
+                        this.picker.editing_hex = true;
+                        this.picker.hex.select_all();
+                        this.touch_caret();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id(ElementId::Name(format!("slot-{i}").into()))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w(px(124.))
+                    .px_1p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(open, |d| d.bg(rgb(HOVER_BG)))
+                    .hover(|s| s.bg(rgb(HOVER_BG)))
+                    .child(swatch)
+                    .child(div().text_color(rgb(if open { INK } else { BODY })).child(SLOTS[i]))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_slot(i);
+                        cx.notify();
+                    })),
+            )
+            .child(hex)
+    }
+
+    fn render_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (h, s, v) = self.picker.hsv;
+        let bounds = self.picker.bounds.clone();
+        let bounds2 = self.picker.bounds.clone();
+        let knob = |size: f32| {
+            div()
+                .absolute()
+                .size(px(size))
+                .rounded_full()
+                .border_2()
+                .border_color(gpui::white())
+                .shadow_md()
+        };
+        let square = div()
+            .id("picker-square")
+            .relative()
+            .w(px(SQUARE_W))
+            .h(px(SQUARE_H))
+            .rounded_lg()
+            .bg(gpui::rgb(from_hsv(h, 1., 1.)))
+            .cursor(gpui::CursorStyle::Crosshair)
+            .child(div().absolute().top_0().left_0().size_full().rounded_lg().bg(linear_gradient(
+                90.,
+                linear_color_stop(gpui::rgba(0xffffffff), 0.),
+                linear_color_stop(gpui::rgba(0xffffff00), 1.),
+            )))
+            .child(div().absolute().top_0().left_0().size_full().rounded_lg().bg(linear_gradient(
+                180.,
+                linear_color_stop(gpui::rgba(0x00000000), 0.),
+                linear_color_stop(gpui::rgba(0x000000ff), 1.),
+            )))
+            .child(
+                canvas(
+                    move |b, _, _| {
+                        let mut all = bounds.get();
+                        all[0] = b;
+                        bounds.set(all);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .child(
+                knob(14.)
+                    .left(px(s * SQUARE_W - 7.))
+                    .top(px((1. - v) * SQUARE_H - 7.))
+                    .bg(gpui::rgb(from_hsv(h, s, v))),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.picker.drag = Some(0);
+                    this.picker_drag_to(ev.position);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+        let mut strip = div().absolute().top_0().left_0().size_full().flex();
+        for k in 0..6 {
+            let (a, b) = (from_hsv(k as f32 / 6., 1., 1.), from_hsv((k + 1) as f32 / 6., 1., 1.));
+            strip = strip.child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .when(k == 0, |d| d.rounded_l_full())
+                    .when(k == 5, |d| d.rounded_r_full())
+                    .bg(linear_gradient(90., linear_color_stop(gpui::rgb(a), 0.), linear_color_stop(gpui::rgb(b), 1.))),
+            );
+        }
+        let hue = div()
+            .id("picker-hue")
+            .relative()
+            .w(px(SQUARE_W))
+            .h(px(12.))
+            .cursor_pointer()
+            .child(strip)
+            .child(
+                canvas(
+                    move |b, _, _| {
+                        let mut all = bounds2.get();
+                        all[1] = b;
+                        bounds2.set(all);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .child(knob(16.).left(px(h * SQUARE_W - 8.)).top(px(-2.)).bg(gpui::rgb(from_hsv(h, 1., 1.))))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.picker.drag = Some(1);
+                    this.picker_drag_to(ev.position);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+        // A few starting points per slot, so a good colour is one click away.
+        let slot = self.picker.slot.unwrap_or(0);
+        let picks: &[u32] = match slot {
+            0 => &[0xffffff, 0xf5efe3, 0xeef2f6, 0x0e1320, 0x161618, 0x111d17, 0x1c1828, 0x000000],
+            1 => &[0x1d1d1f, 0x3a3128, 0x1e2833, 0xf2f2f4, 0xd9e0ee, 0xe4e4e4, 0xd5e4d9, 0xffffff],
+            _ => &[0x4a6cf7, 0x2f74d0, 0xcf3f68, 0xc0612b, 0xf2a33a, 0x58cf94, 0x3ddc97, 0xb996ff],
+        };
+        let mut swatches = div().flex().gap_1p5();
+        for (j, &c) in picks.iter().enumerate() {
+            swatches = swatches.child(
+                div()
+                    .id(ElementId::Name(format!("pick-{slot}-{j}").into()))
+                    .size(px(18.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgba(0x00000024))
+                    .bg(gpui::rgb(c))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(rgb(ACCENT)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_custom(slot, c);
+                        this.picker.hsv = to_hsv(c);
+                        this.picker.hex.set_text(&format!("#{}", theme::hex(c)));
+                        this.picker.editing_hex = false;
+                        this.save_custom_theme();
+                        cx.notify();
+                    })),
+            );
+        }
+        crate::swing_in(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .p_3()
+                .my_1()
+                .rounded_lg()
+                .bg(rgba(0x0000000a))
+                .child(square)
+                .child(hue)
+                .child(swatches)
+                .child(div().text_size(px(10.5)).text_color(rgb(FAINT)).child("Drag to pick, or type a hex code. Saved as you go.")),
+            format!("picker-{slot}"),
+            6.,
+        )
+    }
+}

@@ -1,0 +1,3850 @@
+mod acp;
+mod browser;
+mod browser_mcp;
+mod compose;
+mod editor;
+mod file_icons;
+mod mcp;
+mod md;
+mod panels;
+mod run;
+mod shell;
+mod theme;
+mod terminal;
+mod themes;
+mod workbench;
+
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    ops::Range,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use gpui::{
+    actions, div, point, prelude::*, relative, size, svg, Animation, AnimationExt as _,
+    AnyElement, App, Application, AssetSource, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
+    EntityInputHandler, ExternalPaths, FocusHandle, FontStyle, FontWeight, HighlightStyle, InteractiveText, KeyBinding,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, SharedString,
+    StrikethroughStyle, StyledText, Task, TitlebarOptions, UTF16Selection, Window, WindowBounds,
+    WindowOptions,
+};
+use serde_json::{json, Value};
+
+use acp::{Acp, Agent, Incoming};
+use compose::{Attachment, Completion, Trigger};
+use editor::{Editor, EditorHost, PromptElement, Unit};
+use gpui::{linear_color_stop, linear_gradient};
+use theme::{px, rgb, rgba, Appearance};
+
+actions!(
+    gx,
+    [
+        Submit, Newline, Escape, NewConversation, OpenFolder,
+        Backspace, BackspaceWord, BackspaceLine, Delete, DeleteWord, DeleteLine,
+        Left, Right, SelectLeft, SelectRight, WordLeft, WordRight, SelectWordLeft, SelectWordRight,
+        LineStart, LineEnd, SelectLineStart, SelectLineEnd, DocStart, DocEnd, SelectDocStart, SelectDocEnd,
+        Up, Down, SelectUp, SelectDown, SelectAll, Copy, Cut, Paste, Undo, Redo, CharacterPalette,
+        Complete, CycleMode,
+        Quit, CloseWindow, ZoomIn, ZoomOut, ZoomReset, TogglePalette, OpenSettings, ExportConversation,
+        CycleAppearance, ToggleHistory, Minimize, ToggleBrowser, ToggleChanges, ToggleFiles, ToggleTerminal, SaveFile, Space,
+    ]
+);
+
+fn key_bindings() -> Vec<KeyBinding> {
+    let c = Some("Gx");
+    vec![
+        KeyBinding::new("enter", Submit, c),
+        KeyBinding::new("cmd-enter", Submit, c),
+        KeyBinding::new("cmd-s", SaveFile, None),
+        KeyBinding::new("shift-enter", Newline, c),
+        KeyBinding::new("alt-enter", Newline, c),
+        KeyBinding::new("escape", Escape, c),
+        KeyBinding::new("cmd-n", NewConversation, None),
+        KeyBinding::new("cmd-o", OpenFolder, None),
+        KeyBinding::new("backspace", Backspace, c),
+        KeyBinding::new("shift-backspace", Backspace, c),
+        KeyBinding::new("ctrl-h", Backspace, c),
+        KeyBinding::new("alt-backspace", BackspaceWord, c),
+        KeyBinding::new("cmd-backspace", BackspaceLine, c),
+        KeyBinding::new("delete", Delete, c),
+        KeyBinding::new("ctrl-d", Delete, c),
+        KeyBinding::new("alt-delete", DeleteWord, c),
+        KeyBinding::new("cmd-delete", DeleteLine, c),
+        KeyBinding::new("ctrl-k", DeleteLine, c),
+        KeyBinding::new("left", Left, c),
+        KeyBinding::new("right", Right, c),
+        KeyBinding::new("ctrl-b", Left, c),
+        KeyBinding::new("ctrl-f", Right, c),
+        KeyBinding::new("shift-left", SelectLeft, c),
+        KeyBinding::new("shift-right", SelectRight, c),
+        KeyBinding::new("alt-left", WordLeft, c),
+        KeyBinding::new("alt-right", WordRight, c),
+        KeyBinding::new("alt-shift-left", SelectWordLeft, c),
+        KeyBinding::new("alt-shift-right", SelectWordRight, c),
+        KeyBinding::new("cmd-left", LineStart, c),
+        KeyBinding::new("cmd-right", LineEnd, c),
+        KeyBinding::new("ctrl-a", LineStart, c),
+        KeyBinding::new("ctrl-e", LineEnd, c),
+        KeyBinding::new("home", LineStart, c),
+        KeyBinding::new("end", LineEnd, c),
+        KeyBinding::new("cmd-shift-left", SelectLineStart, c),
+        KeyBinding::new("cmd-shift-right", SelectLineEnd, c),
+        KeyBinding::new("shift-home", SelectLineStart, c),
+        KeyBinding::new("shift-end", SelectLineEnd, c),
+        KeyBinding::new("cmd-up", DocStart, c),
+        KeyBinding::new("cmd-down", DocEnd, c),
+        KeyBinding::new("cmd-shift-up", SelectDocStart, c),
+        KeyBinding::new("cmd-shift-down", SelectDocEnd, c),
+        KeyBinding::new("up", Up, c),
+        KeyBinding::new("down", Down, c),
+        KeyBinding::new("ctrl-p", Up, c),
+        KeyBinding::new("ctrl-n", Down, c),
+        KeyBinding::new("shift-up", SelectUp, c),
+        KeyBinding::new("shift-down", SelectDown, c),
+        KeyBinding::new("cmd-a", SelectAll, c),
+        KeyBinding::new("cmd-c", Copy, c),
+        KeyBinding::new("cmd-x", Cut, c),
+        KeyBinding::new("cmd-v", Paste, c),
+        KeyBinding::new("cmd-z", Undo, c),
+        KeyBinding::new("cmd-shift-z", Redo, c),
+        KeyBinding::new("ctrl-cmd-space", CharacterPalette, c),
+        KeyBinding::new("tab", Complete, c),
+        // A plain space is offered to every view before typing; claim it so
+        // the browser's web view doesn't take it for scrolling.
+        KeyBinding::new("space", Space, c),
+        KeyBinding::new("shift-space", Space, c),
+        KeyBinding::new("shift-tab", CycleMode, c),
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("cmd-+", ZoomIn, None),
+        KeyBinding::new("cmd-shift-=", ZoomIn, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("cmd-0", ZoomReset, None),
+        KeyBinding::new("cmd-k", TogglePalette, None),
+        KeyBinding::new("cmd-p", TogglePalette, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-shift-e", ExportConversation, None),
+        KeyBinding::new("cmd-shift-h", ToggleHistory, None),
+        KeyBinding::new("cmd-shift-b", ToggleBrowser, None),
+        KeyBinding::new("cmd-shift-g", ToggleChanges, None),
+        KeyBinding::new("cmd-shift-o", ToggleFiles, None),
+        KeyBinding::new("ctrl-`", ToggleTerminal, None),
+        KeyBinding::new("cmd-j", ToggleTerminal, None),
+    ]
+}
+
+// ---------- palette ----------
+const INK: u32 = 0x1d1d1f;
+const BODY: u32 = 0x3a3a3c;
+const MUTED: u32 = 0x8a8a8e;
+const FAINT: u32 = 0xc7c7cc;
+const ACCENT: u32 = 0x4a6cf7;
+const LIME: u32 = 0xe2f86b;
+const HOVER_BG: u32 = 0xf2f2f4;
+const DANGER: u32 = 0xc0392b;
+
+/// How the built-in browser server is recorded when you turn it off.
+const BUILTIN_BROWSER: &str = "builtin:gx-browser";
+
+const FADE: usize = 28;
+
+// ---------- model ----------
+
+enum Pending {
+    Init,
+    NewSession,
+    List,
+    Load,
+    Prompt,
+    SetModel,
+    SetMode,
+    Delete,
+}
+
+struct ToolCall {
+    id: String,
+    name: String,
+    raw: Value,
+    title: String,
+    status: String,
+    details: Vec<String>,
+}
+
+enum Item {
+    Text { id: Option<String>, text: String, shown: usize },
+    Thought { text: String },
+    Tool(ToolCall),
+    Diff { tool_id: String, path: String, old: String, new: String },
+    Ask { request_id: Value, title: String, options: Vec<AskOption>, chosen: Option<String> },
+    Notice(String),
+    Hint(String),
+    Plan(Vec<PlanEntry>),
+}
+
+struct PlanEntry {
+    content: String,
+    status: String,
+}
+
+struct AskOption {
+    id: String,
+    name: String,
+    kind: String,
+}
+
+struct Turn {
+    prompt: String,
+    attachments: Vec<Attachment>,
+    items: Vec<Item>,
+    running: bool,
+    expanded: Vec<usize>,
+    /// Why the agent stopped early (cancelled, ran out of tokens…), if it did.
+    stopped: Option<String>,
+}
+
+impl Turn {
+    fn new(prompt: String, running: bool) -> Self {
+        Self { prompt, attachments: Vec::new(), items: Vec::new(), running, expanded: Vec::new(), stopped: None }
+    }
+    fn toggle(&mut self, key: usize) {
+        if let Some(pos) = self.expanded.iter().position(|k| *k == key) {
+            self.expanded.remove(pos);
+        } else {
+            self.expanded.push(key);
+        }
+    }
+    fn is_expanded(&self, key: usize) -> bool {
+        self.expanded.contains(&key)
+    }
+}
+
+#[derive(Clone)]
+struct ModelOption {
+    value: String,
+    name: String,
+    group: Option<String>,
+}
+
+#[derive(Clone)]
+struct ModeOption {
+    value: String,
+    name: String,
+    description: String,
+}
+
+struct SessionRow {
+    id: String,
+    title: String,
+    cwd: String,
+    updated: Option<String>,
+}
+
+struct Quote {
+    turn: usize,
+    item: usize,
+    block: usize,
+    range: Range<usize>,
+    text: String,
+}
+
+enum Status {
+    NeedsFolder,
+    Starting,
+    Ready,
+    Failed(String),
+}
+
+struct Gx {
+    workspace: PathBuf,
+    /// What the title shows for this folder: "project" or "project › task".
+    place: String,
+    /// Whether this is the project or task in front; the others keep
+    /// working out of sight.
+    shown: bool,
+    /// Where this view's pane is in the window, in window pixels. Set by
+    /// the shell before each draw; empty means the whole window.
+    pane: Bounds<Pixels>,
+    /// Whether this pane has the keyboard, and whether there are others.
+    pane_focused: bool,
+    pane_multi: bool,
+    pane_zoomed: bool,
+    /// The window's size in window pixels, as of the last draw.
+    window_size: (f32, f32),
+    agent: Agent,
+    acp: Option<Acp>,
+    status: Status,
+    pending: HashMap<u64, Pending>,
+    session_id: Option<String>,
+    title: Option<String>,
+    turns: Vec<Turn>,
+    active: usize,
+    replaying: bool,
+    last_user_msg: Option<String>,
+
+    models: Vec<ModelOption>,
+    model: Option<String>,
+    model_menu: bool,
+    flash: Option<String>,
+    modes: Vec<ModeOption>,
+    mode: Option<String>,
+    /// The agent lists modes the older way (session/set_mode), not as a config option.
+    legacy_modes: bool,
+    mode_menu: bool,
+    can_read_images: bool,
+    commands: Vec<compose::Command>,
+    files: Option<Vec<String>>,
+    completion: Option<Completion>,
+    attachments: Vec<Attachment>,
+
+    appearance: Appearance,
+    /// The colours of the Custom theme, and its editor in Settings.
+    custom_theme: theme::Palette,
+    picker: themes::Picker,
+    zoom: f32,
+    notify: bool,
+    window_active: bool,
+    /// Context window use from the agent: (tokens used, window size).
+    context: Option<(u64, u64)>,
+    palette: Option<panels::Palette>,
+    query: Editor,
+    settings: bool,
+    confirm_delete: Option<String>,
+    /// Conversation names you've changed, by session id; kept in ~/.gx/titles.
+    titles: HashMap<String, String>,
+    /// Conversations deleted here that the agent can't delete itself.
+    hidden: Vec<String>,
+    can_delete_sessions: bool,
+    mcp_servers: Vec<mcp::Server>,
+    mcp_errors: Vec<String>,
+    mcp_state: mcp::State,
+    /// Which remote MCP transports the agent accepts (stdio always works).
+    mcp_http: bool,
+    mcp_sse: bool,
+    _subscriptions: Vec<gpui::Subscription>,
+    /// A notification to post once this batch of messages is handled.
+    pending_notice: Option<(String, String)>,
+    browser: browser::Browser,
+    /// The changes / files side panel.
+    bench: workbench::Workbench,
+    /// Width of the side panel (browser or workbench) once dragged, in points.
+    side_w: Option<f32>,
+    resizing_side: bool,
+    term: terminal::Terminal,
+    run: run::Runner,
+    /// The built-in MCP server that lets the agent use the browser.
+    browser_mcp: Option<browser_mcp::Server>,
+    /// When a link click just opened the browser, so the same click doesn't
+    /// also quote the sentence around it.
+    link_clicked: Option<Instant>,
+
+    sidebar: bool,
+    sessions: Vec<SessionRow>,
+    sessions_loading: bool,
+
+    quote: Option<Quote>,
+    minimap_hovered: bool,
+    /// Which turn's dash the pointer is on in the left rail.
+    minimap_hover: Option<usize>,
+    minimap_card_hovered: bool,
+    editor: Editor,
+    caret_on: bool,
+    caret_since: Instant,
+    /// Sent prompts, oldest first, kept across launches in ~/.gx/history.
+    history: Vec<String>,
+    /// While browsing history with ↑/↓: how far back, and the draft to return to.
+    history_pos: Option<usize>,
+    history_stash: String,
+    copied: Option<(String, Instant)>,
+    follow: bool,
+    scroll: ScrollHandle,
+    focus: FocusHandle,
+    _ticker: Task<()>,
+}
+
+impl Gx {
+    fn new(workspace: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        let ticker = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(16)).await;
+            if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                break;
+            }
+        });
+        let mut gx = Self {
+            place: shell::place_label(&workspace),
+            shown: true,
+            pane: Bounds::default(),
+            pane_focused: true,
+            pane_multi: false,
+            pane_zoomed: false,
+            window_size: (0., 0.),
+            workspace,
+            agent: std::env::var("GX_AGENT")
+                .ok()
+                .or_else(|| load_state("agent"))
+                .and_then(|id| Agent::from_id(&id))
+                .unwrap_or(Agent::Fx),
+            acp: None,
+            status: Status::Starting,
+            pending: HashMap::new(),
+            session_id: None,
+            title: None,
+            turns: Vec::new(),
+            active: 0,
+            replaying: false,
+            last_user_msg: None,
+            models: Vec::new(),
+            model: None,
+            model_menu: false,
+            flash: None,
+            modes: Vec::new(),
+            mode: None,
+            legacy_modes: false,
+            mode_menu: false,
+            can_read_images: false,
+            commands: Vec::new(),
+            files: None,
+            completion: None,
+            attachments: Vec::new(),
+            appearance: Appearance::from_id(&load_state("theme").unwrap_or_default()),
+            custom_theme: load_state("theme_custom").and_then(|s| theme::Palette::decode(&s)).unwrap_or(theme::DEFAULT_CUSTOM),
+            picker: Default::default(),
+            zoom: load_state("zoom").and_then(|z| z.parse().ok()).unwrap_or(1.0),
+            notify: load_state("notify").as_deref() != Some("off"),
+            window_active: true,
+            context: None,
+            palette: None,
+            query: Editor::default(),
+            settings: false,
+            confirm_delete: None,
+            titles: load_state("titles").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+            hidden: load_state("hidden").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+            can_delete_sessions: false,
+            mcp_servers: Vec::new(),
+            mcp_errors: Vec::new(),
+            mcp_state: mcp::State::load(),
+            mcp_http: false,
+            mcp_sse: false,
+            _subscriptions: Vec::new(),
+            pending_notice: None,
+            browser: browser::Browser::default(),
+            bench: workbench::Workbench::default(),
+            side_w: load_state("panel_width").and_then(|w| w.parse().ok()),
+            resizing_side: false,
+            term: terminal::Terminal::default(),
+            run: run::Runner::default(),
+            browser_mcp: browser_mcp::Server::start().ok(),
+            link_clicked: None,
+            sidebar: false,
+            sessions: Vec::new(),
+            sessions_loading: false,
+            quote: None,
+            minimap_hovered: false,
+            minimap_hover: None,
+            minimap_card_hovered: false,
+            editor: Editor::default(),
+            caret_on: true,
+            caret_since: Instant::now(),
+            history: load_state("history")
+                .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+                .unwrap_or_default(),
+            history_pos: None,
+            history_stash: String::new(),
+            copied: None,
+            follow: true,
+            scroll: ScrollHandle::new(),
+            focus,
+            _ticker: ticker,
+        };
+        gx._subscriptions = vec![
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.window_active = window.is_window_active();
+                cx.notify();
+            }),
+            cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+        ];
+        gx.connect();
+        gx
+    }
+
+    // ---------- fx connection ----------
+
+    fn connect(&mut self) {
+        self.acp = None;
+        self.pending.clear();
+        if !self.workspace.is_dir() || self.workspace == PathBuf::from("/") {
+            self.status = Status::NeedsFolder;
+            return;
+        }
+        self.status = Status::Starting;
+        self.models.clear();
+        self.model = None;
+        self.modes.clear();
+        self.mode = None;
+        self.legacy_modes = false;
+        self.commands.clear();
+        self.files = None;
+        self.completion = None;
+        self.context = None;
+        let agent = self.agent;
+        let Some(bin) = agent.find() else {
+            self.status = Status::Failed(format!("{} isn't installed. {}", agent.label(), agent.install_hint()));
+            return;
+        };
+        match Acp::spawn(&bin, &agent.args(), &self.workspace) {
+            Ok(acp) => {
+                self.acp = Some(acp);
+                self.request(
+                    "initialize",
+                    json!({
+                        "protocolVersion": 1,
+                        "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                        "clientInfo": {"name": "gx", "version": env!("CARGO_PKG_VERSION")}
+                    }),
+                    Pending::Init,
+                );
+            }
+            Err(e) => self.status = Status::Failed(format!("Couldn't start {}: {e}", agent.label())),
+        }
+    }
+
+    fn set_agent(&mut self, agent: Agent) {
+        self.model_menu = false;
+        if agent == self.agent {
+            return;
+        }
+        if self.busy() {
+            self.flash = Some(self.wait_message());
+            return;
+        }
+        self.agent = agent;
+        save_state("agent", agent.id());
+        self.turns.clear();
+        self.active = 0;
+        self.title = None;
+        self.session_id = None;
+        self.quote = None;
+        self.sessions.clear();
+        self.connect();
+    }
+
+    fn wait_message(&self) -> String {
+        format!("Wait for {} to finish first", self.agent.label())
+    }
+
+    fn request(&mut self, method: &str, params: Value, kind: Pending) {
+        if let Some(acp) = self.acp.as_mut() {
+            let id = acp.request(method, params);
+            self.pending.insert(id, kind);
+        }
+    }
+
+    fn choose_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    this.update(cx, |_, cx| {
+                        // Each project opens in its own view beside this one.
+                        cx.emit(shell::ShellEvent::OpenProject(path));
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// This view's pane: left, top, width and height in window pixels.
+    fn pane_rect(&self, window: &Window) -> (f32, f32, f32, f32) {
+        if f32::from(self.pane.size.width) > 0. {
+            let (o, sz) = (self.pane.origin, self.pane.size);
+            (f32::from(o.x), f32::from(o.y), f32::from(sz.width), f32::from(sz.height))
+        } else {
+            let vp = window.viewport_size();
+            (0., 0., f32::from(vp.width), f32::from(vp.height))
+        }
+    }
+
+    /// Switch this view to another folder, starting over there.
+    fn open_workspace(&mut self, path: PathBuf) {
+        self.workspace = path.canonicalize().unwrap_or(path);
+        self.reset_workbench();
+        save_workspace(&self.workspace);
+        self.turns.clear();
+        self.active = 0;
+        self.title = None;
+        self.session_id = None;
+        self.quote = None;
+        self.sessions.clear();
+        self.connect();
+    }
+
+    fn busy(&self) -> bool {
+        self.turns.last().is_some_and(|t| t.running) || self.replaying
+    }
+
+    /// The MCP servers that are on, in the agent's format. Remote ones are
+    /// left out when the agent can't speak their transport.
+    fn session_mcp_servers(&mut self) -> Vec<Value> {
+        self.reload_mcp();
+        let builtin = self
+            .browser_mcp
+            .as_ref()
+            .filter(|_| self.mcp_http && self.builtin_browser_on())
+            .map(browser_mcp::Server::to_acp);
+        builtin
+            .into_iter()
+            .chain(self.mcp_servers.clone().iter()
+            .filter(|s| self.mcp_state.is_on(s, &self.workspace))
+            .filter(|s| match &s.spec {
+                mcp::Spec::Stdio { .. } => true,
+                mcp::Spec::Http { sse: false, .. } => self.mcp_http,
+                mcp::Spec::Http { sse: true, .. } => self.mcp_sse,
+            })
+            .map(mcp::Server::to_acp))
+            .collect()
+    }
+
+    fn builtin_browser_on(&self) -> bool {
+        !self.mcp_state.disabled.iter().any(|d| d == BUILTIN_BROWSER)
+    }
+
+    fn reload_mcp(&mut self) {
+        let (servers, errors) = mcp::load(&self.workspace);
+        self.mcp_servers = servers;
+        self.mcp_errors = errors;
+    }
+
+    fn new_session(&mut self) {
+        let servers = self.session_mcp_servers();
+        self.request(
+            "session/new",
+            json!({"cwd": self.workspace.to_string_lossy(), "mcpServers": servers}),
+            Pending::NewSession,
+        );
+    }
+
+    fn start_new_conversation(&mut self) {
+        self.turns.clear();
+        self.active = 0;
+        self.title = None;
+        self.quote = None;
+        self.sidebar = false;
+        self.new_session();
+    }
+
+    fn refresh_sessions(&mut self) {
+        self.sessions_loading = true;
+        self.request("session/list", json!({}), Pending::List);
+    }
+
+    fn load_session(&mut self, id: String, cwd: String) {
+        if self.turns.last().is_some_and(|t| t.running) {
+            self.flash = Some(self.wait_message());
+            return;
+        }
+        self.turns.clear();
+        self.active = 0;
+        self.quote = None;
+        self.replaying = true;
+        self.last_user_msg = None;
+        self.session_id = Some(id.clone());
+        if !cwd.is_empty() {
+            self.workspace = PathBuf::from(&cwd);
+            self.reset_workbench();
+            save_workspace(&self.workspace);
+        }
+        self.title = self.sessions.iter().find(|s| s.id == id).map(|s| s.title.clone());
+        self.sidebar = false;
+        let servers = self.session_mcp_servers();
+        self.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": servers}), Pending::Load);
+    }
+
+    fn submit(&mut self) {
+        let text = self.editor.text.trim().to_string();
+        if text.is_empty() && self.attachments.is_empty() {
+            return;
+        }
+        if self.busy() {
+            self.flash = Some(self.wait_message());
+            return;
+        }
+        if !matches!(self.status, Status::Ready) || self.session_id.is_none() {
+            return;
+        }
+        let prompt = match self.quote.take() {
+            Some(q) => format!("About this part of your last reply: \"{}\"\n\n{}", q.text, text),
+            None => text.clone(),
+        };
+        if !self.can_read_images && self.attachments.iter().any(|a| matches!(a, Attachment::Image { .. })) {
+            self.flash = Some(format!("{} can't read images", self.agent.label()));
+            return;
+        }
+        self.editor.clear();
+        self.completion = None;
+        self.history_pos = None;
+        let attachments = std::mem::take(&mut self.attachments);
+        if !text.is_empty() && self.history.last() != Some(&text) {
+            self.history.push(text.clone());
+            let keep = self.history.len().saturating_sub(200);
+            self.history.drain(..keep);
+            save_state("history", &serde_json::to_string(&self.history).unwrap_or_default());
+        }
+        self.send(text, prompt, attachments);
+    }
+
+    /// Send the prompt again as a new turn. ACP sessions can't be rewound,
+    /// so the agent still sees the earlier attempt.
+    fn retry(&mut self, t: usize) {
+        if self.busy() {
+            self.flash = Some(self.wait_message());
+            return;
+        }
+        let Some(text) = self.turns.get(t).filter(|t| !t.prompt.is_empty() || !t.attachments.is_empty()).map(|t| t.prompt.clone()) else {
+            return;
+        };
+        if matches!(self.status, Status::Ready) {
+            let attachments = self.turns[t].attachments.clone();
+            self.send(text.clone(), text, attachments);
+        }
+    }
+
+    /// Put an earlier prompt back in the box to change and send again.
+    fn edit_prompt(&mut self, t: usize) {
+        let Some(text) = self.turns.get(t).map(|t| t.prompt.clone()) else { return };
+        self.attachments = self.turns[t].attachments.clone();
+        self.editor.set_text(&text);
+        self.editor.select_all();
+        self.quote = None;
+        self.active = self.turns.len().saturating_sub(1);
+        self.follow = true;
+        self.scroll.scroll_to_bottom();
+        self.touch_caret();
+    }
+
+    fn send(&mut self, text: String, prompt: String, attachments: Vec<Attachment>) {
+        let Some(session) = self.session_id.clone() else { return };
+        let mut blocks = Vec::new();
+        if !prompt.is_empty() {
+            blocks.push(json!({"type": "text", "text": prompt}));
+        }
+        let mentioned = compose::mentioned_files(&text, &self.workspace);
+        for a in attachments.iter().cloned().chain(mentioned.into_iter().map(|path| Attachment::File { path })) {
+            blocks.push(a.content_block(&self.workspace));
+        }
+        let mut turn = Turn::new(text, true);
+        turn.attachments = attachments;
+        self.turns.push(turn);
+        self.active = self.turns.len() - 1;
+        self.follow = true;
+        self.request("session/prompt", json!({"sessionId": session, "prompt": blocks}), Pending::Prompt);
+    }
+
+    /// Pick up where a stopped reply left off.
+    fn resume(&mut self) {
+        if self.busy() || !matches!(self.status, Status::Ready) {
+            return;
+        }
+        if let Some(t) = self.turns.last_mut() {
+            t.stopped = None;
+        }
+        self.send("Continue".into(), "Continue where you left off.".into(), Vec::new());
+    }
+
+    fn cancel(&mut self) {
+        if let (Some(acp), Some(session)) = (self.acp.as_mut(), self.session_id.clone()) {
+            if self.turns.last().is_some_and(|t| t.running) {
+                acp.notify("session/cancel", json!({"sessionId": session}));
+            }
+        }
+    }
+
+    fn set_model(&mut self, value: String) {
+        self.model_menu = false;
+        if self.busy() {
+            self.flash = Some(self.wait_message());
+            return;
+        }
+        let Some(session) = self.session_id.clone() else { return };
+        self.model = Some(value.clone());
+        self.request(
+            "session/set_config_option",
+            json!({"sessionId": session, "configId": "model", "value": value}),
+            Pending::SetModel,
+        );
+    }
+
+    fn set_mode(&mut self, value: String) {
+        self.mode_menu = false;
+        if self.busy() {
+            self.flash = Some(self.wait_message());
+            return;
+        }
+        let Some(session) = self.session_id.clone() else { return };
+        self.mode = Some(value.clone());
+        if self.legacy_modes {
+            self.request("session/set_mode", json!({"sessionId": session, "modeId": value}), Pending::SetMode);
+        } else {
+            self.request(
+                "session/set_config_option",
+                json!({"sessionId": session, "configId": "mode", "value": value}),
+                Pending::SetMode,
+            );
+        }
+    }
+
+    fn cycle_mode(&mut self) {
+        if self.modes.len() < 2 {
+            return;
+        }
+        let ix = self.modes.iter().position(|m| Some(&m.value) == self.mode.as_ref()).map_or(0, |i| (i + 1) % self.modes.len());
+        let next = self.modes[ix].value.clone();
+        self.set_mode(next);
+    }
+
+    fn mode_name(&self) -> Option<String> {
+        let m = self.mode.as_ref()?;
+        Some(self.modes.iter().find(|o| &o.value == m).map(|o| o.name.clone()).unwrap_or_else(|| m.clone()))
+    }
+
+    fn answer_permission(&mut self, turn: usize, item: usize, option: String) {
+        let Some(Item::Ask { request_id, chosen, .. }) = self.turns.get_mut(turn).and_then(|t| t.items.get_mut(item)) else {
+            return;
+        };
+        if chosen.is_some() {
+            return;
+        }
+        *chosen = Some(option.clone());
+        let id = request_id.clone();
+        if let Some(acp) = self.acp.as_mut() {
+            acp.respond(id, json!({"outcome": {"outcome": "selected", "optionId": option}}));
+        }
+    }
+
+    // ---------- incoming messages ----------
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        self.tick_workbench(cx);
+        self.tick_terminal(cx);
+        self.tick_run();
+        let mut changed = false;
+        let incoming = self.acp.as_ref().map(|a| a.drain()).unwrap_or_default();
+        for msg in incoming {
+            changed = true;
+            match msg {
+                Incoming::Message(v) => self.handle(v),
+                Incoming::Closed(why) => {
+                    self.acp = None;
+                    if !matches!(self.status, Status::Failed(_)) {
+                        self.status = Status::Failed(why);
+                    }
+                    if let Some(t) = self.turns.last_mut() {
+                        t.running = false;
+                    }
+                }
+            }
+        }
+        // Reveal streamed text smoothly instead of in network-sized bursts.
+        for turn in &mut self.turns {
+            for item in &mut turn.items {
+                if let Item::Text { text, shown, .. } = item {
+                    if *shown < text.len() {
+                        let backlog = text.len() - *shown;
+                        let mut next = *shown + (backlog / 8).clamp(2, 40);
+                        next = next.min(text.len());
+                        while !text.is_char_boundary(next) {
+                            next += 1;
+                        }
+                        *shown = next;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some((title, body)) = self.pending_notice.take() {
+            if self.notify && (!self.window_active || !self.shown) {
+                panels::post_notification(&title, &body);
+            }
+        }
+        if let Some(calls) = self.browser_mcp.as_ref().map(browser_mcp::Server::take_calls).filter(|c| !c.is_empty()) {
+            let (run_calls, calls): (Vec<_>, Vec<_>) = calls.into_iter().partition(|c| c.tool.starts_with("run_"));
+            for call in run_calls {
+                self.handle_run_call(call);
+                changed = true;
+            }
+            let (term_calls, browser_calls): (Vec<_>, Vec<_>) = calls.into_iter().partition(|c| c.tool.starts_with("terminal_"));
+            for call in term_calls {
+                self.handle_terminal_call(call);
+                changed = true;
+            }
+            if !browser_calls.is_empty() {
+                self.browser.enqueue(browser_calls);
+            }
+        }
+        let mut redraw = changed | self.browser.drain() | self.browser.service();
+        let blink = (self.caret_since.elapsed().as_millis() / 530) % 2 == 0;
+        if blink != self.caret_on {
+            self.caret_on = blink;
+            redraw = true;
+        }
+        if self.copied.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_millis(1500)) {
+            self.copied = None;
+            redraw = true;
+        }
+        if changed && self.follow && self.active + 1 == self.turns.len() {
+            self.scroll.scroll_to_bottom();
+        }
+        if redraw {
+            cx.notify();
+        }
+    }
+
+    fn handle(&mut self, v: Value) {
+        let method = v.get("method").and_then(Value::as_str).map(str::to_string);
+        let id = v.get("id").cloned();
+        match (method, id) {
+            (Some(method), Some(id)) => self.handle_request(&method, id, &v["params"]),
+            (Some(method), None) => {
+                if method == "session/update" {
+                    self.handle_update(&v["params"]["update"]);
+                }
+            }
+            (None, Some(id)) => self.handle_response(id.as_u64().unwrap_or(0), &v),
+            _ => {}
+        }
+    }
+
+    fn handle_response(&mut self, id: u64, v: &Value) {
+        let Some(kind) = self.pending.remove(&id) else { return };
+        let error = v.get("error").map(|e| e["message"].as_str().unwrap_or("The agent returned an error").to_string());
+        let result = &v["result"];
+        match kind {
+            Pending::Init => match error {
+                Some(e) => self.status = Status::Failed(e),
+                None => {
+                    self.can_read_images =
+                        result["agentCapabilities"]["promptCapabilities"]["image"].as_bool().unwrap_or(false);
+                    self.can_delete_sessions = result["agentCapabilities"]["sessionCapabilities"].get("delete").is_some();
+                    let mcp = &result["agentCapabilities"]["mcpCapabilities"];
+                    self.mcp_http = mcp["http"].as_bool().unwrap_or(false);
+                    self.mcp_sse = mcp["sse"].as_bool().unwrap_or(false);
+                    self.new_session();
+                }
+            },
+            Pending::NewSession => match error {
+                Some(e) => self.status = Status::Failed(e),
+                None => {
+                    self.session_id = result["sessionId"].as_str().map(str::to_string);
+                    self.read_config(result);
+                    self.status = Status::Ready;
+                    // Test hooks: GX_PROMPT sends a prompt at startup,
+                    // GX_SHOW=models|sidebar|settings opens a panel.
+                    // GX_ATTACH=path attaches a file first, as a paste would.
+                    if let Ok(p) = std::env::var("GX_ATTACH") {
+                        // SAFETY: as above.
+                        unsafe { std::env::remove_var("GX_ATTACH") };
+                        self.add_attachments(&[PathBuf::from(p)]);
+                    }
+                    if let Some(p) = std::env::var("GX_PROMPT").ok().filter(|_| self.turns.is_empty()) {
+                        // SAFETY: single-threaded at this point; clears the hook so it fires once.
+                        unsafe { std::env::remove_var("GX_PROMPT") };
+                        self.editor.set_text(&p);
+                        self.submit();
+                    }
+                    match std::env::var("GX_SHOW").as_deref() {
+                        Ok("models") => self.model_menu = true,
+                        Ok("sidebar") => {
+                            self.sidebar = true;
+                            self.refresh_sessions();
+                        }
+                        // Only in the split's second pane, so it shows off-centre if it's wrong.
+                        Ok("settings") if self.pane_multi && f32::from(self.pane.origin.x) > 0. => self.open_settings(),
+                        _ => {}
+                    }
+                }
+            },
+            Pending::List => {
+                self.sessions_loading = false;
+                self.sessions = result["sessions"]
+                    .as_array()
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(|s| {
+                                Some(SessionRow {
+                                    id: s["sessionId"].as_str()?.to_string(),
+                                    title: s["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("Untitled").to_string(),
+                                    cwd: s["cwd"].as_str().unwrap_or_default().to_string(),
+                                    updated: s["updatedAt"].as_str().map(str::to_string),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.sessions.retain(|s| !self.hidden.contains(&s.id));
+                for s in &mut self.sessions {
+                    if let Some(t) = self.titles.get(&s.id) {
+                        s.title = t.clone();
+                    }
+                }
+                self.sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
+            }
+            Pending::Load => {
+                self.replaying = false;
+                for t in &mut self.turns {
+                    t.running = false;
+                }
+                self.active = self.turns.len().saturating_sub(1);
+                match error {
+                    Some(e) => self.flash = Some(e),
+                    None => {
+                        self.read_config(result);
+                        self.status = Status::Ready;
+                    }
+                }
+            }
+            Pending::Prompt => {
+                if let Some(t) = self.turns.last_mut() {
+                    t.running = false;
+                    if let Some(e) = error {
+                        t.items.push(Item::Notice(e));
+                    } else {
+                        if result["stopReason"].as_str() == Some("end_turn") {
+                            let reply = t.items.iter().rev().find_map(|i| if let Item::Text { text, .. } = i { Some(text.clone()) } else { None });
+                            let body = reply.map(|r| clip(r.lines().find(|l| !l.trim().is_empty()).unwrap_or_default(), 120));
+                            self.pending_notice = Some(("Done".into(), body.unwrap_or_else(|| "Finished".into())));
+                        }
+                        t.stopped = match result["stopReason"].as_str() {
+                            Some("cancelled") => Some("Stopped".into()),
+                            Some("max_tokens") => Some("Reply hit the length limit".into()),
+                            Some("max_turn_requests") => Some("Paused after many steps".into()),
+                            Some("refusal") => Some("The agent declined".into()),
+                            _ => None,
+                        };
+                    }
+                }
+            }
+            Pending::Delete => {
+                if let Some(e) = error {
+                    self.flash = Some(format!("Couldn't delete: {e}"));
+                    self.refresh_sessions();
+                }
+            }
+            Pending::SetModel | Pending::SetMode => match error {
+                Some(e) => self.flash = Some(e),
+                None => self.read_config(result),
+            },
+        }
+    }
+
+    fn read_config(&mut self, result: &Value) {
+        // Older agents list modes separately from config options.
+        if let Some(modes) = result["modes"]["availableModes"].as_array() {
+            if self.modes.is_empty() || self.legacy_modes {
+                self.legacy_modes = true;
+                self.modes = modes
+                    .iter()
+                    .filter_map(|m| {
+                        Some(ModeOption {
+                            value: m["id"].as_str()?.to_string(),
+                            name: m["name"].as_str().unwrap_or_default().to_string(),
+                            description: m["description"].as_str().unwrap_or_default().to_string(),
+                        })
+                    })
+                    .collect();
+                self.mode = result["modes"]["currentModeId"].as_str().map(str::to_string);
+            }
+        }
+        let Some(options) = result["configOptions"].as_array() else { return };
+        for opt in options {
+            if opt["id"].as_str() == Some("mode") || opt["category"].as_str() == Some("mode") {
+                let modes: Vec<ModeOption> = opt["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| {
+                        Some(ModeOption {
+                            value: m["value"].as_str()?.to_string(),
+                            name: m["name"].as_str().unwrap_or_default().to_string(),
+                            description: m["description"].as_str().unwrap_or_default().to_string(),
+                        })
+                    })
+                    .collect();
+                if !modes.is_empty() {
+                    self.modes = modes;
+                    self.legacy_modes = false;
+                }
+                self.mode = opt["currentValue"].as_str().map(str::to_string);
+                continue;
+            }
+            if opt["id"].as_str() != Some("model") {
+                continue;
+            }
+            self.model = opt["currentValue"].as_str().map(str::to_string);
+            let mut models = Vec::new();
+            for entry in opt["options"].as_array().into_iter().flatten() {
+                if let Some(group) = entry["options"].as_array() {
+                    let group_name = entry["name"].as_str().or(entry["group"].as_str()).map(str::to_string);
+                    for m in group {
+                        push_model(&mut models, m, group_name.clone());
+                    }
+                } else {
+                    push_model(&mut models, entry, None);
+                }
+            }
+            if !models.is_empty() {
+                self.models = models;
+            }
+        }
+    }
+
+    fn current_turn(&mut self) -> &mut Turn {
+        if self.turns.is_empty() {
+            self.turns.push(Turn::new(String::new(), !self.replaying));
+        }
+        self.turns.last_mut().unwrap()
+    }
+
+    fn handle_update(&mut self, u: &Value) {
+        if u.get("configOptions").is_some() {
+            self.read_config(u);
+        }
+        let kind = u["sessionUpdate"].as_str().unwrap_or_default();
+        let text = u["content"]["text"].as_str().unwrap_or_default();
+        let msg_id = u["messageId"].as_str().map(str::to_string);
+        let replaying = self.replaying;
+        match kind {
+            "user_message_chunk" => {
+                if !replaying {
+                    return;
+                }
+                let same = msg_id.is_some() && msg_id == self.last_user_msg;
+                let continues = same || (msg_id.is_none() && self.turns.last().is_some_and(|t| t.items.is_empty()));
+                if continues {
+                    if let Some(t) = self.turns.last_mut() {
+                        t.prompt.push_str(text);
+                    }
+                } else {
+                    self.turns.push(Turn::new(text.to_string(), false));
+                }
+                self.last_user_msg = msg_id;
+            }
+            "agent_message_chunk" if is_fx_notice(text) => {
+                self.current_turn().items.push(Item::Hint(clip(text, 220)));
+            }
+            "agent_message_chunk" => {
+                let turn = self.current_turn();
+                match turn.items.last_mut() {
+                    Some(Item::Text { id, text: t, shown }) if *id == msg_id || msg_id.is_none() => {
+                        t.push_str(text);
+                        if replaying {
+                            *shown = t.len();
+                        }
+                    }
+                    _ => turn.items.push(Item::Text {
+                        id: msg_id,
+                        text: text.to_string(),
+                        shown: if replaying { text.len() } else { 0 },
+                    }),
+                }
+            }
+            "agent_thought_chunk" => {
+                let turn = self.current_turn();
+                match turn.items.last_mut() {
+                    Some(Item::Thought { text: t }) => t.push_str(text),
+                    _ => turn.items.push(Item::Thought { text: text.to_string() }),
+                }
+            }
+            "tool_call" | "tool_call_update" => {
+                let tool_id = u["toolCallId"].as_str().unwrap_or_default().to_string();
+                let turn = self.current_turn();
+                let existing = turn.items.iter_mut().find_map(|i| match i {
+                    Item::Tool(t) if t.id == tool_id => Some(t),
+                    _ => None,
+                });
+                let tool = match existing {
+                    Some(t) => t,
+                    None => {
+                        turn.items.push(Item::Tool(ToolCall {
+                            id: tool_id.clone(),
+                            name: String::new(),
+                            raw: Value::Null,
+                            title: String::new(),
+                            status: "pending".into(),
+                            details: Vec::new(),
+                        }));
+                        match turn.items.last_mut() {
+                            Some(Item::Tool(t)) => t,
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                if let Some(name) = u["name"].as_str() {
+                    tool.name = name.to_string();
+                }
+                if let Some(input) = u.get("rawInput").filter(|v| !v.is_null()) {
+                    tool.raw = input.clone();
+                    let d = summarize_input(input);
+                    if !d.is_empty() {
+                        tool.details = d;
+                    }
+                }
+                if let Some(title) = u["title"].as_str() {
+                    tool.title = describe_tool(title, &tool.raw);
+                } else if tool.title.is_empty() {
+                    tool.title = describe_tool(u["kind"].as_str().unwrap_or("Working"), &tool.raw);
+                }
+                if let Some(status) = u["status"].as_str() {
+                    tool.status = status.to_string();
+                }
+                let mut diffs = Vec::new();
+                // fx reports edits through the tool's arguments rather than diff content.
+                // Agents that send real diff content (OpenCode) don't need this.
+                let has_diff_content = u["content"].as_array().is_some_and(|c| c.iter().any(|x| x["type"] == "diff"));
+                if tool.status == "completed" && !has_diff_content {
+                    if let Some(edit) = edit_from_input(&tool.name, &tool.raw) {
+                        diffs.push(edit);
+                    }
+                }
+                let mut texts = Vec::new();
+                for c in u["content"].as_array().into_iter().flatten() {
+                    match c["type"].as_str() {
+                        Some("diff") => diffs.push((
+                            c["path"].as_str().unwrap_or_default().to_string(),
+                            c["oldText"].as_str().unwrap_or_default().to_string(),
+                            c["newText"].as_str().unwrap_or_default().to_string(),
+                        )),
+                        Some("content") => {
+                            if let Some(t) = c["content"]["text"].as_str() {
+                                texts.push(t.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !texts.is_empty() {
+                    let joined = texts.join("\n");
+                    let mut lines: Vec<String> = joined.lines().take(14).map(|l| clip(l, 140)).collect();
+                    if joined.lines().count() > 14 {
+                        lines.push("…".into());
+                    }
+                    tool.details.extend(lines);
+                }
+                for (path, old, new) in diffs {
+                    let slot = turn.items.iter_mut().find_map(|i| match i {
+                        Item::Diff { tool_id: t, path: p, old, new } if *t == tool_id && *p == path => Some((old, new)),
+                        _ => None,
+                    });
+                    match slot {
+                        Some((o, n)) => {
+                            *o = old;
+                            *n = new;
+                        }
+                        None => turn.items.push(Item::Diff { tool_id: tool_id.clone(), path, old, new }),
+                    }
+                }
+            }
+            "available_commands_update" => {
+                self.commands = u["availableCommands"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| {
+                        Some(compose::Command {
+                            name: c["name"].as_str()?.to_string(),
+                            description: c["description"].as_str().unwrap_or_default().to_string(),
+                            hint: c["input"]["hint"].as_str().map(str::to_string),
+                        })
+                    })
+                    .collect();
+            }
+            "current_mode_update" => {
+                if let Some(m) = u["currentModeId"].as_str() {
+                    self.mode = Some(m.to_string());
+                }
+            }
+            "plan" => {
+                let entries: Vec<PlanEntry> = u["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|e| PlanEntry {
+                        content: e["content"].as_str().unwrap_or_default().to_string(),
+                        status: e["status"].as_str().unwrap_or("pending").to_string(),
+                    })
+                    .collect();
+                let turn = self.current_turn();
+                // Each update is the whole plan: replace it where it first appeared.
+                match turn.items.iter_mut().find(|i| matches!(i, Item::Plan(_))) {
+                    Some(slot) => *slot = Item::Plan(entries),
+                    None => turn.items.push(Item::Plan(entries)),
+                }
+            }
+            "usage_update" => {
+                if let (Some(used), Some(size)) = (u["used"].as_u64(), u["size"].as_u64()) {
+                    self.context = Some((used, size));
+                }
+            }
+            "session_info_update" => {
+                let renamed = self.session_id.as_ref().and_then(|id| self.titles.get(id));
+                if let Some(title) = renamed.cloned().or(u["title"].as_str().map(str::to_string)) {
+                    self.title = Some(title);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_request(&mut self, method: &str, id: Value, params: &Value) {
+        if method == "session/request_permission" {
+            let tool = &params["toolCall"];
+            let title = tool["title"].as_str().unwrap_or("take an action").to_string();
+            let options = params["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|o| {
+                    Some(AskOption {
+                        id: o["optionId"].as_str()?.to_string(),
+                        name: o["name"].as_str().unwrap_or("Allow").to_string(),
+                        kind: o["kind"].as_str().unwrap_or_default().to_string(),
+                    })
+                })
+                .collect();
+            self.pending_notice = Some(("Needs your OK".into(), format!("{} wants to {title}", self.agent.label())));
+            self.current_turn().items.push(Item::Ask { request_id: id, title, options, chosen: None });
+        } else if let Some(acp) = self.acp.as_mut() {
+            acp.respond_error(id, -32601, "gx doesn't support this method");
+        }
+    }
+
+    // ---------- input ----------
+
+    fn touch_caret(&mut self) {
+        self.bench.code.reveal = self.bench.editing_code;
+        self.caret_on = true;
+        self.caret_since = Instant::now();
+        self.flash = None;
+        self.update_completion();
+    }
+
+    /// The text changed: stop browsing history.
+    fn edited(&mut self) {
+        if let Some(p) = self.palette.as_mut() {
+            p.selected = 0;
+            self.caret_since = Instant::now();
+            self.caret_on = true;
+            return;
+        }
+        self.history_pos = None;
+        self.touch_caret();
+    }
+
+    /// The editor that typing goes to: the palette's field while it's open.
+    fn ed(&mut self) -> &mut Editor {
+        if self.palette.is_some() {
+            &mut self.query
+        } else if self.settings && self.picker.editing_hex {
+            &mut self.picker.hex
+        } else if self.browser.editing_address {
+            &mut self.browser.address
+        } else if self.bench.editing_message {
+            &mut self.bench.message
+        } else if self.bench.editing_code {
+            &mut self.bench.code
+        } else {
+            &mut self.editor
+        }
+    }
+
+    /// Whether typing goes to a one-line field in a side panel rather than the prompt.
+    fn side_input(&self) -> bool {
+        self.browser.editing_address || self.bench.editing_message || self.bench.editing_code || (self.settings && self.picker.editing_hex)
+    }
+
+    /// Show `/command` or `@file` suggestions for the token under the cursor.
+    fn update_completion(&mut self) {
+        let cursor = self.editor.cursor();
+        let Some((trigger, range)) = compose::token_at(&self.editor.text, cursor) else {
+            self.completion = None;
+            return;
+        };
+        let query = &self.editor.text[range.start + 1..cursor];
+        let choices = match trigger {
+            Trigger::Slash => compose::slash_choices(&self.commands, query),
+            Trigger::File => {
+                if self.files.is_none() && matches!(self.status, Status::Ready | Status::Starting) {
+                    self.files = Some(compose::list_files(&self.workspace));
+                }
+                compose::file_choices(self.files.as_deref().unwrap_or_default(), query)
+            }
+        };
+        if choices.is_empty() {
+            self.completion = None;
+            return;
+        }
+        let selected = match &self.completion {
+            Some(c) if c.trigger == trigger && c.range.start == range.start => c.selected.min(choices.len() - 1),
+            _ => 0,
+        };
+        self.completion = Some(Completion { trigger, range, choices, selected });
+    }
+
+    /// Put the chosen suggestion in place of the token. Returns false when
+    /// there was nothing to accept.
+    fn accept_completion(&mut self, ix: Option<usize>) -> bool {
+        let Some(c) = self.completion.take() else { return false };
+        let Some(choice) = c.choices.get(ix.unwrap_or(c.selected)) else { return false };
+        let range = c.range.start..c.range.end.min(self.editor.text.len());
+        self.editor.select_range(range);
+        self.editor.insert(&choice.insert);
+        self.history_pos = None;
+        self.caret_since = Instant::now();
+        self.caret_on = true;
+        true
+    }
+
+    fn move_completion(&mut self, down: bool) -> bool {
+        let Some(c) = self.completion.as_mut() else { return false };
+        let n = c.choices.len();
+        c.selected = if down { (c.selected + 1) % n } else { (c.selected + n - 1) % n };
+        true
+    }
+
+    fn add_attachments(&mut self, paths: &[PathBuf]) {
+        for p in paths {
+            if let Some(a) = Attachment::from_path(p) {
+                self.attachments.push(a);
+            }
+        }
+        self.focus_last_turn();
+    }
+
+    /// Attachments only show in the box under the latest turn.
+    fn focus_last_turn(&mut self) {
+        self.active = self.turns.len().saturating_sub(1);
+        self.follow = true;
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else { return };
+        let mut added = false;
+        for entry in item.entries() {
+            if let gpui::ClipboardEntry::Image(image) = entry {
+                let n = self.attachments.len() + 1;
+                let ext = image.format.mime_type().rsplit('/').next().unwrap_or("png").replace("svg+xml", "svg");
+                self.attachments.push(Attachment::Image {
+                    name: format!("Pasted image {n}.{ext}"),
+                    image: std::sync::Arc::new(image.clone()),
+                });
+                added = true;
+            }
+        }
+        if added {
+            self.focus_last_turn();
+            return;
+        }
+        let Some(text) = item.text() else { return };
+        match compose::paths_in_text(&text) {
+            Some(paths) => self.add_attachments(&paths),
+            None => self.editor.insert(&text.replace("\r\n", "\n")),
+        }
+    }
+
+    fn escape(&mut self) {
+        if self.model_menu || self.sidebar || self.mode_menu || self.run.menu {
+            self.run.menu = false;
+            self.model_menu = false;
+            self.mode_menu = false;
+            self.sidebar = false;
+        } else if self.quote.is_some() {
+            self.quote = None;
+        } else if self.turns.last().is_some_and(|t| t.running) {
+            self.cancel();
+        } else if self.editor.selected_text().is_some() {
+            let c = self.editor.cursor();
+            self.editor.move_to(c);
+        }
+    }
+
+    fn history_up(&mut self) {
+        let next = self.history_pos.map_or(0, |p| p + 1);
+        let Some(entry) = self.history.iter().rev().nth(next).cloned() else { return };
+        if self.history_pos.is_none() {
+            self.history_stash = self.editor.text.clone();
+        }
+        self.history_pos = Some(next);
+        self.editor.set_text(&entry);
+    }
+
+    fn history_down(&mut self) {
+        match self.history_pos {
+            Some(0) => {
+                self.history_pos = None;
+                let stash = std::mem::take(&mut self.history_stash);
+                self.editor.set_text(&stash);
+            }
+            Some(p) => {
+                if let Some(entry) = self.history.iter().rev().nth(p - 1).cloned() {
+                    self.history_pos = Some(p - 1);
+                    self.editor.set_text(&entry);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn copy_text(&mut self, key: String, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied = Some((key, Instant::now()));
+        cx.notify();
+    }
+
+    fn was_copied(&self, key: &str) -> bool {
+        self.copied.as_ref().is_some_and(|(k, _)| k == key)
+    }
+
+    fn on_mouse_down_input(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus);
+        self.browser.editing_address = false;
+        self.bench.editing_message = false;
+        self.bench.editing_code = false;
+        let ix = self.editor.index_for_mouse(ev.position);
+        match ev.click_count {
+            2 => self.editor.select_word_at(ix),
+            n if n >= 3 => self.editor.select_all(),
+            _ if ev.modifiers.shift => self.editor.select_to(ix),
+            _ => self.editor.move_to(ix),
+        }
+        self.editor.selecting = true;
+        self.touch_caret();
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.resizing_side {
+            let (x, _, pane_w, _) = self.pane_rect(window);
+            let w = (x + pane_w - f32::from(ev.position.x)) / self.zoom;
+            self.side_w = Some(clamp_side(w, pane_w / self.zoom));
+            cx.notify();
+            return;
+        }
+        if self.picker.drag.is_some() && ev.dragging() {
+            self.picker_drag_to(ev.position);
+            cx.notify();
+            return;
+        }
+        if self.bench.code.selecting && ev.dragging() {
+            let ix = self.bench.code.index_for_mouse(ev.position);
+            self.bench.code.select_to(ix);
+            self.bench.code.reveal = true;
+            cx.notify();
+            return;
+        }
+        if self.editor.selecting && ev.dragging() {
+            let ix = self.editor.index_for_mouse(ev.position);
+            self.editor.select_to(ix);
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.editor.selecting = false;
+        self.bench.code.selecting = false;
+        if self.picker.drag.take().is_some() {
+            self.save_custom_theme();
+        }
+        if std::mem::take(&mut self.resizing_side) {
+            if let Some(w) = self.side_w {
+                save_state("panel_width", &w.round().to_string());
+            }
+        }
+    }
+
+    /// Wire the prompt box's keyboard actions onto the root element.
+    fn with_actions(&self, root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        macro_rules! edit {
+            ($root:expr, $action:ty, |$this:ident| $body:expr) => {
+                $root.on_action(cx.listener(|$this, _: &$action, _, cx| {
+                    $body;
+                    $this.edited();
+                    cx.notify();
+                }))
+            };
+        }
+        macro_rules! nav {
+            ($root:expr, $action:ty, |$this:ident| $body:expr) => {
+                $root.on_action(cx.listener(|$this, _: &$action, _, cx| {
+                    $body;
+                    $this.touch_caret();
+                    cx.notify();
+                }))
+            };
+        }
+        let root = edit!(root, Newline, |this| this.ed().insert("\n"));
+        let root = edit!(root, Backspace, |this| {
+            if this.palette.is_none() && !this.side_input() && this.editor.cursor() == 0 && this.editor.selected_text().is_none() && !this.attachments.is_empty() {
+                this.attachments.pop();
+            } else {
+                this.ed().backspace(Unit::Char)
+            }
+        });
+        let root = edit!(root, BackspaceWord, |this| this.ed().backspace(Unit::Word));
+        let root = edit!(root, BackspaceLine, |this| this.ed().backspace(Unit::Line));
+        let root = edit!(root, Delete, |this| this.ed().delete(Unit::Char));
+        let root = edit!(root, DeleteWord, |this| this.ed().delete(Unit::Word));
+        let root = edit!(root, DeleteLine, |this| this.ed().delete(Unit::Line));
+        let root = edit!(root, Undo, |this| this.ed().undo());
+        let root = edit!(root, Space, |this| this.ed().insert(" "));
+        let root = edit!(root, Redo, |this| this.ed().redo());
+        let root = nav!(root, Left, |this| this.ed().left(false));
+        let root = nav!(root, Right, |this| this.ed().right(false));
+        let root = nav!(root, SelectLeft, |this| this.ed().left(true));
+        let root = nav!(root, SelectRight, |this| this.ed().right(true));
+        let root = nav!(root, WordLeft, |this| this.ed().word_left(false));
+        let root = nav!(root, WordRight, |this| this.ed().word_right(false));
+        let root = nav!(root, SelectWordLeft, |this| this.ed().word_left(true));
+        let root = nav!(root, SelectWordRight, |this| this.ed().word_right(true));
+        let root = nav!(root, LineStart, |this| this.ed().line_start(false));
+        let root = nav!(root, LineEnd, |this| this.ed().line_end(false));
+        let root = nav!(root, SelectLineStart, |this| this.ed().line_start(true));
+        let root = nav!(root, SelectLineEnd, |this| this.ed().line_end(true));
+        let root = nav!(root, DocStart, |this| this.ed().doc_start(false));
+        let root = nav!(root, DocEnd, |this| this.ed().doc_end(false));
+        let root = nav!(root, SelectDocStart, |this| this.ed().doc_start(true));
+        let root = nav!(root, SelectDocEnd, |this| this.ed().doc_end(true));
+        let root = nav!(root, SelectUp, |this| this.ed().vertical(false, true));
+        let root = nav!(root, SelectDown, |this| this.ed().vertical(true, true));
+        let root = nav!(root, SelectAll, |this| this.ed().select_all());
+        let root = root.on_action(cx.listener(|this, _: &Up, _, cx| {
+            if this.palette.is_some() {
+                this.move_palette(false);
+            } else if this.bench.editing_code {
+                this.bench.code.vertical(false, false);
+                this.touch_caret();
+            } else if this.side_input() {
+                this.ed().doc_start(false);
+            } else if !this.move_completion(false) {
+                if this.history_pos.is_some() || !this.editor.vertical(false, false) {
+                    this.history_up();
+                }
+                this.touch_caret();
+            }
+            cx.notify();
+        }));
+        let root = root.on_action(cx.listener(|this, _: &Down, _, cx| {
+            if this.palette.is_some() {
+                this.move_palette(true);
+            } else if this.bench.editing_code {
+                this.bench.code.vertical(true, false);
+                this.touch_caret();
+            } else if this.side_input() {
+                this.ed().doc_end(false);
+            } else if !this.move_completion(true) {
+                if this.history_pos.is_some() && this.editor.on_last_line() {
+                    this.history_down();
+                } else {
+                    this.editor.vertical(true, false);
+                }
+                this.touch_caret();
+            }
+            cx.notify();
+        }));
+        root.on_action(cx.listener(|this, _: &Submit, window, cx| {
+            if this.palette.is_some() {
+                this.run_palette(None, window, cx);
+                cx.notify();
+                return;
+            }
+            if this.settings && this.picker.editing_hex {
+                this.apply_hex();
+                cx.notify();
+                return;
+            }
+            if this.bench.editing_message {
+                this.commit_changes(false, cx);
+                cx.notify();
+                return;
+            }
+            if this.bench.editing_code {
+                this.code_newline();
+                this.edited();
+                cx.notify();
+                return;
+            }
+            if this.browser.editing_address {
+                let text = this.browser.address.text.clone();
+                this.browser.go(&text);
+                cx.notify();
+                return;
+            }
+            // Enter picks the highlighted suggestion, unless it's already typed out.
+            let typed_out = this.completion.as_ref().is_some_and(|c| {
+                c.choices.get(c.selected).is_some_and(|ch| this.editor.text.get(c.range.clone()) == Some(ch.insert.trim()))
+            });
+            if typed_out {
+                this.completion = None;
+            }
+            if !this.accept_completion(None) {
+                this.submit();
+                this.touch_caret();
+            }
+            cx.notify();
+        }))
+        .on_action(cx.listener(|this, _: &Complete, _, cx| {
+            if this.bench.editing_code && this.palette.is_none() {
+                this.code_indent();
+                this.edited();
+            } else {
+                this.accept_completion(None);
+            }
+            cx.notify();
+        }))
+        .on_action(cx.listener(|this, _: &SaveFile, _, cx| {
+            this.save_file();
+            cx.notify();
+        }))
+        .on_action(cx.listener(|this, _: &CycleMode, _, cx| {
+            this.cycle_mode();
+            cx.notify();
+        }))
+        .on_action(cx.listener(|this, _: &Escape, _, cx| {
+            if this.settings && this.picker.editing_hex {
+                this.picker.editing_hex = false;
+            } else if this.palette.take().is_some() || std::mem::take(&mut this.settings) {
+            } else if this.bench.editing_message {
+                this.bench.editing_message = false;
+            } else if this.bench.editing_code {
+                if this.bench.code.selected_text().is_some() {
+                    let c = this.bench.code.cursor();
+                    this.bench.code.move_to(c);
+                } else {
+                    this.bench.editing_code = false;
+                }
+            } else if this.browser.editing_address {
+                this.browser.editing_address = false;
+                let url = this.browser.url.clone();
+                this.browser.address.set_text(&url);
+            } else if this.completion.take().is_none() {
+                this.escape();
+            }
+            cx.notify();
+        }))
+        .on_action(cx.listener(|this, _: &NewConversation, _, cx| {
+            if this.busy() {
+                this.flash = Some(this.wait_message());
+            } else {
+                this.start_new_conversation();
+            }
+            cx.notify();
+        }))
+        .on_action(cx.listener(|this, _: &OpenFolder, _, cx| {
+            this.choose_folder(cx);
+            cx.notify();
+        }))
+        .on_action(cx.listener(|this, _: &Copy, _, cx| {
+            if let Some(text) = this.ed().selected_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+            }
+        }))
+        .on_action(cx.listener(|this, _: &Cut, _, cx| {
+            if let Some(text) = this.ed().cut() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                this.edited();
+                cx.notify();
+            }
+        }))
+        .on_action(cx.listener(|this, _: &Paste, _, cx| {
+            if this.bench.editing_code && this.palette.is_none() {
+                if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    this.bench.code.insert(&t);
+                }
+            } else if this.palette.is_some() || this.side_input() {
+                if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    this.ed().insert(&t.replace('\n', " "));
+                }
+            } else {
+                this.paste(cx);
+            }
+            this.edited();
+            cx.notify();
+        }))
+        .on_action(cx.listener(|_, _: &CharacterPalette, window, _| window.show_character_palette()))
+        .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+            if this.palette.take().is_none() && !std::mem::take(&mut this.settings) {
+                window.remove_window();
+            }
+            cx.notify();
+        }))
+        .on_action(cx.listener(|_, _: &Minimize, window, _| window.minimize_window()))
+        .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.set_zoom(theme::step_zoom(true), cx)))
+        .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.set_zoom(theme::step_zoom(false), cx)))
+        .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.set_zoom(1.0, cx)))
+        .on_action(cx.listener(|this, _: &TogglePalette, _, cx| {
+            if this.palette.is_some() {
+                this.palette = None;
+            } else {
+                this.open_palette(panels::PaletteMode::Search, "");
+            }
+            cx.notify();
+        }))
+        .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+            if this.settings {
+                this.settings = false;
+            } else {
+                this.open_settings();
+            }
+            cx.notify();
+        }))
+        .on_action(cx.listener(|this, _: &ExportConversation, _, cx| this.export(cx)))
+        .on_action(cx.listener(|this, _: &CycleAppearance, _, cx| this.set_appearance(this.appearance.next(), cx)))
+        .on_action(cx.listener(|this, _: &ToggleBrowser, _, cx| {
+            this.toggle_browser();
+            cx.notify();
+        }))
+        .on_action(cx.listener(|this, _: &ToggleChanges, _, cx| {
+            this.toggle_workbench(workbench::Tab::Changes, cx);
+            cx.notify();
+        }))
+        .on_action(cx.listener(|this, _: &ToggleTerminal, _, cx| {
+            this.toggle_terminal();
+            cx.notify();
+        }))
+        .on_action(cx.listener(|this, _: &ToggleFiles, _, cx| {
+            this.toggle_workbench(workbench::Tab::Files, cx);
+            cx.notify();
+        }))
+        .on_action(cx.listener(|this, _: &ToggleHistory, _, cx| {
+            this.toggle_sidebar();
+            cx.notify();
+        }))
+    }
+
+    // ---------- rendering: turn ----------
+
+    fn render_turn(&self, t: usize, cx: &mut Context<Self>) -> AnyElement {
+        let turn = &self.turns[t];
+        let mut col = div().flex().flex_col().gap_5();
+        let group: SharedString = format!("prompt-{t}").into();
+        let edit = div()
+            .id(ElementId::NamedInteger("edit-prompt".into(), t as u64))
+            .text_size(px(11.5))
+            .text_color(rgb(0xa5a5aa))
+            .opacity(0.)
+            .group_hover(group.clone(), |s| s.opacity(1.))
+            .hover(|s| s.text_color(rgb(INK)))
+            .cursor_pointer()
+            .child("Edit")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.edit_prompt(t);
+                cx.notify();
+            }))
+            .into_any_element();
+        col = col.child(
+            div().group(group).child(row(
+                div()
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(relative(1.4))
+                    .text_color(rgb(INK))
+                    .child(turn.prompt.clone()),
+                (!turn.prompt.is_empty()).then_some(edit),
+            )),
+        );
+        if !turn.attachments.is_empty() {
+            col = col.child(row(render_chips(&turn.attachments, None, cx), None));
+        }
+
+        let mut i = 0;
+        while i < turn.items.len() {
+            match &turn.items[i] {
+                Item::Tool(_) | Item::Thought { .. } => {
+                    let start = i;
+                    while i < turn.items.len() && matches!(turn.items[i], Item::Tool(_) | Item::Thought { .. }) {
+                        i += 1;
+                    }
+                    let is_tail = i == turn.items.len();
+                    col = col.child(self.render_steps(t, start..i, turn.running && is_tail, cx));
+                    continue;
+                }
+                Item::Text { text, shown, .. } => {
+                    let streaming = *shown < text.len();
+                    for el in self.render_text(t, i, &text[..*shown], streaming, cx) {
+                        col = col.child(el);
+                    }
+                }
+                Item::Diff { path, old, new, .. } => col = col.child(render_diff(&self.workspace, path, old, new)),
+                Item::Ask { title, options, chosen, .. } => {
+                    col = col.child(self.render_ask(t, i, title, options, chosen.as_deref(), cx))
+                }
+                Item::Notice(text) => {
+                    col = col.child(row(div().text_size(px(13.)).text_color(rgb(DANGER)).child(text.clone()), None))
+                }
+                Item::Hint(text) => {
+                    col = col.child(row(
+                        div().text_size(px(11.5)).line_height(relative(1.5)).text_color(rgb(0xb0b0b5)).child(text.clone()),
+                        None,
+                    ))
+                }
+                Item::Plan(entries) => col = col.child(render_plan(entries)),
+            }
+            i += 1;
+        }
+
+        if turn.running {
+            let waiting = turn.items.iter().any(|it| matches!(it, Item::Ask { chosen: None, .. }));
+            let stop = div()
+                .id("stop")
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(0xe6e6e9))
+                .text_size(px(11.5))
+                .text_color(rgb(MUTED))
+                .hover(|s| s.text_color(rgb(INK)).border_color(rgb(0xcfcfd4)))
+                .cursor_pointer()
+                .child(div().size(px(7.)).rounded(px(1.5)).bg(rgb(BODY)))
+                .child("Stop")
+                .child(div().text_color(rgb(FAINT)).child("esc"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.cancel();
+                    cx.notify();
+                }));
+            let mut line = div().flex().items_center().gap_3();
+            if !waiting {
+                line = line.child(working_dot());
+            }
+            col = col.child(row(line.child(stop), None));
+        }
+        if !turn.running && (!turn.items.is_empty() || turn.stopped.is_some()) {
+            col = col.child(self.render_turn_actions(t, cx));
+        }
+        if t + 1 == self.turns.len() && !turn.running {
+            col = col.child(row(self.render_input(cx), None));
+        }
+        col.into_any_element()
+    }
+
+    fn render_text(&self, t: usize, item: usize, visible: &str, streaming: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let blocks = md::parse(visible);
+        let count = blocks.len();
+        let mut out = Vec::new();
+        for (b, block) in blocks.into_iter().enumerate() {
+            let tail = streaming && b + 1 == count;
+            match block {
+                md::MdBlock::Code { text, lang } => {
+                    out.push(row(self.render_code(format!("code-{t}-{item}-{b}"), &text, &lang, cx), None))
+                }
+                md::MdBlock::Para { text, spans, kind, links } => {
+                    out.push(self.render_para(t, item, b, text, spans, links, kind, tail, streaming, cx))
+                }
+                md::MdBlock::Table { rows, header } => out.push(row(render_table(rows, header), None)),
+                md::MdBlock::Rule => out.push(row(div().my_1().h(px(1.)).bg(rgb(0xebebed)), None)),
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_para(
+        &self,
+        t: usize,
+        item: usize,
+        b: usize,
+        text: String,
+        spans: Vec<(Range<usize>, md::Span)>,
+        links: md::Links,
+        kind: md::ParaKind,
+        tail: bool,
+        streaming: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut highlights = span_styles(&spans);
+
+        let quoted = self
+            .quote
+            .as_ref()
+            .filter(|q| q.turn == t && q.item == item && q.block == b && q.range.end <= text.len());
+        if let Some(q) = quoted {
+            highlights.push((q.range.clone(), HighlightStyle { background_color: Some(rgb(LIME).into()), ..Default::default() }));
+        }
+        if tail {
+            let len = text.len();
+            let mid = floor_boundary(&text, len.saturating_sub(FADE));
+            let near = floor_boundary(&text, len.saturating_sub(FADE / 2));
+            highlights.push((mid..near, color(0xa0a0a4)));
+            highlights.push((near..len, color(0xd4d4d8)));
+        }
+        let highlights = normalize(highlights);
+
+        let ranges = if streaming { Vec::new() } else { md::sentences(&text) };
+        // Links come first: a click on one opens it and skips the quote.
+        let n_links = links.len();
+        let click_ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).chain(ranges.iter().cloned()).collect();
+        let source = text.clone();
+        let view = cx.entity().downgrade();
+        let paragraph = InteractiveText::new(
+            ElementId::Name(format!("p-{t}-{item}-{b}").into()),
+            StyledText::new(SharedString::from(text)).with_highlights(highlights),
+        )
+        .on_click(click_ranges, move |ix, window, cx| {
+            if ix < n_links {
+                let url = links[ix].1.clone();
+                let external = window.modifiers().platform;
+                view.update(cx, |this, cx| {
+                    this.link_clicked = Some(Instant::now());
+                    if external || !url.starts_with("http") {
+                        let _ = std::process::Command::new("/usr/bin/open").arg(&url).spawn();
+                    } else {
+                        this.open_browser(Some(&url));
+                    }
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
+            let ix = ix - n_links;
+            let just_opened = view
+                .upgrade()
+                .is_some_and(|v| v.read(cx).link_clicked.is_some_and(|at| at.elapsed() < Duration::from_millis(300)));
+            if just_opened {
+                return;
+            }
+            let range = ranges[ix].clone();
+            let sentence = source[range.clone()].to_string();
+            view.update(cx, |this, cx| {
+                let same = this.quote.as_ref().is_some_and(|q| q.turn == t && q.item == item && q.block == b && q.range == range);
+                this.quote = if same { None } else { Some(Quote { turn: t, item, block: b, range, text: sentence }) };
+                cx.notify();
+            })
+            .ok();
+        });
+
+        let margin = quoted.map(|_| self.render_quote_note(cx));
+        let heading = kind == md::ParaKind::Heading;
+        let size = if heading { 16. } else { 15. };
+        let mut el = div().text_size(px(size)).line_height(relative(1.65)).text_color(rgb(BODY)).child(paragraph);
+        match kind {
+            md::ParaKind::Heading => el = el.font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)),
+            md::ParaKind::Quote => el = el.pl_3().border_l_2().border_color(rgb(0xe3e3e6)).text_color(rgb(0x6b6b70)),
+            md::ParaKind::Body => {}
+        }
+        row(el, margin)
+    }
+
+    /// A small text button that copies `text` and says so for a moment.
+    fn copy_button(&self, key: String, text: String, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let copied = self.was_copied(&key);
+        div()
+            .id(ElementId::Name(format!("copy-{key}").into()))
+            .text_size(px(11.5))
+            .text_color(rgb(if copied { ACCENT } else { 0xa5a5aa }))
+            .hover(|s| s.text_color(rgb(INK)))
+            .cursor_pointer()
+            .child(if copied { "Copied" } else { "Copy" })
+            .on_click(cx.listener(move |this, _, _, cx| this.copy_text(key.clone(), text.clone(), cx)))
+    }
+
+    fn render_code(&self, key: String, text: &str, lang: &str, cx: &mut Context<Self>) -> AnyElement {
+        let mut lines = div().flex().flex_col().py_2().px_3();
+        for line in text.lines() {
+            let shown = if line.is_empty() { " ".to_string() } else { line.to_string() };
+            let hl: Vec<_> = md::highlight(&shown, lang).into_iter().map(|(r, t)| (r, token_style(t))).collect();
+            lines = lines.child(
+                div()
+                    .font_family("Menlo")
+                    .text_size(px(11.5))
+                    .line_height(relative(1.7))
+                    .text_color(rgb(BODY))
+                    .whitespace_nowrap()
+                    .child(StyledText::new(SharedString::from(shown)).with_highlights(hl)),
+            );
+        }
+        let group: SharedString = format!("g-{key}").into();
+        let bar = div()
+            .absolute()
+            .top(px(6.))
+            .right(px(10.))
+            .flex()
+            .gap_3()
+            .items_center()
+            .opacity(if self.was_copied(&key) { 1. } else { 0. })
+            .group_hover(group.clone(), |s| s.opacity(1.))
+            .when(!lang.is_empty(), |d| d.child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(lang.to_string())))
+            .child(self.copy_button(key.clone(), text.to_string(), cx));
+        div()
+            .group(group)
+            .relative()
+            .rounded_md()
+            .bg(rgb(0xf7f7f8))
+            .border_1()
+            .border_color(rgba(0x0000000a))
+            .child(div().id(ElementId::Name(format!("{key}-scroll").into())).overflow_x_scroll().child(lines))
+            .child(bar)
+            .into_any_element()
+    }
+
+    /// Copy and Retry under a finished reply.
+    fn render_turn_actions(&self, t: usize, cx: &mut Context<Self>) -> AnyElement {
+        let turn = &self.turns[t];
+        let reply: Vec<&str> = turn
+            .items
+            .iter()
+            .filter_map(|i| if let Item::Text { text, .. } = i { Some(text.as_str()) } else { None })
+            .collect();
+        let mut bar = div().flex().gap_4().items_center();
+        if let Some(why) = &turn.stopped {
+            bar = bar.child(div().text_size(px(11.5)).text_color(rgb(FAINT)).child(why.clone()));
+            if t + 1 == self.turns.len() && matches!(self.status, Status::Ready) {
+                bar = bar.child(
+                    div()
+                        .id("continue")
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgb(0xe6e6e9))
+                        .text_size(px(11.5))
+                        .text_color(rgb(BODY))
+                        .hover(|s| s.text_color(rgb(INK)).border_color(rgb(0xcfcfd4)))
+                        .cursor_pointer()
+                        .child(div().text_size(px(9.)).text_color(rgb(ACCENT)).child("▶"))
+                        .child("Continue")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.resume();
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        if !reply.is_empty() {
+            bar = bar.child(self.copy_button(format!("turn-{t}"), reply.join("\n\n"), cx));
+        }
+        if !turn.prompt.is_empty() && matches!(self.status, Status::Ready) {
+            bar = bar.child(
+                div()
+                    .id(ElementId::NamedInteger("retry-turn".into(), t as u64))
+                    .text_size(px(11.5))
+                    .text_color(rgb(0xa5a5aa))
+                    .hover(|s| s.text_color(rgb(INK)))
+                    .cursor_pointer()
+                    .child("Retry")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.retry(t);
+                        cx.notify();
+                    })),
+            );
+        }
+        row(bar, None)
+    }
+
+    fn render_completion(&self, c: &Completion, cx: &mut Context<Self>) -> AnyElement {
+        let mut panel = menu_panel().w(px(theme::content_w()));
+        for (i, ch) in c.choices.iter().enumerate() {
+            let selected = i == c.selected;
+            panel = panel.child(
+                menu_row(ElementId::NamedInteger("complete".into(), i as u64), selected)
+                    .flex()
+                    .gap_3()
+                    .items_baseline()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(INK))
+                            .when(c.trigger == Trigger::Slash, |d| d.font_family("Menlo").text_size(px(12.)))
+                            .child(ch.label.clone()),
+                    )
+                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(MUTED)).child(ch.detail.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.accept_completion(Some(i));
+                        cx.notify();
+                    })),
+            );
+        }
+        let hint = div().px_2().pt_1().text_size(px(10.5)).text_color(rgb(FAINT)).child("↑↓ to choose  ·  tab or enter to insert  ·  esc to close");
+        fade_in(panel.child(hint), format!("complete-{}", c.range.start)).into_any_element()
+    }
+
+    fn render_mode_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let name = self.mode_name()?;
+        let trigger = div()
+            .id("mode-trigger")
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .text_size(px(11.5))
+            .text_color(rgb(if self.mode_menu { BODY } else { 0xa5a5aa }))
+            .hover(|s| s.text_color(rgb(BODY)).bg(rgb(0xf6f6f7)))
+            .cursor_pointer()
+            .child(name)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.mode_menu = !this.mode_menu;
+                this.model_menu = false;
+                this.sidebar = false;
+                cx.notify();
+            }));
+        let mut col = div().relative().child(trigger);
+        if self.mode_menu {
+            let mut panel = menu_panel().id("mode-menu").w(px(300.)).on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.mode_menu = false;
+                cx.notify();
+            }));
+            for (i, m) in self.modes.iter().enumerate() {
+                let selected = self.mode.as_deref() == Some(m.value.as_str());
+                let value = m.value.clone();
+                panel = panel.child(
+                    menu_row(ElementId::NamedInteger("mode".into(), i as u64), selected)
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .child(m.name.clone())
+                                .child(div().text_color(rgb(ACCENT)).child(if selected { "✓" } else { "" })),
+                        )
+                        .when(!m.description.is_empty(), |d| {
+                            d.child(div().text_size(px(11.)).line_height(relative(1.4)).text_color(rgb(MUTED)).child(m.description.clone()))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_mode(value.clone());
+                            cx.notify();
+                        })),
+                );
+            }
+            panel = panel.child(div().px_2().pt_1().text_size(px(10.5)).text_color(rgb(FAINT)).child("⇧tab switches modes"));
+            col = col.child(div().absolute().bottom(px(30.)).right_0().child(fade_in(panel, "mode-menu-in".into())));
+        }
+        Some(col.into_any_element())
+    }
+
+    fn render_quote_note(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .gap_3()
+            .text_size(px(12.5))
+            .line_height(relative(1.55))
+            .text_color(rgb(0x6b6b70))
+            .child(div().flex_1().child("Ask about this sentence. Your next message will quote it."))
+            .child(
+                div()
+                    .id("quote-close")
+                    .text_color(rgb(FAINT))
+                    .hover(|s| s.text_color(rgb(MUTED)))
+                    .cursor_pointer()
+                    .child("×")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.quote = None;
+                        cx.notify();
+                    })),
+            )
+            .with_animation("quote-in", Animation::new(Duration::from_millis(220)), |el, d| el.opacity(d))
+            .into_any_element()
+    }
+
+    fn render_steps(&self, t: usize, range: Range<usize>, live: bool, cx: &mut Context<Self>) -> AnyElement {
+        let turn = &self.turns[t];
+        let key = range.start;
+        let open = turn.is_expanded(key);
+        let items = &turn.items[range.clone()];
+        let tools: Vec<&ToolCall> = items.iter().filter_map(|i| if let Item::Tool(tc) = i { Some(tc) } else { None }).collect();
+        let failed = tools.iter().filter(|tc| tc.status == "failed").count();
+
+        let label = if live {
+            match items.last() {
+                Some(Item::Tool(tc)) => format!("{}…", tc.title),
+                _ => "Thinking…".to_string(),
+            }
+        } else if tools.is_empty() {
+            "Thought".to_string()
+        } else {
+            let n = tools.len();
+            let mut s = format!("{n} step{}", if n == 1 { "" } else { "s" });
+            if let Some(last) = tools.last() {
+                s.push_str(&format!("  ·  {}", last.title));
+            }
+            if failed > 0 {
+                s.push_str(&format!("  ·  {failed} failed"));
+            }
+            s
+        };
+
+        let header = div()
+            .id(ElementId::Name(format!("steps-{t}-{key}").into()))
+            .flex()
+            .gap_2()
+            .text_color(rgb(MUTED))
+            .hover(|s| s.text_color(rgb(BODY)))
+            .cursor_pointer()
+            .child(div().text_color(rgb(FAINT)).child(if open { "⌄" } else { "›" }))
+            .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.turns[t].toggle(key);
+                cx.notify();
+            }));
+
+        let mut col = div().flex().flex_col().gap_1p5().text_size(px(12.5)).child(header);
+        if open {
+            for (offset, item) in items.iter().enumerate() {
+                let ix = range.start + offset;
+                col = col.child(self.render_step(t, ix, item, cx));
+            }
+        }
+        row(col, None)
+    }
+
+    fn render_step(&self, t: usize, ix: usize, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+        // Detail keys live above item indices so they never clash with group keys.
+        let key = 1_000_000 + ix;
+        let open = self.turns[t].is_expanded(key);
+        let (mark, mark_color, title, details): (&str, u32, String, Vec<String>) = match item {
+            Item::Tool(tc) => {
+                let (m, c) = match tc.status.as_str() {
+                    "completed" => ("✓", 0x9fb59f),
+                    "failed" => ("×", DANGER),
+                    _ => ("·", FAINT),
+                };
+                (m, c, tc.title.clone(), tc.details.clone())
+            }
+            Item::Thought { text } => ("~", FAINT, "Thinking".into(), text.lines().map(|l| clip(l, 140)).collect()),
+            _ => return div().into_any_element(),
+        };
+        let mut col = div().flex().flex_col().pl_4().gap_1().child(
+            div()
+                .id(ElementId::Name(format!("step-{t}-{ix}").into()))
+                .flex()
+                .gap_2()
+                .text_color(rgb(0x7a7a7f))
+                .hover(|s| s.text_color(rgb(BODY)))
+                .when(!details.is_empty(), |d| d.cursor_pointer())
+                .child(div().w(px(10.)).text_color(rgb(mark_color)).child(mark))
+                .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.turns[t].toggle(key);
+                    cx.notify();
+                })),
+        );
+        if open && !details.is_empty() {
+            let mut box_ = div().ml_4().flex().flex_col().py_1p5().px_2p5().rounded_md().bg(rgb(0xf7f7f8));
+            for d in details {
+                box_ = box_.child(div().font_family("Menlo").text_size(px(11.)).text_color(rgb(0x6b6b70)).child(d));
+            }
+            col = col.child(box_);
+        }
+        col.into_any_element()
+    }
+
+    fn render_ask(
+        &self,
+        t: usize,
+        i: usize,
+        title: &str,
+        options: &[AskOption],
+        chosen: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let base = div().flex().flex_wrap().items_center().gap_2().text_size(px(13.5)).text_color(rgb(BODY));
+        let el = match chosen {
+            Some(choice) => {
+                let name = options.iter().find(|o| o.id == choice).map(|o| o.name.clone()).unwrap_or_default();
+                base.text_color(rgb(MUTED)).child(format!("{name}  ·  {title}"))
+            }
+            None => {
+                let mut el = base
+                    .child(format!("{} wants to", self.agent.label()))
+                    .child(div().font_family("Menlo").text_size(px(12.5)).px_1p5().rounded_sm().bg(rgb(HOVER_BG)).child(title.to_string()));
+                for o in options {
+                    let id = o.id.clone();
+                    let c = if o.kind.starts_with("allow") { INK } else { MUTED };
+                    el = el.child(button(
+                        ElementId::Name(format!("ask-{t}-{i}-{}", o.id).into()),
+                        o.name.clone(),
+                        c,
+                        cx.listener(move |this, _, _, cx| {
+                            this.answer_permission(t, i, id.clone());
+                            cx.notify();
+                        }),
+                    ));
+                }
+                el
+            }
+        };
+        row(fade_in(el, format!("ask-in-{t}-{i}")), None)
+    }
+
+    fn render_input(&self, cx: &mut Context<Self>) -> AnyElement {
+        let placeholder = match (&self.status, self.quote.is_some(), self.turns.is_empty()) {
+            (Status::Starting, _, _) => format!("Starting {}…", self.agent.label()),
+            (Status::Failed(_) | Status::NeedsFolder, _, _) => String::new(),
+            (_, true, _) => "Ask about the highlighted sentence".into(),
+            (_, _, true) => format!("What should {} do?", self.agent.label()),
+            _ => "Ask a follow-up".into(),
+        };
+        let prompt = PromptElement {
+            view: cx.entity(),
+            placeholder: placeholder.into(),
+            width: px(theme::content_w()),
+            caret_on: self.caret_on && !self.side_input(),
+            caret: rgb(ACCENT).into(),
+            selection: rgba(0x4a6cf733).into(),
+            placeholder_color: rgb(0xc4c4c9).into(),
+            pick: |g: &Gx| &g.editor,
+            pick_mut: |g: &mut Gx| &mut g.editor,
+            takes_input: self.palette.is_none() && !self.side_input(),
+        };
+        let box_ = div()
+            .id("prompt")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt_2()
+            .cursor(CursorStyle::IBeam)
+            .text_size(px(15.))
+            .line_height(relative(1.6))
+            .text_color(rgb(INK))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down_input))
+            .child(prompt);
+        let mut col = div().flex().flex_col().gap_2();
+        if !self.attachments.is_empty() {
+            col = col.child(render_chips(&self.attachments, Some(()), cx));
+        }
+        col = col.child(box_);
+        if let Some(c) = &self.completion {
+            col = col.child(self.render_completion(c, cx));
+        }
+        col.into_any_element()
+    }
+
+    fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
+        let needs_folder = matches!(self.status, Status::NeedsFolder);
+        let folder = if needs_folder {
+            "Choose a folder to work in".to_string()
+        } else {
+            self.workspace.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()
+        };
+        let picker = div()
+            .id("folder")
+            .flex()
+            .gap_1p5()
+            .text_size(px(12.5))
+            .text_color(rgb(if needs_folder { INK } else { MUTED }))
+            .hover(|s| s.text_color(rgb(INK)))
+            .cursor_pointer()
+            .child(folder)
+            .child(div().text_color(rgb(FAINT)).child("⌘O"))
+            .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx)));
+        let mut col = div().flex().flex_col().gap_3().child(row(picker, None));
+        if !needs_folder {
+            col = col.child(row(self.render_input(cx), None));
+        }
+        if let Status::Failed(msg) = &self.status {
+            col = col.child(row(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_size(px(13.))
+                    .line_height(relative(1.55))
+                    .child(div().text_color(rgb(DANGER)).child(msg.clone()))
+                    .child(
+                        div()
+                            .id("retry")
+                            .text_color(rgb(INK))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(ACCENT)))
+                            .child("Try again")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.connect();
+                                cx.notify();
+                            })),
+                    ),
+                None,
+            ));
+        }
+        col.into_any_element()
+    }
+
+    // ---------- rendering: chrome ----------
+
+    fn goto_turn(&mut self, i: usize) {
+        self.active = i;
+        self.follow = i + 1 == self.turns.len();
+        self.quote = None;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    /// Left rail: one short dash per turn. On hover the dashes swell like a
+    /// dock around the pointer, and a card previews that turn's prompt and
+    /// the start of its reply.
+    fn render_minimap(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        const ROW: f32 = 11.;
+        const RAIL_W: f32 = 34.;
+        let open = self.minimap_hovered || self.minimap_card_hovered;
+        let hover = if open { self.minimap_hover } else { None };
+
+        let mut bars = div().flex().flex_col().w(px(RAIL_W));
+        for (i, _) in self.turns.iter().enumerate() {
+            let active = i == self.active;
+            let (w, color) = match hover {
+                Some(h) => match h.abs_diff(i) {
+                    0 => (26., INK),
+                    1 => (20., FAINT),
+                    2 => (15., FAINT),
+                    _ => (11., FAINT),
+                },
+                None => (11., if active { MUTED } else { FAINT }),
+            };
+            bars = bars.child(
+                div()
+                    .id(ElementId::NamedInteger("turn-dash".into(), i as u64))
+                    .h(px(ROW))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.minimap_hover = Some(i);
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.goto_turn(i);
+                        cx.notify();
+                    }))
+                    .child(div().w(px(w)).h(px(2.)).rounded_full().bg(rgb(color))),
+            );
+        }
+
+        let mut wrap = div().relative().child(
+            div()
+                .id("minimap")
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.minimap_hovered = *hovered;
+                    cx.notify();
+                }))
+                .child(bars),
+        );
+
+        if let Some(i) = hover.filter(|i| *i < self.turns.len()) {
+            let turn = &self.turns[i];
+            let reply = turn
+                .items
+                .iter()
+                .find_map(|it| if let Item::Text { text, .. } = it { Some(preview_text(text)) } else { None })
+                .unwrap_or_default();
+            let mut card = div()
+                .w(px(300.))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .px_3()
+                .py(px(10.))
+                .rounded_xl()
+                .bg(rgba(0xffffffee))
+                .border_1()
+                .border_color(rgba(0x0000000d))
+                .shadow_lg()
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(INK))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(if turn.prompt.is_empty() { "(attachment)".to_string() } else { turn.prompt.clone() }),
+                );
+            if !reply.is_empty() {
+                card = card.child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(relative(1.45))
+                        .text_color(rgb(MUTED))
+                        .line_clamp(3)
+                        .text_ellipsis()
+                        .child(reply),
+                );
+            } else if turn.running {
+                card = card.child(div().text_size(px(12.)).text_color(rgb(FAINT)).child("Working…"));
+            }
+            // The transparent left padding bridges the rail and the card, so
+            // the pointer can travel onto the card without it closing.
+            let holder = div()
+                .id("minimap-card")
+                .absolute()
+                .left(px(RAIL_W - 6.))
+                .top(px(i as f32 * ROW - 12.))
+                .pl(px(10.))
+                .cursor_pointer()
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.minimap_card_hovered = *hovered;
+                    cx.notify();
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.goto_turn(i);
+                    cx.notify();
+                }))
+                .child(swing_x(card, "minimap-card-in".into(), -8.));
+            wrap = wrap.child(holder);
+        }
+        wrap
+    }
+
+    fn model_label(&self) -> String {
+        let agent = self.agent.label();
+        let Some(m) = &self.model else { return agent.into() };
+        let name = self.models.iter().find(|o| &o.value == m).map(|o| o.name.clone()).unwrap_or_else(|| m.clone());
+        format!("{agent}  ·  {name}")
+    }
+
+    fn render_model_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let trigger = div()
+            .id("model-trigger")
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .text_size(px(11.5))
+            .text_color(rgb(if self.model_menu { BODY } else { 0xa5a5aa }))
+            .hover(|s| s.text_color(rgb(BODY)).bg(rgb(0xf6f6f7)))
+            .cursor_pointer()
+            .child(self.model_label())
+            .child(div().text_size(px(9.)).child("⌃"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.model_menu = !this.model_menu;
+                this.sidebar = false;
+                cx.notify();
+            }));
+
+        let mut col = div().flex().flex_col().items_end().gap_1p5();
+        if let Some(f) = &self.flash {
+            col = col.child(div().max_w(px(320.)).text_size(px(11.5)).text_color(rgb(MUTED)).child(f.clone()));
+        }
+        if self.model_menu {
+            let mut list = div().id("model-list").flex().flex_col().max_h(px(420.)).overflow_y_scroll();
+            list = list.child(div().px_2().pt_1().pb_1().text_size(px(10.5)).text_color(rgb(FAINT)).child("Agent"));
+            for (i, agent) in Agent::ALL.into_iter().enumerate() {
+                let installed = agent.find().is_some();
+                let selected = agent == self.agent;
+                list = list.child(
+                    menu_row(ElementId::NamedInteger("agent".into(), i as u64), selected)
+                        .flex()
+                        .justify_between()
+                        .gap_4()
+                        .when(!installed, |d| d.text_color(rgb(FAINT)))
+                        .child(agent.label())
+                        .child(div().text_color(rgb(if selected { ACCENT } else { FAINT })).child(if selected {
+                            "✓"
+                        } else if installed {
+                            ""
+                        } else {
+                            "not installed"
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_agent(agent);
+                            cx.notify();
+                        })),
+                );
+            }
+            list = list.child(div().mx_2().my_1p5().h(px(1.)).bg(rgba(0x0000000f)));
+            if self.models.is_empty() {
+                list = list.child(div().px_2().py_1p5().text_color(rgb(FAINT)).child("Models load once the agent starts"));
+            }
+            let mut last_group: Option<String> = None;
+            for (i, m) in self.models.iter().enumerate() {
+                if m.group != last_group {
+                    if let Some(g) = &m.group {
+                        list = list.child(div().px_2().pt_2().pb_1().text_size(px(10.5)).text_color(rgb(FAINT)).child(g.clone()));
+                    }
+                    last_group = m.group.clone();
+                }
+                let selected = self.model.as_deref() == Some(m.value.as_str());
+                let value = m.value.clone();
+                list = list.child(
+                    menu_row(ElementId::NamedInteger("model".into(), i as u64), selected)
+                        .flex()
+                        .justify_between()
+                        .gap_4()
+                        .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(m.name.clone()))
+                        .child(div().text_color(rgb(ACCENT)).child(if selected { "✓" } else { "" }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_model(value.clone());
+                            cx.notify();
+                        })),
+                );
+            }
+            col = col.child(fade_in(
+                menu_panel()
+                    .id("model-menu")
+                    .w(px(280.))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.model_menu = false;
+                        cx.notify();
+                    }))
+                    .child(list),
+                "model-menu-in".into(),
+            ));
+        }
+        col.child(trigger).into_any_element()
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.session_id.clone();
+        let mut list = div().id("session-list").flex().flex_col().gap_0p5().px_2().flex_1().overflow_y_scroll();
+        if self.sessions_loading && self.sessions.is_empty() {
+            list = list.child(div().px_2().py_2().text_size(px(12.5)).text_color(rgb(FAINT)).child("Loading…"));
+        } else if self.sessions.is_empty() {
+            list = list.child(div().px_2().py_2().text_size(px(12.5)).text_color(rgb(FAINT)).child("No conversations yet"));
+        }
+        // Each project (and task) keeps its own conversations.
+        let here = self.workspace.clone();
+        let mine = |s: &&SessionRow| s.cwd.is_empty() || std::path::Path::new(&s.cwd) == here;
+        if !self.sessions.is_empty() && !self.sessions.iter().any(|s| mine(&s)) {
+            list = list.child(div().px_2().py_2().text_size(px(12.5)).text_color(rgb(FAINT)).child("No conversations in this folder yet"));
+        }
+        for (i, s) in self.sessions.iter().enumerate().filter(|(_, s)| mine(s)) {
+            let selected = current.as_deref() == Some(s.id.as_str());
+            let folder = s.cwd.rsplit('/').next().unwrap_or_default().to_string();
+            let when = s.updated.as_deref().map(relative_time).unwrap_or_default();
+            let meta = [folder, when].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("  ·  ");
+            let (id, cwd) = (s.id.clone(), s.cwd.clone());
+            let group: SharedString = format!("session-{i}").into();
+            let confirming = self.confirm_delete.as_deref() == Some(s.id.as_str());
+            let small = |id: ElementId, label: &str, color: u32| {
+                div()
+                    .id(id)
+                    .px_1p5()
+                    .rounded_sm()
+                    .text_size(px(11.))
+                    .text_color(rgb(color))
+                    .hover(|d| d.text_color(rgb(INK)).bg(rgba(0x0000000a)))
+                    .cursor_pointer()
+                    .child(label.to_string())
+            };
+            let (rename_id, delete_id) = (s.id.clone(), s.id.clone());
+            let tools = div()
+                .flex()
+                .gap_0p5()
+                .when(!confirming, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
+                .child(small(ElementId::NamedInteger("rename".into(), i as u64), "Rename", MUTED).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.start_rename(rename_id.clone());
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    small(ElementId::NamedInteger("delete".into(), i as u64), if confirming { "Delete?" } else { "Delete" }, if confirming {
+                        DANGER
+                    } else {
+                        MUTED
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if this.confirm_delete.as_deref() == Some(delete_id.as_str()) {
+                            this.delete_session(delete_id.clone());
+                        } else {
+                            this.confirm_delete = Some(delete_id.clone());
+                        }
+                        cx.notify();
+                    })),
+                );
+            list = list.child(
+                div()
+                    .id(ElementId::NamedInteger("session".into(), i as u64))
+                    .group(group.clone())
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .when(selected, |d| d.bg(rgb(HOVER_BG)))
+                    .hover(|d| d.bg(rgb(HOVER_BG)))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(INK))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(s.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.)).text_color(rgb(0xa5a5aa)).child(meta))
+                            .child(tools),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.confirm_delete = None;
+                        this.load_session(id.clone(), cwd.clone());
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_5()
+            .pt(px(50.))
+            .pb_3()
+            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).child("Conversations"))
+            .child(
+                div()
+                    .id("search-conversations")
+                    .ml_auto()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .hover(|s| s.text_color(rgb(INK)).bg(rgb(HOVER_BG)))
+                    .cursor_pointer()
+                    .child("Search  ⌘K")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar = false;
+                        this.open_palette(panels::PaletteMode::Search, "");
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("new-conversation")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .hover(|s| s.text_color(rgb(INK)).bg(rgb(HOVER_BG)))
+                    .cursor_pointer()
+                    .child("New  ⌘N")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_new_conversation();
+                        cx.notify();
+                    })),
+            );
+
+        div()
+            .id("sidebar")
+            .absolute()
+            .top_0()
+            .right_0()
+            .h_full()
+            .w(px(300.))
+            .flex()
+            .flex_col()
+            .pb_4()
+            .bg(rgba(0xfcfcfdf5))
+            .border_l_1()
+            .border_color(rgba(0x0000000d))
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.sidebar = false;
+                cx.notify();
+            }))
+            .child(header)
+            .child(list)
+            .with_animation("sidebar-in", Animation::new(Duration::from_millis(SWING_MS)), |el, t| {
+                el.opacity((t * 2.2).min(1.)).mr(px(-28. * (1. - theme::swing(t))))
+            })
+            .into_any_element()
+    }
+
+    fn render_topbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let label = self
+            .title
+            .clone()
+            .unwrap_or_else(|| self.workspace.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
+        // Room for the window's traffic lights, in the pane that has them.
+        let lights = f32::from(self.pane.origin.x) < 1. && f32::from(self.pane.origin.y) < 1.;
+        // Three columns: the two sides share what's left equally, so the
+        // title stays centred, but the controls never get less than they
+        // need and the title gives way instead.
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(38.))
+            .flex()
+            .items_center()
+            // Text scrolling up passes under the bar and fades out, rather
+            // than running into its title and buttons.
+            .bg(page_fade(0., 1.))
+            .child(div().absolute().top(px(38.)).left_0().right_0().h(px(22.)).bg(page_fade(180., 0.)))
+            .child(div().flex_1().min_w(px(if lights { 76. } else { 8. })))
+            .child(
+                div()
+                    .id("place-switcher")
+                    .flex()
+                    .flex_shrink()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .max_w(px(460.))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_size(px(12.))
+                    // With several panes, the one with the keyboard reads darker.
+                    .text_color(rgb(if self.pane_multi && self.pane_focused { BODY } else { 0xb0b0b5 }))
+                    .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(BODY)))
+                    .cursor_pointer()
+                    .when(!self.place.is_empty(), |d| {
+                        d.child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(rgb(if self.pane_multi && self.pane_focused { INK } else { MUTED })).child(self.place.clone()))
+                    })
+                    .when(self.title.is_some() || self.place.is_empty(), |d| {
+                        d.when(!self.place.is_empty(), |d| d.child(div().flex_none().text_color(rgb(FAINT)).child("·")))
+                            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
+                    })
+                    .child(div().flex_none().text_size(px(9.)).text_color(rgb(FAINT)).child("⌄"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::ToggleSwitcher))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .gap_0p5()
+                    .pl_2()
+                    .pr(px(12.))
+                    .child(self.render_run_controls(cx))
+                    .child(self.topbar_icon("top-files", "icons/files.svg", self.bench.open && self.bench.tab == Some(workbench::Tab::Files), false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_workbench(workbench::Tab::Files, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        self.topbar_icon(
+                            "top-changes",
+                            "icons/branch.svg",
+                            self.bench.open && self.bench.tab != Some(workbench::Tab::Files),
+                            self.bench.change_count() > 0,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_workbench(workbench::Tab::Changes, cx);
+                            cx.notify();
+                        })),
+                    )
+                    .child(self.topbar_icon("top-terminal", "icons/terminal.svg", self.term.open, false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if this.term.open {
+                                this.term.open = false;
+                                this.term.focused = false;
+                            } else {
+                                this.open_terminal();
+                            }
+                            cx.notify();
+                        },
+                    )))
+                    // One history button for the window: on the pane with the keyboard.
+                    .when(!self.pane_multi || self.pane_focused, |d| {
+                        d.child(self.topbar_icon("history", "icons/clock.svg", self.sidebar, false).on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_sidebar();
+                            cx.notify();
+                        })))
+                    })
+                    .child(div().mx_1().w(px(1.)).h(px(14.)).bg(rgba(0x00000014)))
+                    .child(self.topbar_icon("pane-split-right", "icons/split-right.svg", false, false).on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(shell::ShellEvent::Split(shell::Axis::Row));
+                    })))
+                    .child(self.topbar_icon("pane-split-down", "icons/split-down.svg", false, false).on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(shell::ShellEvent::Split(shell::Axis::Column));
+                    })))
+                    .when(self.pane_multi, |d| {
+                        d.child(
+                            self.topbar_icon(
+                                "pane-zoom",
+                                if self.pane_zoomed { "icons/restore.svg" } else { "icons/maximize.svg" },
+                                self.pane_zoomed,
+                                false,
+                            )
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::ToggleZoom))),
+                        )
+                        .when(!self.pane_zoomed, |d| {
+                            d.child(
+                                self.topbar_icon("pane-close", "icons/close.svg", false, false)
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::ClosePane))),
+                            )
+                        })
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
+/// Keep a dragged side panel between a usable minimum and leaving room for the chat.
+fn clamp_side(w: f32, window_w: f32) -> f32 {
+    w.clamp(320., (window_w - 380.).max(320.))
+}
+
+impl Gx {
+    /// The strip on the side panel's left edge that drags to resize it.
+    fn render_resize_handle(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("side-resize")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(-3.))
+            .w(px(6.))
+            .cursor(CursorStyle::ResizeLeftRight)
+            .when(self.resizing_side, |d| d.child(div().absolute().top_0().bottom_0().left(px(2.5)).w(px(1.)).bg(rgb(ACCENT))))
+            .hover(|s| s.bg(rgba(0x4a6cf722)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.resizing_side = true;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
+                // Double-click puts the panel back to its default width.
+                if ev.click_count() >= 2 {
+                    this.side_w = None;
+                    save_state("panel_width", "");
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
+    }
+
+    fn topbar_icon(&self, id: &'static str, icon: &'static str, on: bool, dot: bool) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .relative()
+            .size(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .hover(|s| s.bg(rgb(HOVER_BG)))
+            .cursor_pointer()
+            .child(svg().path(icon).size(px(15.)).text_color(rgb(if on { INK } else { MUTED })))
+            .when(dot && !on, |d| {
+                d.child(div().absolute().top(px(4.)).right(px(4.)).size(px(5.)).rounded_full().bg(rgb(ACCENT)))
+            })
+    }
+}
+
+impl EditorHost for Gx {
+    fn input_focus(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl EntityInputHandler for Gx {
+    fn text_for_range(&mut self, r: Range<usize>, actual: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        self.ed().ime_text_for_range(r, actual)
+    }
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        Some(self.ed().ime_selection())
+    }
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        if self.terminal_has_focus() {
+            return None;
+        }
+        if self.palette.is_some() {
+            self.query.ime_marked()
+        } else if self.browser.editing_address {
+            self.browser.address.ime_marked()
+        } else if self.bench.editing_message {
+            self.bench.message.ime_marked()
+        } else if self.bench.editing_code {
+            self.bench.code.ime_marked()
+        } else {
+            self.editor.ime_marked()
+        }
+    }
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        self.ed().ime_unmark();
+    }
+    fn replace_text_in_range(&mut self, r: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal_insert_text(text) {
+            cx.notify();
+            return;
+        }
+        self.ed().ime_replace(r, text);
+        self.edited();
+        cx.notify();
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        r: Option<Range<usize>>,
+        text: &str,
+        sel: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_has_focus() {
+            return;
+        }
+        self.ed().ime_replace_and_mark(r, text, sel);
+        self.edited();
+        cx.notify();
+    }
+    fn bounds_for_range(&mut self, r: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        self.ed().ime_bounds(r)
+    }
+    fn character_index_for_point(&mut self, p: gpui::Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        self.ed().ime_index_for_point(p)
+    }
+}
+
+impl Render for Gx {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let system_dark = matches!(window.appearance(), gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark);
+        theme::set_palette(None);
+        match self.appearance {
+            Appearance::Light => theme::set_dark(false),
+            Appearance::Dark => theme::set_dark(true),
+            Appearance::System => theme::set_dark(system_dark),
+            Appearance::Preset(i) => theme::set_palette(Some(theme::PRESETS[i.min(theme::PRESETS.len() - 1)].palette)),
+            Appearance::Custom => theme::set_palette(Some(self.live_custom_theme())),
+        }
+        theme::set_zoom(self.zoom);
+        // With the browser open the reading column narrows and its notes
+        // margin goes away, so both fit side by side.
+        let vp = window.viewport_size();
+        self.window_size = (f32::from(vp.width), f32::from(vp.height));
+        // The pane's width, which is the window's unless it's split.
+        let window_w = self.pane_rect(window).2;
+        let panel_w = match self.side_w {
+            Some(w) => clamp_side(w, window_w / self.zoom),
+            None => browser::panel_width(window_w) / self.zoom,
+        };
+        if self.browser.open || self.bench.open {
+            if self.browser.open {
+                self.browser.ensure(window);
+            }
+            let left = window_w / self.zoom - panel_w;
+            theme::set_columns((left - 110.).clamp(280., 580.), 0.);
+        } else {
+            // A narrow pane narrows the column, and drops the notes margin
+            // once it can't hang beside the column.
+            let pane = window_w / self.zoom;
+            let content = (pane - 64.).clamp(280., 580.);
+            let margin = if pane >= content + 2. * (48. + 220.) { 220. } else { 0. };
+            theme::set_columns(content, margin);
+        }
+        let page = if self.turns.is_empty() || self.replaying {
+            if self.replaying {
+                row(div().text_size(px(13.)).text_color(rgb(FAINT)).child("Opening conversation…"), None)
+            } else {
+                self.render_empty(cx)
+            }
+        } else {
+            self.render_turn(self.active.min(self.turns.len() - 1), cx)
+        };
+        let top_pad = if self.turns.is_empty() { 180. } else { 96. };
+
+        let side_open = self.browser.open || self.bench.open;
+        let main_w = window_w - if side_open { panel_w * self.zoom } else { 0. };
+        let drawer = self.term.open.then(|| swing_in(div().flex_none().w_full().child(self.render_terminal(main_w, window, cx)), "terminal-in".into(), 24.));
+
+        let main = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                div()
+                    .id("page")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .on_scroll_wheel(cx.listener(|this, _, _, _| this.follow = false))
+                    // Moving between turns swings the new one in.
+                    .child(div().flex().justify_center().pt(px(top_pad)).pb(px(140.)).child(swing_in(
+                        div().child(page),
+                        format!("turn-in-{}", if self.turns.is_empty() { usize::MAX } else { self.active }),
+                        12.,
+                    ))),
+            )
+            .when(self.turns.len() > 1, |d| {
+                d.child(div().absolute().left(px(26.)).top(relative(0.36)).child(self.render_minimap(cx)))
+            })
+            // Same at the bottom, under the model and mode pickers.
+            .child(div().absolute().bottom_0().left_0().right_0().h(px(64.)).bg(linear_gradient(
+                180.,
+                linear_color_stop(page_alpha(0.), 0.),
+                linear_color_stop(page_alpha(1.), 0.62),
+            )))
+            .child(
+                div()
+                    .absolute()
+                    .right(px(14.))
+                    .bottom(px(12.))
+                    .flex()
+                    .items_end()
+                    .gap_1()
+                    .children(self.render_context_meter())
+                    .children(self.render_mode_picker(cx))
+                    .child(self.render_model_picker(cx)),
+            )
+            .child(self.render_topbar(cx));
+        let main = div().flex_1().min_w_0().h_full().flex().flex_col().child(main).children(drawer);
+
+        let root = self.with_actions(div(), cx);
+        root
+            .size_full()
+            .relative()
+            .flex()
+            .bg(rgb(0xffffff))
+            .font_family(".SystemUIFont")
+            // While a web page has focus, gx's editing keys step aside so
+            // typing, Backspace and ⌘C reach the page. App shortcuts stay.
+            .key_context(if self.browser.page_focused && self.browser.open {
+                "GxPage"
+            } else if self.term.open && self.term.focused {
+                // Keys go to the shell; only app shortcuts stay.
+                "GxTerm"
+            } else {
+                "Gx"
+            })
+            .on_key_down(cx.listener(Self::terminal_key_down))
+            .track_focus(&self.focus)
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.add_attachments(paths.paths());
+                cx.notify();
+            }))
+            // A click anywhere in gx takes keyboard focus back from the page.
+            .capture_any_mouse_down(cx.listener(|this, _, window, _| {
+                // The terminal takes focus back in its own mouse-down.
+                this.term.focused = false;
+                if this.browser.open {
+                    this.browser.release_focus();
+                    window.focus(&this.focus);
+                }
+            }))
+            .child(main)
+            .when(self.browser.open || self.bench.open, |d| {
+                // The browser's page is a native view that can't move with
+                // gpui, so only the workbench swings in.
+                let panel = if self.browser.open {
+                    self.render_browser(panel_w, cx)
+                } else {
+                    swing_x(div().h_full().flex_none().child(self.render_workbench(panel_w, cx)), "workbench-in".into(), 36.).into_any_element()
+                };
+                d.child(div().relative().h_full().flex_none().child(panel).child(self.render_resize_handle(cx)))
+            })
+            .when(self.sidebar, |d| d.child(self.render_sidebar(cx)))
+            .when(self.palette.is_some(), |d| d.child(self.render_palette(cx)))
+            .when(self.settings, |d| d.child(self.render_settings(cx)))
+    }
+}
+
+// ---------- helpers ----------
+
+/// One paragraph of plain text from a markdown reply, for previews.
+fn preview_text(md: &str) -> String {
+    let mut out = String::new();
+    for line in md.lines() {
+        let l = line.trim().trim_start_matches(['#', '>', '-', '*', ' ']);
+        if l.is_empty() || l.starts_with("```") {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&l.replace("**", "").replace('`', ""));
+        if out.len() > 400 {
+            break;
+        }
+    }
+    out
+}
+
+/// Content column plus a margin column, so notes sit beside their paragraph.
+/// Only the content column takes layout width; the notes hang off its right
+/// edge, so the reading column stays centred in the window.
+fn row(content: impl IntoElement, margin: Option<AnyElement>) -> AnyElement {
+    let w = theme::content_w();
+    div()
+        .relative()
+        .w(px(w))
+        .flex_none()
+        .child(content)
+        .when(theme::margin_w() > 0. && margin.is_some(), |d| {
+            d.child(div().absolute().top(px(3.)).left(px(w + 48.)).w(px(theme::margin_w())).children(margin))
+        })
+        .into_any_element()
+}
+
+fn fade_in(el: impl IntoElement + Styled + 'static, id: String) -> impl IntoElement {
+    swing_in(el, id, 10.)
+}
+
+/// Fade in while rising `dist` points, swinging a hair past and settling.
+pub fn swing_in(el: impl IntoElement + Styled + 'static, id: String, dist: f32) -> impl IntoElement {
+    el.with_animation(
+        ElementId::Name(id.into()),
+        // gpui wants eased progress within 0–1, so the overshoot is applied here.
+        Animation::new(Duration::from_millis(SWING_MS)),
+        move |el, t| {
+            let d = theme::swing(t);
+            el.relative().top(px(dist * (1. - d))).opacity((t * 2.2).min(1.))
+        },
+    )
+}
+
+/// Slide in from the side by `dist` points (negative: from the left), with the same swing.
+pub fn swing_x(el: impl IntoElement + Styled + 'static, id: String, dist: f32) -> impl IntoElement {
+    el.with_animation(
+        ElementId::Name(id.into()),
+        Animation::new(Duration::from_millis(SWING_MS)),
+        move |el, t| {
+            let d = theme::swing(t);
+            el.relative().left(px(dist * (1. - d))).opacity((t * 2.2).min(1.))
+        },
+    )
+}
+
+/// The page colour at some opacity.
+fn page_alpha(a: f32) -> gpui::Hsla {
+    let mut c: gpui::Hsla = rgb(0xffffff).into();
+    c.a = a;
+    c
+}
+
+/// A band of page colour: `solid` 1 for a flat fill, 0 to fade out along `angle`.
+fn page_fade(angle: f32, solid: f32) -> gpui::Background {
+    linear_gradient(angle, linear_color_stop(page_alpha(1.), 0.), linear_color_stop(page_alpha(solid), 1.))
+}
+
+/// How long every open, switch and reveal takes.
+const SWING_MS: u64 = 340;
+
+fn working_dot() -> impl IntoElement {
+    div()
+        .size(px(6.))
+        .rounded_full()
+        .bg(rgb(ACCENT))
+        .with_animation("working", Animation::new(Duration::from_millis(1400)).repeat(), |el, d| {
+            el.opacity(0.25 + 0.75 * (1. - (2. * d - 1.).abs()))
+        })
+}
+
+fn menu_panel() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .p_1p5()
+        .rounded_xl()
+        .bg(rgba(0xffffffee))
+        .border_1()
+        .border_color(rgba(0x0000000d))
+        .shadow_lg()
+        .text_size(px(12.5))
+}
+
+fn menu_row(id: ElementId, active: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_1p5()
+        .rounded_md()
+        .text_color(rgb(if active { INK } else { BODY }))
+        .when(active, |d| d.bg(rgb(HOVER_BG)))
+        .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(INK)))
+        .cursor_pointer()
+}
+
+fn render_plan(entries: &[PlanEntry]) -> AnyElement {
+    let done = entries.iter().filter(|e| e.status == "completed").count();
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .text_size(px(13.))
+        .line_height(relative(1.5))
+        .child(div().text_size(px(11.5)).text_color(rgb(MUTED)).child(format!("Plan  ·  {done} of {}", entries.len())));
+    for e in entries {
+        let (mark, mark_color, text_color) = match e.status.as_str() {
+            "completed" => ("✓", 0x9fb59f, FAINT),
+            "in_progress" => ("●", ACCENT, INK),
+            _ => ("○", FAINT, BODY),
+        };
+        let mut text = div().text_color(rgb(text_color)).child(e.content.clone());
+        if e.status == "completed" {
+            text = text.line_through();
+        }
+        col = col.child(div().flex().gap_2().child(div().w(px(12.)).flex_none().text_color(rgb(mark_color)).child(mark)).child(text));
+    }
+    row(col, None)
+}
+
+/// Attachment chips. With `removable`, each gets a × that drops it.
+fn render_chips(items: &[Attachment], removable: Option<()>, cx: &mut Context<Gx>) -> AnyElement {
+    let mut line = div().flex().flex_wrap().gap_2();
+    for (i, a) in items.iter().enumerate() {
+        let mut chip = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(40.))
+            .pl_1()
+            .pr_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(0xe9e9ec))
+            .bg(rgb(0xfafafb))
+            .text_size(px(12.))
+            .text_color(rgb(BODY));
+        chip = match a {
+            Attachment::Image { image, .. } => {
+                chip.child(gpui::img(image.clone()).size(px(32.)).rounded_md().object_fit(gpui::ObjectFit::Cover))
+            }
+            Attachment::File { .. } => chip.child(
+                div().size(px(32.)).rounded_md().bg(rgb(0xefeff2)).flex().items_center().justify_center().text_size(px(13.)).text_color(rgb(MUTED)).child("📄"),
+            ),
+            Attachment::Text { .. } => chip.child(
+                div()
+                    .size(px(32.))
+                    .rounded_md()
+                    .bg(rgb(0xefeff2))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family("Menlo")
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .child(">_"),
+            ),
+        };
+        chip = chip.child(div().max_w(px(160.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(a.name()));
+        if removable.is_some() {
+            chip = chip.child(
+                div()
+                    .id(ElementId::NamedInteger("unattach".into(), i as u64))
+                    .text_color(rgb(FAINT))
+                    .hover(|s| s.text_color(rgb(INK)))
+                    .cursor_pointer()
+                    .child("×")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if i < this.attachments.len() {
+                            this.attachments.remove(i);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        line = line.child(chip);
+    }
+    line.into_any_element()
+}
+
+fn render_table(rows: Vec<Vec<(String, md::Spans)>>, header: bool) -> impl IntoElement {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let mut table = div().flex().flex_col().text_size(px(13.5)).line_height(relative(1.5)).text_color(rgb(BODY));
+    for (r, cells) in rows.into_iter().enumerate() {
+        let is_head = header && r == 0;
+        let mut line = div().flex().gap_4().py_1p5().border_b_1().border_color(rgb(if is_head { 0xdedee2 } else { 0xf0f0f2 }));
+        if is_head {
+            line = line.font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK));
+        }
+        let mut cells = cells.into_iter();
+        for _ in 0..cols {
+            let (text, spans) = cells.next().unwrap_or_default();
+            let styled = StyledText::new(SharedString::from(text)).with_highlights(normalize(span_styles(&spans)));
+            line = line.child(div().flex_1().flex_basis(px(0.)).min_w_0().child(styled));
+        }
+        table = table.child(line);
+    }
+    table
+}
+
+fn span_styles(spans: &md::Spans) -> Vec<(Range<usize>, HighlightStyle)> {
+    spans
+        .iter()
+        .map(|(r, s)| {
+            let style = match s {
+                md::Span::Bold => HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() },
+                md::Span::Italic => HighlightStyle { font_style: Some(FontStyle::Italic), ..Default::default() },
+                md::Span::Strike => HighlightStyle {
+                    strikethrough: Some(StrikethroughStyle { thickness: px(1.), color: Some(rgb(MUTED).into()) }),
+                    color: Some(rgb(MUTED).into()),
+                    ..Default::default()
+                },
+                md::Span::Code => HighlightStyle {
+                    background_color: Some(rgb(0xf5f5f7).into()),
+                    color: Some(rgb(0x2c2c30).into()),
+                    ..Default::default()
+                },
+                md::Span::Link => HighlightStyle { color: Some(rgb(ACCENT).into()), ..Default::default() },
+            };
+            (r.clone(), style)
+        })
+        .collect()
+}
+
+fn token_style(tok: md::Tok) -> HighlightStyle {
+    color(match tok {
+        md::Tok::Keyword => 0x8e3ab8,
+        md::Tok::Str => 0x2f7d32,
+        md::Tok::Comment => 0xa0a0a5,
+        md::Tok::Number => 0xb5541c,
+        md::Tok::Type => 0x2b6cb0,
+    })
+}
+
+fn render_diff(workspace: &std::path::Path, path: &str, old: &str, new: &str) -> AnyElement {
+    const MAX: usize = 40;
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let prefix = old_lines.iter().zip(&new_lines).take_while(|(a, b)| a == b).count();
+    let suffix = old_lines[prefix..]
+        .iter()
+        .rev()
+        .zip(new_lines[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let removed = &old_lines[prefix..old_lines.len() - suffix];
+    let added = &new_lines[prefix..new_lines.len() - suffix];
+
+    let mut lines: Vec<(char, &str)> = Vec::new();
+    lines.extend(removed.iter().map(|l| ('-', *l)));
+    lines.extend(added.iter().map(|l| ('+', *l)));
+    let hidden = lines.len().saturating_sub(MAX);
+    lines.truncate(MAX);
+
+    let mut code = div().flex().flex_col().py_2().font_family("Menlo").text_size(px(11.5)).line_height(relative(1.7));
+    for (sign, line) in &lines {
+        let (bg, fg) = if *sign == '+' { (rgba(0x34c75914), rgb(0x2d6a3e)) } else { (rgba(0xff3b3012), rgb(0x9b2c2c)) };
+        code = code.child(div().px_3().bg(bg).text_color(fg).whitespace_nowrap().child(format!("{sign} {line}")));
+    }
+    if hidden > 0 {
+        code = code.child(div().px_3().text_color(rgb(MUTED)).child(format!("… {hidden} more lines")));
+    }
+    // Show paths relative to the project; agents send absolute or relative ones.
+    let short = std::path::Path::new(path)
+        .strip_prefix(workspace)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| {
+            // macOS reports /private/tmp for /tmp and the like, so fall back to a short tail.
+            let ws_name = workspace.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match path.split_once(&format!("/{ws_name}/")) {
+                Some((_, rest)) if !ws_name.is_empty() => rest.to_string(),
+                _ => path.to_string(),
+            }
+        });
+    let stats = format!("+{}  −{}", added.len(), removed.len());
+    let el = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .text_size(px(11.5))
+                .child(div().text_color(rgb(MUTED)).child(short))
+                .child(div().text_color(rgb(FAINT)).child(stats)),
+        )
+        .child(div().rounded_md().bg(rgb(0xf9f9fa)).border_1().border_color(rgba(0x0000000a)).overflow_hidden().child(code));
+    row(fade_in(el, format!("diff-{path}")), None)
+}
+
+fn button(
+    id: ElementId,
+    label: String,
+    c: u32,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .text_size(px(13.))
+        .text_color(rgb(c))
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .hover(|s| s.bg(rgb(HOVER_BG)))
+        .cursor_pointer()
+        .child(label)
+        .on_click(on_click)
+}
+
+fn color(c: u32) -> HighlightStyle {
+    HighlightStyle { color: Some(rgb(c).into()), ..Default::default() }
+}
+
+fn floor_boundary(s: &str, mut i: usize) -> usize {
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// GPUI wants highlight ranges sorted and non-overlapping; split overlaps so later
+/// styles win where they cover the same text.
+fn normalize(highlights: Vec<(Range<usize>, HighlightStyle)>) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut points: Vec<usize> = highlights.iter().flat_map(|(r, _)| [r.start, r.end]).collect();
+    points.sort_unstable();
+    points.dedup();
+    let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    for w in points.windows(2) {
+        let seg = w[0]..w[1];
+        let mut style: Option<HighlightStyle> = None;
+        for (r, s) in &highlights {
+            if r.start <= seg.start && seg.end <= r.end {
+                style = Some(match style {
+                    Some(prev) => prev.highlight(*s),
+                    None => *s,
+                });
+            }
+        }
+        if let Some(s) = style {
+            out.push((seg, s));
+        }
+    }
+    out
+}
+
+fn push_model(models: &mut Vec<ModelOption>, m: &Value, group: Option<String>) {
+    if let Some(value) = m["value"].as_str() {
+        let mut name = m["name"].as_str().unwrap_or(value).to_string();
+        let mut group = group;
+        // fx names models by their id ("anthropic/claude-sonnet-5.5"): group by provider.
+        if group.is_none() {
+            if let Some((provider, rest)) = name.split_once('/') {
+                group = Some(provider.to_string());
+                name = rest.to_string();
+            }
+        }
+        models.push(ModelOption { value: value.to_string(), name, group });
+    }
+    // Keep each provider's models together.
+    models.sort_by(|a, b| a.group.cmp(&b.group));
+}
+
+/// fx sends some housekeeping notices as message text; show them as quiet hints.
+fn is_fx_notice(text: &str) -> bool {
+    text.starts_with("skill discovery warning") || text.starts_with("[context]")
+}
+
+fn describe_tool(title: &str, raw: &Value) -> String {
+    // OpenCode names tools in lowercase ("read", "edit").
+    let mut chars = title.chars();
+    let title = match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    };
+    let title = title.as_str();
+    let target = ["path", "file_path", "filePath", "command", "cmd", "pattern", "query", "url"]
+        .iter()
+        .find_map(|k| raw.get(*k).and_then(Value::as_str))
+        .map(|s| clip(s.lines().next().unwrap_or_default(), 70));
+    match target {
+        Some(t) if !title.contains(&t) => format!("{title} {t}"),
+        _ => title.to_string(),
+    }
+}
+
+fn edit_from_input(name: &str, raw: &Value) -> Option<(String, String, String)> {
+    let path = raw.get("path").or(raw.get("file_path")).or(raw.get("filePath"))?.as_str()?.to_string();
+    let s = |k: &str| raw.get(k).and_then(Value::as_str).map(str::to_string);
+    let old = s("old_string").or(s("old_text")).or(s("oldString"));
+    let new = s("new_string").or(s("new_text")).or(s("newString"));
+    if let (Some(old), Some(new)) = (old, new) {
+        return Some((path, old, new));
+    }
+    if name.contains("write") {
+        return Some((path, String::new(), s("content")?));
+    }
+    None
+}
+
+fn summarize_input(input: &Value) -> Vec<String> {
+    let Some(obj) = input.as_object() else { return Vec::new() };
+    let mut out = Vec::new();
+    for key in ["command", "cmd", "path", "file_path", "pattern", "query", "url", "description"] {
+        if let Some(v) = obj.get(key).and_then(Value::as_str) {
+            let prefix = if key == "command" || key == "cmd" { "$ " } else { "" };
+            for line in v.lines().take(4) {
+                out.push(format!("{prefix}{}", clip(line, 140)));
+            }
+        }
+    }
+    out
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max).collect::<String>())
+    }
+}
+
+/// "2026-11-24T09:15:00Z" → "3h ago". Falls back to the date.
+fn relative_time(iso: &str) -> String {
+    let parse = || -> Option<i64> {
+        let (date, time) = iso.split_once('T')?;
+        let mut d = date.split('-').map(|x| x.parse::<i64>().ok());
+        let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+        let mut t = time.trim_end_matches('Z').split([':', '.', '+']).map(|x| x.parse::<i64>().ok());
+        let (h, mi, s) = (t.next()??, t.next()??, t.next().flatten().unwrap_or(0));
+        // Days from civil (Howard Hinnant).
+        let y2 = if m <= 2 { y - 1 } else { y };
+        let era = y2.div_euclid(400);
+        let yoe = y2 - era * 400;
+        let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        Some((era * 146097 + doe - 719468) * 86400 + h * 3600 + mi * 60 + s)
+    };
+    let Some(then) = parse() else { return iso.split('T').next().unwrap_or(iso).to_string() };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(then);
+    let secs = (now - then).max(0);
+    match secs {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86399 => format!("{}h ago", secs / 3600),
+        86400..=604799 => format!("{}d ago", secs / 86400),
+        _ => iso.split('T').next().unwrap_or(iso).to_string(),
+    }
+}
+
+// ---------- assets ----------
+
+const CLOCK_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>"#;
+
+const BRANCH_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2.2"/><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="7" r="2.2"/><path d="M6 7.2v9.6"/><path d="M18 9.2c0 4.3-6 3.6-11 7.6"/></svg>"#;
+const FILES_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>"#;
+const TERMINAL_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M7.5 10l2.5 2.2-2.5 2.2"/><path d="M12.5 15h4"/></svg>"#;
+const SPLIT_RIGHT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M12 4.5v15"/></svg>"#;
+const SPLIT_DOWN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M3 12h18"/></svg>"#;
+const MAXIMIZE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4l-7 7"/><path d="M10 20H4v-6"/><path d="M4 20l7-7"/></svg>"#;
+const RESTORE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M19 11h-6V5"/><path d="M13 11l7-7"/><path d="M5 13h6v6"/><path d="M11 13l-7 7"/></svg>"#;
+const CLOSE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12"/><path d="M18 6L6 18"/></svg>"#;
+
+const CHEVRON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg>"#;
+
+struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        Ok(match path {
+            "icons/clock.svg" => Some(Cow::Borrowed(CLOCK_SVG.as_bytes())),
+            "icons/branch.svg" => Some(Cow::Borrowed(BRANCH_SVG.as_bytes())),
+            "icons/files.svg" => Some(Cow::Borrowed(FILES_SVG.as_bytes())),
+            "icons/chevron.svg" => Some(Cow::Borrowed(CHEVRON_SVG.as_bytes())),
+            "icons/terminal.svg" => Some(Cow::Borrowed(TERMINAL_SVG.as_bytes())),
+            "icons/split-right.svg" => Some(Cow::Borrowed(SPLIT_RIGHT_SVG.as_bytes())),
+            "icons/split-down.svg" => Some(Cow::Borrowed(SPLIT_DOWN_SVG.as_bytes())),
+            "icons/maximize.svg" => Some(Cow::Borrowed(MAXIMIZE_SVG.as_bytes())),
+            "icons/restore.svg" => Some(Cow::Borrowed(RESTORE_SVG.as_bytes())),
+            "icons/close.svg" => Some(Cow::Borrowed(CLOSE_SVG.as_bytes())),
+            _ => None,
+        })
+    }
+
+    fn list(&self, _path: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Small settings files under ~/.gx: "workspace", "agent".
+fn state_file(name: &str) -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gx").join(name))
+}
+
+fn save_state(name: &str, value: &str) {
+    if let Some(file) = state_file(name) {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, value.as_bytes());
+    }
+}
+
+fn load_state(name: &str) -> Option<String> {
+    state_file(name).and_then(|f| std::fs::read_to_string(f).ok()).map(|s| s.trim().to_string())
+}
+
+fn save_workspace(path: &std::path::Path) {
+    save_state("workspace", &path.to_string_lossy());
+}
+
+fn main() {
+    // A folder passed on the command line wins; a Dock launch (cwd "/")
+    // reopens the last folder, or asks for one.
+    let launched_from_dock = std::env::current_dir().map(|d| d == PathBuf::from("/")).unwrap_or(true);
+    let saved = load_state("workspace").map(PathBuf::from).filter(|p| p.is_dir());
+    let workspace = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .or(if launched_from_dock { saved } else { std::env::current_dir().ok() })
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let workspace = workspace.canonicalize().unwrap_or(workspace);
+    if launched_from_dock {
+        mcp::adopt_login_path();
+    }
+
+    Application::new().with_assets(Assets).run(move |cx: &mut App| {
+        cx.bind_keys(key_bindings());
+        if let Err(e) = cx.text_system().add_fonts(vec![Cow::Borrowed(file_icons::FONT)]) {
+            eprintln!("gx: couldn't load the file icon font: {e}");
+        }
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.set_menus(panels::menus());
+        let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("gx".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(12.), px(12.))),
+                }),
+                ..Default::default()
+            },
+            |window, cx| cx.new(|cx| shell::Shell::new(workspace.clone(), window, cx)),
+        )
+        .unwrap();
+        cx.activate(true);
+    });
+}

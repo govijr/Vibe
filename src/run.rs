@@ -1,0 +1,619 @@
+//! The Run button.
+//!
+//! gx doesn't guess how to start a project. The agent says so with the
+//! `run_configure` tool (its instructions tell it to, whenever it makes
+//! something runnable), and gx keeps that in `.gx/run.json`. A project can
+//! have several targets (a web dev server, a Mac app, an API…): with one,
+//! the button runs it; with more, it opens a menu of them.
+//!
+//! Each target runs in its own terminal tab. A target with a page opens in
+//! the browser panel once its server answers, and if it crashes or the page
+//! throws, one click hands the error back to the agent.
+
+use std::{
+    collections::HashMap,
+    net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use gpui::{div, prelude::*, AnyElement, Context, ElementId, FontWeight, MouseButton};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    browser_mcp::Call,
+    menu_panel, menu_row,
+    theme::{px, rgb, rgba},
+    Gx, Status, DANGER, FAINT, HOVER_BG, INK, MUTED,
+};
+
+/// One thing in the project that can be run.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct Target {
+    pub name: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct RunFile {
+    #[serde(default)]
+    targets: Vec<Target>,
+}
+
+/// The first version of run.json held one command.
+#[derive(Deserialize)]
+struct OldRunFile {
+    command: String,
+    url: Option<String>,
+    label: Option<String>,
+}
+
+type Reply = mpsc::Sender<Result<String, String>>;
+
+/// A target while it runs.
+struct Live {
+    tab: u64,
+    started: Instant,
+    /// Whether its page has been opened in the browser panel.
+    opened: bool,
+    last_probe: Option<Instant>,
+    /// A `run_app` call waiting for the first seconds of output.
+    reply: Option<Reply>,
+}
+
+#[derive(Default)]
+pub struct Runner {
+    /// The workspace `targets` were read for.
+    loaded_for: Option<PathBuf>,
+    targets: Vec<Target>,
+    live: HashMap<String, Live>,
+    /// Target name, exit code and last output, when a run crashed.
+    failed: Option<(String, Option<i32>, String)>,
+    /// How many page errors the user has already sent to the agent.
+    errors_sent: usize,
+    /// Which target's page is in the browser panel.
+    page_of: Option<String>,
+    pub menu: bool,
+}
+
+/// How long Run waits for a server before giving up on opening its page.
+const URL_WAIT: Duration = Duration::from_secs(180);
+/// How long `run_app` watches the output before answering.
+const REPLY_AFTER: Duration = Duration::from_secs(8);
+
+fn config_path(workspace: &Path) -> PathBuf {
+    workspace.join(".gx").join("run.json")
+}
+
+fn parse(text: &str) -> Vec<Target> {
+    let targets = match serde_json::from_str::<RunFile>(text) {
+        Ok(f) if !f.targets.is_empty() => f.targets,
+        _ => match serde_json::from_str::<OldRunFile>(text) {
+            Ok(o) => vec![Target { name: o.label.unwrap_or_else(|| "App".into()), command: o.command, url: o.url }],
+            Err(_) => Vec::new(),
+        },
+    };
+    targets.into_iter().filter(|t| !t.command.trim().is_empty() && !t.name.trim().is_empty()).collect()
+}
+
+fn load(workspace: &Path) -> Vec<Target> {
+    std::fs::read_to_string(config_path(workspace)).map(|t| parse(&t)).unwrap_or_default()
+}
+
+fn save(workspace: &Path, targets: &[Target]) -> Result<(), String> {
+    let path = config_path(workspace);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
+    }
+    let text = serde_json::to_string_pretty(&RunFile { targets: targets.to_vec() }).unwrap_or_default();
+    std::fs::write(&path, text + "\n").map_err(|e| format!("Couldn't write {}: {e}", path.display()))
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// The first local web address a dev server printed, if any.
+fn find_url(output: &str) -> Option<String> {
+    const HOSTS: [&str; 4] = ["http://localhost:", "http://127.0.0.1:", "http://0.0.0.0:", "http://[::1]:"];
+    let mut best: Option<(usize, &str)> = None;
+    for h in HOSTS {
+        if let Some(i) = output.find(h) {
+            if best.is_none_or(|(b, _)| i < b) {
+                best = Some((i, h));
+            }
+        }
+    }
+    let (i, _) = best?;
+    let url: String = output[i..]
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
+        .collect();
+    let url = url.trim_end_matches(['.', ';']).replace("0.0.0.0", "localhost");
+    // Needs at least a digit of port.
+    url.split(':').nth(2).filter(|p| p.starts_with(|c: char| c.is_ascii_digit())).map(|_| url.clone())
+}
+
+/// Whether something accepts connections at the URL's host and port.
+fn answers(url: &str) -> bool {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && !h.ends_with(':') => (h, p.parse::<u16>().ok()),
+        _ => (host_port, None),
+    };
+    let port = port.unwrap_or(if url.starts_with("https") { 443 } else { 80 });
+    let addrs: Vec<SocketAddr> = match host.trim_matches(['[', ']']) {
+        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" => {
+            vec![SocketAddr::from(([127, 0, 0, 1], port)), SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], port))]
+        }
+        // Not a local server: nothing to wait for.
+        _ => return true,
+    };
+    addrs.iter().any(|a| TcpStream::connect_timeout(a, Duration::from_millis(40)).is_ok())
+}
+
+impl Gx {
+    fn is_live(&self, name: &str) -> bool {
+        self.run.live.contains_key(name)
+    }
+
+    /// Start a target, or restart it if it's running.
+    fn start_target(&mut self, name: &str) -> Result<u64, String> {
+        self.reload_run_config();
+        let Some(t) = self.run.targets.iter().find(|t| same_name(&t.name, name)).cloned() else {
+            let known: Vec<&str> = self.run.targets.iter().map(|t| t.name.as_str()).collect();
+            return Err(if known.is_empty() {
+                "This project has nothing to run yet. Call run_configure first.".into()
+            } else {
+                format!("No run target named \"{name}\". This project has: {}.", known.join(", "))
+            });
+        };
+        self.stop_target(&t.name);
+        let tab = self.spawn_command_tab(&t.command)?;
+        self.run.live.insert(t.name.clone(), Live { tab, started: Instant::now(), opened: false, last_probe: None, reply: None });
+        if self.run.failed.as_ref().is_some_and(|(n, ..)| *n == t.name) {
+            self.run.failed = None;
+        }
+        Ok(tab)
+    }
+
+    fn stop_target(&mut self, name: &str) {
+        if let Some(live) = self.run.live.remove(name) {
+            self.interrupt_tab(live.tab);
+            if let Some(reply) = live.reply {
+                let _ = reply.send(Err("It was stopped before it reported.".into()));
+            }
+        }
+    }
+
+    fn start_all(&mut self) {
+        let names: Vec<String> = self.run.targets.iter().map(|t| t.name.clone()).collect();
+        for n in names {
+            if let Err(e) = self.start_target(&n) {
+                self.flash = Some(e);
+            }
+        }
+    }
+
+    fn stop_all(&mut self) {
+        let names: Vec<String> = self.run.live.keys().cloned().collect();
+        for n in names {
+            self.stop_target(&n);
+        }
+    }
+
+    fn reload_run_config(&mut self) {
+        self.run.targets = load(&self.workspace);
+        self.run.loaded_for = Some(self.workspace.clone());
+    }
+
+    /// Called every frame from `tick`.
+    pub fn tick_run(&mut self) {
+        if self.run.loaded_for.as_deref() != Some(self.workspace.as_path()) {
+            // A different project: forget the last one's runs.
+            self.stop_all();
+            self.run.failed = None;
+            self.run.menu = false;
+            self.reload_run_config();
+        }
+        let names: Vec<String> = self.run.live.keys().cloned().collect();
+        for name in names {
+            self.tick_target(&name);
+        }
+    }
+
+    fn tick_target(&mut self, name: &str) {
+        let Some(tab) = self.run.live.get(name).map(|l| l.tab) else { return };
+        let Some((exited, code, output)) = self.command_tab_state(tab, 80) else {
+            // The user closed the tab.
+            self.stop_target(name);
+            return;
+        };
+        if exited {
+            let live = self.run.live.remove(name).unwrap();
+            // 130 is Ctrl-C: stopped on purpose, not a crash.
+            if code != Some(0) && code != Some(130) {
+                self.run.failed = Some((name.to_string(), code, output.clone()));
+            }
+            if let Some(reply) = live.reply {
+                let code = code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into());
+                let _ = reply.send(Ok(format!("{name} exited with code {code} (tab {tab}).\n\n{output}")));
+            }
+            return;
+        }
+        let url = self.run.targets.iter().find(|t| t.name == name).and_then(|t| t.url.clone());
+        let live = self.run.live.get_mut(name).unwrap();
+        let elapsed = live.started.elapsed();
+        let mut open = None;
+        if !live.opened && elapsed < URL_WAIT {
+            let due = live.last_probe.is_none_or(|t| t.elapsed() >= Duration::from_millis(400));
+            if let Some(url) = url.or_else(|| find_url(&output)).filter(|_| due) {
+                live.last_probe = Some(Instant::now());
+                if answers(&url) {
+                    live.opened = true;
+                    open = Some(url);
+                }
+            }
+        }
+        let opened = live.opened;
+        let reply = if live.reply.is_some() && (elapsed >= REPLY_AFTER || opened) { live.reply.take() } else { None };
+        if let Some(url) = open {
+            self.open_browser(Some(&url));
+            self.run.page_of = Some(name.to_string());
+            self.run.errors_sent = 0;
+            self.browser.page_errors.clear();
+        }
+        if let Some(reply) = reply {
+            let page = if opened { format!(" Its page is open in the browser panel at {}.", self.browser.url) } else { String::new() };
+            let _ = reply.send(Ok(format!("{name} is running in terminal tab {tab}.{page} Output so far:\n\n{output}")));
+        }
+    }
+
+    /// Errors the user can hand to the agent: a crash, or the page's errors.
+    fn run_errors(&self) -> Option<(String, String)> {
+        if let Some((name, code, output)) = &self.run.failed {
+            let cmd = self.run.targets.iter().find(|t| t.name == *name).map(|t| t.command.as_str()).unwrap_or_default();
+            let code = code.map(|c| format!(" with exit code {c}")).unwrap_or_default();
+            return Some((
+                format!("Fix the crash when running {name}"),
+                format!(
+                    "I ran \"{name}\" with `{cmd}` and it stopped{code}. The last output:\n\n```\n{}\n```\n\n\
+                     Find the cause and fix it, then start it again with run_app (name \"{name}\") to check it works.",
+                    output.trim()
+                ),
+            ));
+        }
+        let page_of = self.run.page_of.as_ref().filter(|n| self.is_live(n))?;
+        let new = self.browser.page_errors.len().saturating_sub(self.run.errors_sent);
+        if new > 0 {
+            let errors = self.browser.page_errors[self.run.errors_sent..].join("\n\n");
+            return Some((
+                format!("Fix the errors on {page_of}'s page"),
+                format!(
+                    "The page of \"{page_of}\" ({}) reported these errors in the browser:\n\n```\n{}\n```\n\n\
+                     Find the cause and fix them, then reload the page with the browser tools to check.",
+                    self.browser.url,
+                    errors.trim()
+                ),
+            ));
+        }
+        None
+    }
+
+    fn can_prompt(&self) -> bool {
+        matches!(self.status, Status::Ready) && self.session_id.is_some() && !self.busy()
+    }
+
+    fn fix_run_errors(&mut self) {
+        let Some((shown, prompt)) = self.run_errors() else { return };
+        if !self.can_prompt() {
+            self.flash = Some(self.wait_message());
+            return;
+        }
+        self.run.failed = None;
+        self.run.errors_sent = self.browser.page_errors.len();
+        self.send(shown, prompt, Vec::new());
+    }
+
+    /// Ask the agent to work out what this project can run.
+    fn set_up_run(&mut self) {
+        if !self.can_prompt() {
+            self.flash = Some(self.wait_message());
+            return;
+        }
+        self.run.menu = false;
+        self.send(
+            "Set up the Run button for this project".into(),
+            "Make this project runnable with one click from gx's Run button. Work out everything in it \
+             that can be run (a web dev server, a desktop or mobile app, an API, a CLI…) by reading its \
+             README, package.json, Cargo.toml, Makefile, Xcode project and so on, and add anything missing \
+             that they need to start. Call run_configure once per target with a short name, the single \
+             command that gets it running from a fresh checkout, and its local URL if it serves one; remove \
+             any listed target that no longer works. Then call run_app for each and check it actually works."
+                .into(),
+            Vec::new(),
+        );
+    }
+
+    /// `run_configure` and `run_app` from the agent.
+    pub fn handle_run_call(&mut self, call: Call) {
+        let args = &call.args;
+        let s = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+        let reply = match call.tool.as_str() {
+            "run_configure" => {
+                self.reload_run_config();
+                let name = s("name").or_else(|| s("label")).unwrap_or_else(|| "App".into());
+                let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+                let at = self.run.targets.iter().position(|t| same_name(&t.name, &name));
+                let result = if remove {
+                    match at {
+                        Some(i) => {
+                            let t = self.run.targets.remove(i);
+                            self.stop_target(&t.name);
+                            Ok(format!("Removed \"{}\".", t.name))
+                        }
+                        None => Err(format!("No run target named \"{name}\".")),
+                    }
+                } else {
+                    match s("command") {
+                        None => Err("command is empty".to_string()),
+                        Some(command) => {
+                            let t = Target { name: name.clone(), command, url: s("url") };
+                            let msg = format!(
+                                "Saved \"{}\": `{}`{}.",
+                                t.name,
+                                t.command,
+                                t.url.as_deref().map(|u| format!(", opens {u}")).unwrap_or_default()
+                            );
+                            match at {
+                                Some(i) => self.run.targets[i] = t,
+                                None => self.run.targets.push(t),
+                            }
+                            Ok(msg)
+                        }
+                    }
+                };
+                result.and_then(|msg| {
+                    save(&self.workspace, &self.run.targets)?;
+                    let all: Vec<&str> = self.run.targets.iter().map(|t| t.name.as_str()).collect();
+                    Ok(format!(
+                        "{msg} The Run button now offers: {}. Call run_app to start one.",
+                        if all.is_empty() { "nothing".to_string() } else { all.join(", ") }
+                    ))
+                })
+            }
+            "run_app" => {
+                self.reload_run_config();
+                let names: Vec<String> = match s("name") {
+                    Some(n) => vec![n],
+                    None => self.run.targets.iter().map(|t| t.name.clone()).collect(),
+                };
+                if names.is_empty() {
+                    Err("This project has nothing to run yet. Call run_configure first.".into())
+                } else if names.len() == 1 {
+                    match self.start_target(&names[0]) {
+                        Ok(_) => {
+                            let key = self.run.targets.iter().find(|t| same_name(&t.name, &names[0])).map(|t| t.name.clone());
+                            if let Some(live) = key.and_then(|k| self.run.live.get_mut(&k)) {
+                                live.reply = Some(call.reply);
+                                return;
+                            }
+                            Ok("Started.".into())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    let mut out = Vec::new();
+                    for n in &names {
+                        out.push(match self.start_target(n) {
+                            Ok(tab) => format!("{n}: started in terminal tab {tab}"),
+                            Err(e) => format!("{n}: {e}"),
+                        });
+                    }
+                    Ok(format!(
+                        "{}\n\nCall terminal_read with a tab id to see each one's output, or run_app with a name to start one and wait for it.",
+                        out.join("\n")
+                    ))
+                }
+            }
+            other => Err(format!("Unknown tool: {other}")),
+        };
+        let _ = call.reply.send(reply);
+    }
+
+    // ---------- drawing ----------
+
+    /// The Run button (a menu of targets when there are several) and,
+    /// after a crash or page error, Fix with agent.
+    pub fn render_run_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut bar = div().flex().items_center().gap_1().mr_1();
+        if self.run_errors().is_some() {
+            bar = bar.child(
+                pill("run-fix", DANGER)
+                    .bg(rgba(0xc0392b14))
+                    .hover(|s| s.bg(rgba(0xc0392b24)))
+                    .child("Fix with agent")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.fix_run_errors();
+                        cx.notify();
+                    })),
+            );
+        }
+        let targets = &self.run.targets;
+        let running = self.run.live.len();
+        let button = match targets.len() {
+            0 => pill("run-setup", MUTED).child(play_icon(MUTED)).child("Set up Run").on_click(cx.listener(|this, _, _, cx| {
+                this.set_up_run();
+                cx.notify();
+            })),
+            1 => {
+                let name = targets[0].name.clone();
+                if running > 0 {
+                    pill("run-stop", INK).child(stop_icon()).child("Stop").on_click(cx.listener(move |this, _, _, cx| {
+                        this.stop_target(&name);
+                        cx.notify();
+                    }))
+                } else {
+                    pill("run-start", INK).child(play_icon(INK)).child("Run").on_click(cx.listener(move |this, _, _, cx| {
+                        if let Err(e) = this.start_target(&name) {
+                            this.flash = Some(e);
+                        }
+                        cx.notify();
+                    }))
+                }
+            }
+            _ => {
+                let mut p = pill("run-menu", INK).when(self.run.menu, |d| d.bg(rgb(HOVER_BG)));
+                p = if running > 0 { p.child(live_dot()).child(format!("{running} running")) } else { p.child(play_icon(INK)).child("Run") };
+                p.child(div().text_size(px(9.)).text_color(rgb(MUTED)).child("⌄")).on_click(cx.listener(|this, _, _, cx| {
+                    this.run.menu = !this.run.menu;
+                    cx.notify();
+                }))
+            }
+        };
+        let mut holder = div().relative().child(button);
+        if self.run.menu && targets.len() > 1 {
+            holder = holder.child(self.render_run_menu(cx));
+        }
+        bar.child(holder).into_any_element()
+    }
+
+    fn render_run_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut panel = menu_panel().w(px(290.)).on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            this.run.menu = false;
+            cx.notify();
+        }));
+        for (i, t) in self.run.targets.iter().enumerate() {
+            let live = self.is_live(&t.name);
+            let name = t.name.clone();
+            let detail = t.url.clone().unwrap_or_else(|| t.command.clone());
+            panel = panel.child(
+                menu_row(ElementId::NamedInteger("run-target".into(), i as u64), false)
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(div().w(px(10.)).flex().justify_center().child(if live { live_dot().into_any_element() } else { play_icon(FAINT).into_any_element() }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_color(rgb(INK)).font_weight(FontWeight::MEDIUM).child(t.name.clone()))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(detail),
+                            ),
+                    )
+                    .child(div().text_size(px(11.)).text_color(rgb(if live { INK } else { MUTED })).child(if live { "Stop" } else { "Run" }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.is_live(&name) {
+                            this.stop_target(&name);
+                        } else if let Err(e) = this.start_target(&name) {
+                            this.flash = Some(e);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let all_live = self.run.live.len() == self.run.targets.len();
+        panel = panel
+            .child(div().mx_2().my_1().h(px(1.)).bg(rgb(0xebebed)))
+            .child(
+                menu_row("run-all".into(), false)
+                    .child(if all_live { "Stop all" } else { "Run all" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if all_live {
+                            this.stop_all();
+                        } else {
+                            this.start_all();
+                        }
+                        this.run.menu = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                menu_row("run-rescan".into(), false)
+                    .text_color(rgb(MUTED))
+                    .child("Update targets with agent…")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_up_run();
+                        cx.notify();
+                    })),
+            );
+        div()
+            .absolute()
+            .top(px(30.))
+            .right_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(panel)
+            .into_any_element()
+    }
+}
+
+fn play_icon(color: u32) -> impl IntoElement {
+    div().text_size(px(9.)).text_color(rgb(color)).child("▶")
+}
+
+fn stop_icon() -> impl IntoElement {
+    div().size(px(7.)).rounded(px(1.5)).bg(rgb(INK))
+}
+
+fn live_dot() -> gpui::Div {
+    div().size(px(6.)).rounded_full().bg(rgb(0x34c759))
+}
+
+fn pill(id: &'static str, color: u32) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(24.))
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .rounded_md()
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(color))
+        .hover(|s| s.bg(rgb(HOVER_BG)))
+        .cursor_pointer()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_dev_server_urls() {
+        assert_eq!(find_url("  ➜  Local:   http://localhost:5173/\n").as_deref(), Some("http://localhost:5173/"));
+        assert_eq!(find_url("Listening on http://0.0.0.0:8000.").as_deref(), Some("http://localhost:8000"));
+        assert_eq!(find_url("ready - started server on http://127.0.0.1:3000, url").as_deref(), Some("http://127.0.0.1:3000"));
+        assert_eq!(find_url("see http://example.com for docs"), None);
+        assert_eq!(find_url("http://localhost: nothing"), None);
+    }
+
+    #[test]
+    fn reads_both_config_shapes() {
+        let new = parse(r#"{"targets":[{"name":"Web","command":"npm run dev","url":"http://localhost:5173"},{"name":"Mac app","command":"swift run"}]}"#);
+        assert_eq!(new.len(), 2);
+        assert_eq!(new[1].url, None);
+        let old = parse(r#"{"command":"cargo run","label":"CLI"}"#);
+        assert_eq!(old, vec![Target { name: "CLI".into(), command: "cargo run".into(), url: None }]);
+        assert!(parse("{}").is_empty());
+    }
+
+    #[test]
+    fn remote_urls_need_no_wait() {
+        assert!(answers("https://example.com"));
+    }
+}
