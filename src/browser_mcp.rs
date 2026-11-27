@@ -21,6 +21,8 @@ use std::{
 
 use serde_json::{json, Value};
 
+use crate::desktop::{self, Desktop};
+
 pub const NAME: &str = "gx-browser";
 
 /// One tool call waiting for the UI thread.
@@ -39,6 +41,8 @@ pub struct Server {
 
 struct Access {
     token: String,
+    /// Computer use, reached through the same search-and-use tools.
+    desktop: Arc<Desktop>,
     browser_enabled: bool,
     browser_paused: bool,
     calls: Vec<(Value, String, Weak<AtomicBool>)>,
@@ -66,7 +70,7 @@ impl Server {
         let token = random_token();
         let inbox: Arc<Mutex<VecDeque<Call>>> = Arc::default();
         let access = Arc::new(Mutex::new(Access {
-            token: token.clone(), browser_enabled: true, browser_paused: false, calls: Vec::new(),
+            token: token.clone(), desktop: Arc::default(), browser_enabled: true, browser_paused: false, calls: Vec::new(),
         }));
         let (t, q) = (access.clone(), inbox.clone());
         thread::spawn(move || {
@@ -94,9 +98,14 @@ impl Server {
         })
     }
 
+    pub fn desktop(&self) -> Arc<Desktop> {
+        self.access.lock().unwrap().desktop.clone()
+    }
+
     /// Credentials belong to a single ACP conversation.
     pub fn new_session(&self, browser_enabled: bool) {
         let mut access = self.access.lock().unwrap();
+        access.desktop.new_session();
         access.cancel(false);
         access.token = random_token();
         access.browser_enabled = browser_enabled;
@@ -259,16 +268,20 @@ fn handle_authorized(msg: &Value, inbox: &Mutex<VecDeque<Call>>, authorization: 
                 To inspect the user's terminal, discover terminal_list and terminal_read. \
                 Whenever you create something runnable or change how it starts, discover run_configure \
                 and save one target per runnable part, including install/build steps and its local URL. \
-                Discover run_app to start it and check it with the browser.",
+                Discover run_app to start it and check it with the browser. \
+                When computer use is on, search for desktop tools (e.g. \"desktop snapshot\", \"desktop click\") to see and operate other Mac apps: \
+                snapshot an app first, then act on the refs it returns. gx asks the user before you first touch each app.",
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools()})),
         "tools/call" => {
             let requested = msg["params"]["name"].as_str().unwrap_or_default();
             let supplied = &msg["params"]["arguments"];
+            let desktop = authorization.map(|(access, _)| access.lock().unwrap().desktop.clone());
             if requested == "gx_search_tools" {
+                let query = supplied["query"].as_str().unwrap_or_default();
                 return Some(json!({"jsonrpc": "2.0", "id": id, "result": {
-                    "content": [{"type": "text", "text": discover(supplied["query"].as_str().unwrap_or_default()).to_string()}]
+                    "content": [{"type": "text", "text": discover_with(query, desktop.as_deref()).to_string()}]
                 }}));
             }
             let (name, args) = if requested == "gx_use_tool" {
@@ -277,6 +290,19 @@ fn handle_authorized(msg: &Value, inbox: &Mutex<VecDeque<Call>>, authorization: 
                 // Existing integrations can keep invoking the underlying names.
                 (requested.to_string(), supplied.clone())
             };
+            if desktop::is_desktop_tool(&name) {
+                let Some((access, auth)) = authorization else {
+                    return Some(tool_error(&id, "Computer use is off. The user can turn it on in gx Settings → Tools."));
+                };
+                if auth != format!("Bearer {}", access.lock().unwrap().token) {
+                    return Some(tool_error(&id, "This conversation has ended."));
+                }
+                let args = if args.is_null() { json!({}) } else { args };
+                return Some(match call_desktop(&name, &args, desktop.as_deref().unwrap(), inbox) {
+                    Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                    Err(e) => tool_error(&id, &e),
+                });
+            }
             if let Err(error) = validate_args(&name, &args) {
                 Err((-32602, error))
             } else {
@@ -314,6 +340,38 @@ fn handle_authorized(msg: &Value, inbox: &Mutex<VecDeque<Call>>, authorization: 
     })
 }
 
+fn tool_error(id: &Value, text: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": true}})
+}
+
+/// Longest gx waits for the user to answer "Allow <agent> to use <app>?".
+const CONSENT_WAIT: Duration = Duration::from_secs(600);
+
+/// Run a computer-use tool, asking the user first when this conversation
+/// hasn't been allowed to touch that app yet. Runs on the HTTP thread; only
+/// the question goes to the UI thread.
+fn call_desktop(name: &str, args: &Value, desktop: &Desktop, inbox: &Mutex<VecDeque<Call>>) -> Result<Value, String> {
+    if let Some(consent) = desktop.consent(name, args)? {
+        let (tx, rx) = mpsc::channel();
+        inbox.lock().unwrap().push_back(Call {
+            tool: DESKTOP_APPROVE.into(),
+            args: json!({"key": consent.key, "ask": consent.ask, "tool": name}),
+            reply: tx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        match rx.recv_timeout(CONSENT_WAIT) {
+            Ok(Ok(_)) => desktop.grant(&consent.key),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err("The user didn't answer, so gx didn't allow it. Ask them in chat before trying again.".into()),
+        }
+    }
+    Ok(desktop.call(name, args))
+}
+
+/// The UI-thread call that asks the user to allow computer use for an app.
+/// Its args are {key, ask, tool}; reply Ok to allow, Err(reason) to refuse.
+pub const DESKTOP_APPROVE: &str = "desktop_approve";
+
 fn validate_args(name: &str, args: &Value) -> Result<(), String> {
     let tool = catalog().into_iter().find(|tool| tool["name"] == name).ok_or_else(|| format!("Unknown tool: {name}"))?;
     let schema = &tool["inputSchema"];
@@ -342,7 +400,7 @@ pub fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "gx_search_tools",
-            "description": "Find gx tools for a task. Returns up to three matching tool schemas. Available capabilities include browser navigation, reading, finding controls, clicking, typing, keys and JavaScript, terminal commands and output, and the project's Run button.",
+            "description": "Find gx tools for a task. Returns up to three matching tool schemas. Available capabilities include browser navigation, reading, finding controls, clicking, typing, keys and JavaScript, terminal commands and output, the project's Run button, and (when the user turns on computer use) seeing and operating other Mac apps with desktop_* tools.",
             "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Task or tool name, e.g. browser click, read terminal output, configure run"}}, "required": ["query"]}
         }),
         json!({
@@ -353,10 +411,27 @@ pub fn tools() -> Vec<Value> {
     ]
 }
 
+#[cfg(test)]
 fn discover(query: &str) -> Value {
+    discover_with(query, None)
+}
+
+/// Desktop words in a query, to say why no desktop tools came back.
+fn wants_desktop(query: &str) -> bool {
+    ["desktop", "app", "mac", "finder", "window", "screen", "computer", "clipboard"].iter().any(|w| query.contains(w))
+}
+
+fn discover_with(query: &str, desktop: Option<&Desktop>) -> Value {
     let query = query.to_lowercase();
     let words: Vec<&str> = query.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
-    let mut matches: Vec<(usize, Value)> = catalog().into_iter().filter_map(|tool| {
+    let mut note = None;
+    let mut all = catalog();
+    match desktop.map(Desktop::catalog) {
+        Some(Ok(tools)) => all.extend(tools),
+        Some(Err(e)) if wants_desktop(&query) => note = Some(e),
+        _ => {}
+    }
+    let mut matches: Vec<(usize, Value)> = all.into_iter().filter_map(|tool| {
         let name = tool["name"].as_str().unwrap_or_default().to_lowercase();
         let description = tool["description"].as_str().unwrap_or_default().to_lowercase();
         let score = if name == query { 1000 } else {
@@ -365,7 +440,11 @@ fn discover(query: &str) -> Value {
         (score > 0).then_some((score, tool))
     }).collect();
     matches.sort_by(|a, b| b.0.cmp(&a.0));
-    json!({"tools": matches.into_iter().take(3).map(|(_, tool)| tool).collect::<Vec<_>>()})
+    let mut out = json!({"tools": matches.into_iter().take(3).map(|(_, tool)| tool).collect::<Vec<_>>()});
+    if let Some(n) = note {
+        out["note"] = n.into();
+    }
+    out
 }
 
 fn catalog() -> Vec<Value> {
@@ -609,6 +688,109 @@ mod tests {
         assert!(terminal.load(Ordering::Acquire));
         assert_ne!(token, format!("Bearer {}", server.access.lock().unwrap().token));
         assert!(!server.access.lock().unwrap().browser_paused);
+    }
+
+    #[test]
+    fn computer_use_is_searched_and_asks_once_per_app() {
+        // A stand-in for `agent-desktop mcp`.
+        let dir = std::env::temp_dir().join(format!("gx-fake-desktop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("agent-desktop");
+        std::fs::write(&bin, r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    meth, r = m["method"], {}
+    if meth == "tools/list":
+        r = {"tools": [{"name": n, "description": d, "inputSchema": {"type": "object"}} for n, d in [
+            ("desktop_snapshot", "Snapshot an app's accessibility tree"),
+            ("desktop_click", "Click an element by ref"),
+            ("desktop_find", "Find elements in an app"),
+            ("desktop_batch", "Run many commands")]]}
+    elif meth == "tools/call":
+        a = m["params"]["arguments"]
+        if m["params"]["name"] == "desktop_snapshot":
+            env = {"ok": True, "data": {"app": a["app"], "snapshot_id": "s1", "ref_count": 2}}
+        elif m["params"]["name"] == "desktop_find":
+            env = {"ok": True, "data": {"matches": [{"ref_id": "@f1:e1"}], "snapshot_id": "f1", "total_matches": 1}}
+        else:
+            env = {"ok": True, "data": {"clicked": a.get("ref_id")}}
+        r = {"content": [{"type": "text", "text": json.dumps(env)}], "structuredContent": env, "isError": False}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // SAFETY: only this test reads AGENT_DESKTOP_BIN.
+        unsafe { std::env::set_var("AGENT_DESKTOP_BIN", &bin) };
+
+        let server = Server::start().unwrap();
+        let token = format!("Bearer {}", server.access.lock().unwrap().token);
+        let call = |msg: Value| handle_authorized(&msg, &server.inbox, Some((&server.access, &token))).unwrap();
+        let use_tool = |n: u64, name: &str, args: Value| json!({"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {
+            "name": "gx_use_tool", "arguments": {"name": name, "arguments": args}}});
+
+        // Off: nothing offered, and a call is refused.
+        let off = call(use_tool(1, "desktop_snapshot", json!({"app": "Finder"})));
+        assert_eq!(off["result"]["isError"], true);
+
+        server.desktop().configure(true, false);
+        // The agent's tool list is still just the two gx tools.
+        assert_eq!(call(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))["result"]["tools"].as_array().unwrap().len(), 2);
+        let found = call(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "gx_search_tools", "arguments": {"query": "desktop snapshot"}}}));
+        let text = found["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("desktop_snapshot"), "{text}");
+        assert!(!text.contains("desktop_batch"), "batch could get around consent: {text}");
+
+        // First touch of Finder: gx asks the user (here, a stand-in UI thread).
+        let queue = server.inbox.clone();
+        let ui = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(c) = queue.lock().unwrap().pop_front() {
+                    assert_eq!(c.tool, DESKTOP_APPROVE);
+                    assert_eq!(c.args["ask"], "use Finder");
+                    c.reply.send(Ok("allowed".into())).unwrap();
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "no consent request");
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let snap = call(use_tool(4, "desktop_snapshot", json!({"app": "Finder"})));
+        ui.join().unwrap();
+        assert_eq!(snap["result"]["isError"], false);
+        assert!(snap["result"].get("structuredContent").is_none());
+
+        // A ref from that snapshot is Finder's, already allowed: no second question.
+        let click = call(use_tool(5, "desktop_click", json!({"ref_id": "@s1:e2"})));
+        assert!(click["result"]["content"][0]["text"].as_str().unwrap().contains("@s1:e2"));
+        assert!(server.take_calls().is_empty());
+
+        // `find` names no app in its result: its refs belong to the app it searched.
+        call(use_tool(51, "desktop_find", json!({"app": "Finder", "role": "button"})));
+        let click = call(use_tool(52, "desktop_click", json!({"ref_id": "@f1:e1"})));
+        assert_eq!(click["result"]["isError"], false, "{click}");
+        assert!(server.take_calls().is_empty());
+
+        // Hidden tools are refused even by name.
+        assert_eq!(call(use_tool(6, "desktop_batch", json!({})))["result"]["isError"], true);
+
+        // A new conversation asks again; a refusal comes back to the agent.
+        server.new_session(true);
+        let token2 = format!("Bearer {}", server.access.lock().unwrap().token);
+        let queue = server.inbox.clone();
+        let ui = thread::spawn(move || loop {
+            if let Some(c) = queue.lock().unwrap().pop_front() {
+                c.reply.send(Err("The user didn't allow this.".into())).unwrap();
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        });
+        let denied = handle_authorized(&use_tool(7, "desktop_snapshot", json!({"app": "Finder"})), &server.inbox, Some((&server.access, &token2))).unwrap();
+        ui.join().unwrap();
+        assert_eq!(denied["result"]["isError"], true);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

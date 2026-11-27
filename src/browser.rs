@@ -1586,7 +1586,7 @@ impl Gx {
     }
 
     pub fn open_browser(&mut self, url: Option<&str>) {
-        self.close_workbench();
+        self.make_room(crate::docks::Tool::Browser);
         self.browser.open = true;
         match url {
             Some(u) => self.browser.go(u),
@@ -1929,7 +1929,8 @@ impl Gx {
         Some(row.into_any_element())
     }
 
-    pub fn render_browser(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// `inset`: leave room for the top bar (in the left and right docks).
+    pub fn render_browser(&self, width: f32, inset: bool, cx: &mut Context<Self>) -> AnyElement {
         let b = &self.browser;
         let icon = |id: &'static str, path: &'static str| {
             div()
@@ -2001,6 +2002,7 @@ impl Gx {
             .h(px(48.))
             .px_3()
             .flex_none()
+            .child(self.tool_grip(crate::docks::Tool::Browser))
             .child(icon("browser-back", "icons/back.svg").on_click(cx.listener(|this, _, _, _| this.browser.back())))
             .child(
                 icon("browser-reload", if b.tab.loading { "icons/close.svg" } else { "icons/reload.svg" }).on_click(cx.listener(|this, _, _, cx| {
@@ -2187,10 +2189,8 @@ impl Gx {
             .flex_none()
             .flex()
             .flex_col()
-            .border_l_1()
-            .border_color(rgba(0x00000012))
             .bg(rgb(0xffffff))
-            .pt(px(38.))
+            .when(inset, |d| d.pt(px(38.)))
             .child(toolbar)
             .children(self.render_browser_tabs(cx))
             .children(b.notice.clone().map(|n| {

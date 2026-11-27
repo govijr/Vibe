@@ -6,7 +6,9 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    io::Read,
     path::{Path, PathBuf},
+    sync::mpsc,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -30,6 +32,54 @@ const DEL_FG: u32 = 0x9b2c2c;
 const MOD_FG: u32 = 0x895503;
 /// Files bigger than this open as a note instead of in the editor.
 const EDIT_MAX_BYTES: usize = 2_000_000;
+const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoSave {
+    #[default]
+    OnNavigation,
+    AfterDelay,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Indentation {
+    #[default]
+    Detect,
+    TwoSpaces,
+    FourSpaces,
+    Tabs,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct EditorSettings {
+    pub auto_save: AutoSave,
+    pub line_numbers: bool,
+    pub auto_pairs: bool,
+    pub indentation: Indentation,
+}
+
+impl Default for EditorSettings {
+    fn default() -> Self {
+        Self { auto_save: AutoSave::default(), line_numbers: true, auto_pairs: true, indentation: Indentation::default() }
+    }
+}
+
+impl gpui::Global for EditorSettings {}
+
+impl EditorSettings {
+    pub fn load() -> Self {
+        crate::load_state("editor.json").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    pub fn persist(self) {
+        if let Ok(json) = serde_json::to_string_pretty(&self) {
+            crate::save_state("editor.json", &json);
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -102,6 +152,7 @@ struct Viewed {
 #[derive(Clone, Copy)]
 pub enum CodeCmd {
     Comment,
+    BlockComment,
     Indent,
     Outdent,
     MoveUp,
@@ -123,6 +174,8 @@ pub enum Doc {
 
 #[derive(Default)]
 pub struct Workbench {
+    /// The branch menu beside the folder name, with the branches it lists.
+    pub branch_menu: Option<Vec<String>>,
     /// A diff or file open in the main pane, over the conversation.
     pub doc: Option<Doc>,
     pub find: Editor,
@@ -161,6 +214,16 @@ pub struct Workbench {
     code_scroll: ScrollHandle,
     mtime: Option<SystemTime>,
     last_disk_check: Option<Instant>,
+    loading_tree: bool,
+    remote_save: Option<RemoteSave>,
+    save_conflict: bool,
+    save_due: Option<Instant>,
+    file_request: u64,
+}
+
+struct RemoteSave {
+    result: mpsc::Receiver<(String, Result<(), String>)>,
+    quiet: bool,
 }
 
 impl Workbench {
@@ -222,16 +285,127 @@ impl Workbench {
     }
 
     fn dirty(&self) -> bool {
-        self.viewing.as_ref().is_some_and(|v| v.note.is_none()) && self.code.text != self.saved
+        matches!(self.doc, Some(Doc::File))
+            && self.viewing.as_ref().is_some_and(|v| v.note.is_none())
+            && self.code.text != self.saved
     }
+
+    fn schedule_save(&mut self, mode: AutoSave, now: Instant) {
+        self.save_due = (mode == AutoSave::AfterDelay && matches!(self.doc, Some(Doc::File)))
+            .then(|| now + AUTO_SAVE_DELAY);
+    }
+
+    fn auto_save_ready(&self, now: Instant) -> bool {
+        self.save_due.is_some_and(|due| now >= due)
+            && self.remote_save.is_none()
+            && self.code.ime_marked().is_none()
+    }
+}
+
+/// Returns false if another writer has changed the file since it was opened or saved.
+fn write_local_file(path: &Path, before: &[u8], after: &[u8]) -> std::io::Result<bool> {
+    let mut current = Vec::with_capacity(before.len());
+    std::fs::File::open(path)?.take(before.len() as u64 + 1).read_to_end(&mut current)?;
+    if current != before {
+        return Ok(false);
+    }
+    std::fs::write(path, after)?;
+    Ok(true)
+}
+
+#[derive(Clone)]
+struct Directory {
+    path: PathBuf,
+    host: Option<crate::remote::Host>,
+}
+
+impl Directory {
+    fn from_view(view: &Gx) -> Self {
+        Self { path: view.workspace.clone(), host: view.remote_host.clone() }
+    }
+
+    fn remote(&self, shell: &str, input: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+        self.host.as_ref().expect("remote directory").output(&crate::remote::in_folder(&self.path, shell), input)
+    }
+
+    fn safe_file(rel: &str) -> Result<String, String> {
+        if rel.is_empty() || rel.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Err("Expected a file inside the workspace.".into());
+        }
+        Ok(crate::platform::quote_posix(&format!("./{rel}")))
+    }
+
+    fn read_file(&self, rel: &str) -> Result<Vec<u8>, String> {
+        if self.host.is_some() {
+            self.remote(&format!("head -c {} {}", EDIT_MAX_BYTES + 1, Self::safe_file(rel)?), None)
+        } else {
+            std::fs::read(self.path.join(rel)).map_err(|error| error.to_string())
+        }
+    }
+
+    fn write_remote_file(&self, rel: &str, before: String, after: &str) -> Result<(), String> {
+        let script = remote_save_script(rel, before.len(), before.len() + after.len())?;
+        let mut upload = before.into_bytes();
+        upload.extend_from_slice(after.as_bytes());
+        self.remote(&script, Some(upload)).map(|_| ())
+    }
+
+    fn files(&self) -> Result<Vec<String>, String> {
+        if self.host.is_none() {
+            return Ok(compose::list_files(&self.path));
+        }
+        let output = self.remote(r#"
+            if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+                git ls-files -z --cached --others --exclude-standard
+            else
+                find . -mindepth 1 \( -name '.*' -o -name node_modules -o -name target -o -name dist -o -name build -o -name vendor \) -prune -o -type f -print0
+            fi
+        "#, None)?;
+        let mut files: Vec<_> = output.split(|&byte| byte == 0)
+            .filter_map(|file| std::str::from_utf8(file).ok())
+            .map(|file| file.strip_prefix("./").unwrap_or(file))
+            .filter(|file| !file.is_empty())
+            .take(20_000)
+            .map(str::to_string).collect();
+        files.sort();
+        files.dedup();
+        Ok(files)
+    }
+}
+
+fn remote_save_script(rel: &str, before_len: usize, total: usize) -> Result<String, String> {
+    let file = Directory::safe_file(rel)?;
+    Ok(format!(r#"
+            set -e
+            file={file}
+            [ -f "$file" ] && [ ! -L "$file" ] || {{ printf '%s\n' 'Expected a regular file.' >&2; exit 1; }}
+            received= replacement=
+            trap 'if [ -n "$received" ]; then rm -f "$received"; fi; if [ -n "$replacement" ]; then rm -f "$replacement"; fi' EXIT
+            received=$(mktemp)
+            cat > "$received"
+            [ "$(wc -c < "$received" | tr -d ' ')" = {total} ] || exit 1
+            if ! head -c {before_len} "$received" | cmp -s "$file" -; then
+                printf '%s\n' 'The file changed on the host. Copy your edits before reopening it.' >&2
+                exit 1
+            fi
+            replacement=$(mktemp "${{file%/*}}/.gx-save.XXXXXXXX")
+            cp -p "$file" "$replacement"
+            tail -c +{start} "$received" > "$replacement"
+            mv -f "$replacement" "$file"
+        "#, start = before_len + 1))
 }
 
 // ---------- git ----------
 
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+fn git(dir: &Directory, args: &[&str]) -> Result<String, String> {
+    if dir.host.is_some() {
+        let args = args.iter().map(|arg| crate::platform::quote_posix(arg)).collect::<Vec<_>>().join(" ");
+        let raw = dir.remote(&format!("GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 git {args}"), None)?;
+        return Ok(String::from_utf8_lossy(&raw).into_owned());
+    }
     let out = crate::platform::background_command("git")
         .args(args)
-        .current_dir(dir)
+        .current_dir(&dir.path)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
@@ -244,14 +418,14 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-fn git_paths(dir: &Path, args: &[&str], paths: &[String]) -> Result<String, String> {
+fn git_paths(dir: &Directory, args: &[&str], paths: &[String]) -> Result<String, String> {
     let mut all: Vec<&str> = args.to_vec();
     all.push("--");
     all.extend(paths.iter().map(String::as_str));
     git(dir, &all)
 }
 
-fn has_head(dir: &Path) -> bool {
+fn has_head(dir: &Directory) -> bool {
     git(dir, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok()
 }
 
@@ -274,27 +448,72 @@ fn numstat(raw: &str) -> HashMap<String, (usize, usize)> {
     out
 }
 
-fn read_status(dir: &Path) -> Status {
-    if git(dir, &["rev-parse", "--is-inside-work-tree"]).is_err() {
-        return Status::default();
+const STATUS_COMMANDS: &[&[&str]] = &[
+    &["rev-parse", "--is-inside-work-tree"],
+    &["rev-parse", "--verify", "-q", "HEAD"],
+    &["symbolic-ref", "--short", "-q", "HEAD"],
+    &["rev-parse", "--short", "HEAD"],
+    &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    &["rev-list", "--left-right", "--count", "@{u}...HEAD"],
+    &["remote"],
+    &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    &["diff", "--cached", "--numstat", "-z"],
+    &["diff", "--numstat", "-z"],
+];
+
+fn status_script(marker: &str) -> String {
+    let mut script = String::from("GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0; export GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT; ");
+    for args in STATUS_COMMANDS {
+        let args = args.iter().map(|arg| crate::platform::quote_posix(arg)).collect::<Vec<_>>().join(" ");
+        script.push_str(&format!(r#"git {args} 2>/dev/null; printf '\000{marker}:%s\000' "$?"; "#));
     }
-    let has_commits = has_head(dir);
-    let branch = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"])
-        .or_else(|_| git(dir, &["rev-parse", "--short", "HEAD"]))
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let upstream = git(dir, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_ok();
+    script
+}
+
+fn parse_status_frames(raw: &[u8], marker: &str) -> Result<Vec<Option<String>>, String> {
+    let result = String::from_utf8_lossy(raw);
+    let separator = format!("\0{marker}:");
+    let mut segments = result.split(&separator);
+    let mut text = segments.next().unwrap_or_default();
+    let mut values = Vec::with_capacity(STATUS_COMMANDS.len());
+    for _ in STATUS_COMMANDS {
+        let (code, next) = segments.next().and_then(|segment| segment.split_once('\0'))
+            .ok_or("The remote host returned an incomplete Git status.")?;
+        values.push((code == "0").then(|| text.to_owned()));
+        text = next;
+    }
+    Ok(values)
+}
+
+fn read_status(dir: &Directory) -> Result<Status, String> {
+    // Batch the snapshot over one SSH channel. Git status and numstat use
+    // NULs for file paths, so each snapshot uses a fresh frame delimiter.
+    let snapshot = if dir.host.is_some() {
+        let marker = format!("gx-{:016x}", rand::random::<u64>());
+        let raw = dir.remote(&status_script(&marker), None)?;
+        Some(parse_status_frames(&raw, &marker)?)
+    } else {
+        None
+    };
+    let value = |index: usize| match &snapshot {
+        Some(values) => values[index].clone(),
+        None => git(dir, STATUS_COMMANDS[index]).ok(),
+    };
+    if value(0).as_deref().map(str::trim) != Some("true") {
+        return Ok(Status::default());
+    }
+    let has_commits = value(1).is_some();
+    let branch = value(2).or_else(|| value(3)).unwrap_or_default().trim().to_string();
+    let upstream = value(4).is_some();
     let (behind, ahead) = if upstream {
-        let raw = git(dir, &["rev-list", "--left-right", "--count", "@{u}...HEAD"]).unwrap_or_default();
+        let raw = value(5).unwrap_or_default();
         let mut n = raw.split_whitespace().map(|n| n.parse().unwrap_or(0));
         (n.next().unwrap_or(0), n.next().unwrap_or(0))
     } else {
         (0, 0)
     };
-    let has_remote = git(dir, &["remote"]).is_ok_and(|r| !r.trim().is_empty());
-
-    let raw = git(dir, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]).unwrap_or_default();
+    let has_remote = value(6).is_some_and(|r| !r.trim().is_empty());
+    let raw = value(7).unwrap_or_default();
     let mut changes = Vec::new();
     let mut parts = raw.split('\0').filter(|s| !s.is_empty());
     while let Some(entry) = parts.next() {
@@ -323,14 +542,14 @@ fn read_status(dir: &Path) -> Status {
             changes.push(Change { path, status, staged: false, added: 0, removed: 0 });
         }
     }
-    let staged = numstat(&git(dir, &["diff", "--cached", "--numstat", "-z"]).unwrap_or_default());
-    let unstaged = numstat(&git(dir, &["diff", "--numstat", "-z"]).unwrap_or_default());
+    let staged = numstat(&value(8).unwrap_or_default());
+    let unstaged = numstat(&value(9).unwrap_or_default());
     for c in &mut changes {
         let counts = if c.staged { staged.get(&c.path) } else { unstaged.get(&c.path) };
         if let Some((a, d)) = counts {
             (c.added, c.removed) = (*a, *d);
-        } else if c.status == '?' {
-            c.added = std::fs::read(dir.join(&c.path))
+        } else if c.status == '?' && dir.host.is_none() {
+            c.added = dir.read_file(&c.path)
                 .ok()
                 .filter(|b| !b.iter().take(8000).any(|&x| x == 0))
                 .map(|b| b.iter().filter(|&&x| x == b'\n').count())
@@ -338,18 +557,24 @@ fn read_status(dir: &Path) -> Status {
         }
     }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
-    Status { repo: true, branch, upstream, has_remote, has_commits, ahead, behind, changes }
+    Ok(Status { repo: true, branch, upstream, has_remote, has_commits, ahead, behind, changes })
 }
 
-fn read_diff(dir: &Path, change: &Change) -> Vec<DiffLine> {
+fn read_diff(dir: &Directory, change: &Change) -> Vec<DiffLine> {
     let text = if change.status == '?' {
         // `--no-index` exits 1 when files differ, so read stdout either way.
-        crate::platform::background_command("git")
-            .args(["diff", "--no-index", "--no-color", "--", "/dev/null", &change.path])
-            .current_dir(dir)
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default()
+        if dir.host.is_some() {
+            let Ok(path) = Directory::safe_file(&change.path) else { return Vec::new() };
+            dir.remote(&format!(r#"git diff --no-index --no-color -- /dev/null {path} || [ "$?" = 1 ]"#), None)
+                .map(|out| String::from_utf8_lossy(&out).into_owned()).unwrap_or_default()
+        } else {
+            crate::platform::background_command("git")
+                .args(["diff", "--no-index", "--no-color", "--", "/dev/null", &change.path])
+                .current_dir(&dir.path)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default()
+        }
     } else if change.staged {
         git(dir, &["diff", "--cached", "--no-color", "--", &change.path]).unwrap_or_default()
     } else {
@@ -405,11 +630,11 @@ fn trash(path: &Path) -> Result<(), String> {
     trash::delete(path).map_err(|error| format!("Couldn't move to Trash: {error}"))
 }
 
-fn stage(dir: &Path, paths: &[String]) -> Result<String, String> {
+fn stage(dir: &Directory, paths: &[String]) -> Result<String, String> {
     git_paths(dir, &["add", "-A"], paths).map(|_| String::new())
 }
 
-fn unstage(dir: &Path, paths: &[String]) -> Result<String, String> {
+fn unstage(dir: &Directory, paths: &[String]) -> Result<String, String> {
     if has_head(dir) {
         git_paths(dir, &["restore", "--staged"], paths)
     } else {
@@ -420,10 +645,13 @@ fn unstage(dir: &Path, paths: &[String]) -> Result<String, String> {
 
 /// Throw away unstaged changes: new files go to the Trash, the rest are
 /// restored from what's staged (or the last commit).
-fn discard(dir: &Path, changes: &[Change]) -> Result<String, String> {
+fn discard(dir: &Directory, changes: &[Change]) -> Result<String, String> {
     let (new, tracked): (Vec<&Change>, Vec<&Change>) = changes.iter().partition(|c| c.status == '?');
+    if dir.host.is_some() && !new.is_empty() {
+        return Err("Move untracked files to a safe location using the remote terminal.".into());
+    }
     for c in new {
-        trash(&dir.join(&c.path))?;
+        trash(&dir.path.join(&c.path))?;
     }
     if !tracked.is_empty() {
         let paths: Vec<String> = tracked.iter().map(|c| c.path.clone()).collect();
@@ -435,7 +663,7 @@ fn discard(dir: &Path, changes: &[Change]) -> Result<String, String> {
     })
 }
 
-fn commit(dir: &Path, message: &str, all: bool) -> Result<String, String> {
+fn commit(dir: &Directory, message: &str, all: bool) -> Result<String, String> {
     if all {
         git(dir, &["add", "-A"])?;
     }
@@ -443,7 +671,7 @@ fn commit(dir: &Path, message: &str, all: bool) -> Result<String, String> {
     Ok(git(dir, &["rev-parse", "--short", "HEAD"]).unwrap_or_default().trim().to_string())
 }
 
-fn push(dir: &Path) -> Result<String, String> {
+fn push(dir: &Directory) -> Result<String, String> {
     if git(dir, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_ok() {
         git(dir, &["push", "-q"])?;
         return Ok("Pushed".into());
@@ -457,7 +685,7 @@ fn push(dir: &Path) -> Result<String, String> {
     Ok(format!("Published {branch} to {remote}"))
 }
 
-fn pull(dir: &Path) -> Result<String, String> {
+fn pull(dir: &Directory) -> Result<String, String> {
     git(dir, &["pull", "-q", "--ff-only"]).map(|_| "Pulled".into())
 }
 
@@ -478,12 +706,17 @@ fn gh_bin() -> Option<PathBuf> {
 
 /// Make the folder a repository if it isn't, commit what's there if
 /// nothing is yet, then create the GitHub repository and push to it.
-fn publish_to_github(dir: &Path, name: &str, public: bool) -> Result<String, String> {
-    let gh = gh_bin().ok_or("Publishing needs the GitHub CLI. Install it from cli.github.com, then run: gh auth login")?;
+fn publish_to_github(dir: &Directory, name: &str, public: bool) -> Result<String, String> {
     let run_gh = |args: &[&str]| -> Result<String, String> {
+        if dir.host.is_some() {
+            let args = args.iter().map(|arg| crate::platform::quote_posix(arg)).collect::<Vec<_>>().join(" ");
+            return dir.remote(&format!("GH_PROMPT_DISABLED=1 gh {args}"), None)
+                .map(|out| String::from_utf8_lossy(&out).into_owned());
+        }
+        let gh = gh_bin().ok_or("Publishing needs the GitHub CLI. Install it from cli.github.com, then run: gh auth login")?;
         let out = crate::platform::background_command(&gh)
             .args(args)
-            .current_dir(dir)
+            .current_dir(&dir.path)
             .env("GH_PROMPT_DISABLED", "1")
             .output()
             .map_err(|e| format!("Couldn't run gh: {e}"))?;
@@ -620,13 +853,11 @@ impl Gx {
     }
 
     pub fn open_workbench(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        if self.browser.open {
-            self.close_browser();
-        }
+        self.make_room(crate::docks::Tool::Workbench);
         self.bench.open = true;
         self.bench.tab = Some(tab);
         if tab == Tab::Files && self.bench.tree.is_none() {
-            self.load_tree();
+            self.load_tree(cx);
         }
         if tab != Tab::Files {
             self.bench.editing_code = false;
@@ -635,7 +866,7 @@ impl Gx {
     }
 
     pub fn close_workbench(&mut self) {
-        self.autosave();
+        self.save_before_leaving_file();
         self.bench.open = false;
         self.bench.editing_message = false;
         self.bench.editing_code = false;
@@ -645,16 +876,38 @@ impl Gx {
 
     /// Forget everything about the old folder when the workspace changes.
     pub fn reset_workbench(&mut self) {
-        self.autosave();
         let open = self.bench.open;
         let tab = self.bench.tab;
         self.bench = Workbench { open, tab, ..Default::default() };
     }
 
-    fn load_tree(&mut self) {
-        let files = compose::list_files(&self.workspace);
-        let refs: Vec<&str> = files.iter().map(String::as_str).collect();
-        self.bench.tree = Some(build_tree(&refs));
+    fn load_tree(&mut self, cx: &mut Context<Self>) {
+        let dir = Directory::from_view(self);
+        if dir.host.is_none() {
+            let files = compose::list_files(&dir.path);
+            let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+            self.bench.tree = Some(build_tree(&refs));
+            return;
+        }
+        if self.bench.loading_tree {
+            return;
+        }
+        self.bench.loading_tree = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                let files = dir.files()?;
+                let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+                Ok::<_, String>(build_tree(&refs))
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.bench.loading_tree = false;
+                match result {
+                    Ok(tree) => this.bench.tree = Some(tree),
+                    Err(error) => this.set_notice(error),
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn set_notice(&mut self, text: impl Into<String>) {
@@ -664,13 +917,24 @@ impl Gx {
     /// Called every frame: polls git, follows the open file on disk, and
     /// clears old notices.
     pub fn tick_workbench(&mut self, cx: &mut Context<Self>) {
-        let every = if self.bench.open { Duration::from_millis(2000) } else { Duration::from_millis(8000) };
-        if self.bench.last_poll.is_none_or(|t| t.elapsed() >= every) {
+        let remote = self.remote_host.is_some();
+        if remote {
+            self.tick_remote_save(cx);
+        }
+        if self.bench.auto_save_ready(Instant::now()) {
+            self.try_save_file(true);
+            cx.notify();
+        }
+        let every = if self.bench.open && !remote { Duration::from_millis(2000) } else { Duration::from_millis(8000) };
+        if (!remote || (self.shown && self.bench.open)) && self.bench.last_poll.is_none_or(|t| t.elapsed() >= every) {
             self.poll_git(cx);
         }
         if self.bench.notice.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(5)) {
             self.bench.notice = None;
             cx.notify();
+        }
+        if remote {
+            return;
         }
         // Pick up edits made on disk (by the agent, say) while there are none here.
         let due = self.bench.last_disk_check.is_none_or(|t| t.elapsed() > Duration::from_millis(1500));
@@ -687,10 +951,11 @@ impl Gx {
                     self.bench.code.set_text(&text);
                     self.bench.code.move_to(at);
                     self.bench.saved = text;
+                    self.bench.save_conflict = false;
+                    self.bench.mtime = now;
                     cx.notify();
                 }
             }
-            self.bench.mtime = now;
         }
     }
 
@@ -700,29 +965,39 @@ impl Gx {
         }
         self.bench.polling = true;
         self.bench.last_poll = Some(Instant::now());
-        let dir = self.workspace.clone();
+        let dir = Directory::from_view(self);
         let mut expanded: HashSet<String> = self.bench.expanded.clone();
         if let Some(Doc::Diff { change, .. }) = &self.bench.doc {
             expanded.insert(change.key());
         }
         cx.spawn(async move |this, cx| {
-            let (status, diffs) = cx
+            let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let status = read_status(&dir);
+                    let status = read_status(&dir)?;
                     let diffs: HashMap<String, Vec<DiffLine>> = status
                         .changes
                         .iter()
                         .filter(|c| expanded.contains(&c.key()))
                         .map(|c| (c.key(), read_diff(&dir, c)))
                         .collect();
-                    (status, diffs)
+                    Ok::<_, String>((status, diffs))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 let b = &mut this.bench;
                 b.polling = false;
                 b.last_poll = Some(Instant::now());
+                let (status, diffs) = match result {
+                    Ok(data) => data,
+                    Err(error) => {
+                        this.set_notice(error);
+                        cx.notify();
+                        return;
+                    }
+                };
+                let tree_changed = this.remote_host.is_some() && b.status.changes.iter().map(|c| &c.path)
+                    .ne(status.changes.iter().map(|c| &c.path));
                 b.repo = Some(status.repo);
                 b.status = status;
                 let live: HashSet<String> = b.status.changes.iter().map(Change::key).collect();
@@ -738,6 +1013,13 @@ impl Gx {
                     }
                 }
                 b.diffs.extend(diffs);
+                if tree_changed {
+                    if b.open && b.tab() == Tab::Files {
+                        this.load_tree(cx);
+                    } else {
+                        b.tree = None;
+                    }
+                }
                 cx.notify();
             })
             .ok();
@@ -746,14 +1028,14 @@ impl Gx {
     }
 
     /// Run a git action off the main thread, then refresh.
-    fn git_action(&mut self, cx: &mut Context<Self>, work: impl FnOnce(&Path) -> Result<String, String> + Send + 'static) {
+    fn git_action(&mut self, cx: &mut Context<Self>, work: impl FnOnce(&Directory) -> Result<String, String> + Send + 'static) {
         if self.bench.busy {
             return;
         }
         self.bench.busy = true;
         self.bench.confirm = None;
         self.bench.commit_menu = false;
-        let dir = self.workspace.clone();
+        let dir = Directory::from_view(self);
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { work(&dir) }).await;
             this.update(cx, |this, cx| {
@@ -769,7 +1051,7 @@ impl Gx {
                 this.bench.last_poll = None;
                 this.bench.tree = None;
                 if this.bench.tab() == Tab::Files {
-                    this.load_tree();
+                    this.load_tree(cx);
                 }
                 cx.notify();
             })
@@ -810,18 +1092,32 @@ impl Gx {
     }
 
     /// Show a change's diff in the main pane.
-    fn open_diff(&mut self, c: &Change) {
-        self.autosave();
-        let lines = read_diff(&self.workspace, c);
+    fn open_diff(&mut self, c: &Change, cx: &mut Context<Self>) {
+        if !self.save_before_leaving_file() {
+            return;
+        }
+        self.bench.file_request += 1;
+        let lines = if self.remote_host.is_some() {
+            self.bench.diffs.get(&c.key()).cloned().unwrap_or_default()
+        } else {
+            read_diff(&Directory::from_view(self), c)
+        };
         self.bench.blur();
         self.bench.find_open = false;
         self.bench.diff_scroll = Default::default();
         self.bench.doc = Some(Doc::Diff { change: c.clone(), lines });
+        if self.remote_host.is_some() {
+            self.bench.last_poll = None;
+            self.poll_git(cx);
+        }
     }
 
     /// Back to the conversation.
     pub fn close_doc(&mut self) {
-        self.autosave();
+        if !self.save_before_leaving_file() {
+            return;
+        }
+        self.bench.file_request += 1;
         self.bench.doc = None;
         self.bench.viewing = None;
         self.bench.blur();
@@ -890,6 +1186,7 @@ impl Gx {
         if m.iter().any(|r| r.start == start && r.end == end) {
             let with = self.bench.replace.text.clone();
             self.bench.code.insert(&with);
+            self.schedule_editor_save();
         }
         self.find_step(true);
     }
@@ -913,6 +1210,7 @@ impl Gx {
         self.bench.code.select_all();
         self.bench.code.insert(&text);
         self.bench.code.move_to(at);
+        self.schedule_editor_save();
         self.set_notice(format!("Replaced {} match{}", m.len(), if m.len() == 1 { "" } else { "es" }));
     }
 
@@ -947,41 +1245,128 @@ impl Gx {
         self.git_action(cx, move |dir| publish_to_github(dir, &name, public));
     }
 
-    /// Save the open file if it has unsaved edits.
-    fn autosave(&mut self) {
+    pub fn schedule_editor_save(&mut self) {
+        self.bench.schedule_save(self.editor_settings.auto_save, Instant::now());
+    }
+
+    /// Keep the current buffer until a local write or remote upload succeeds.
+    pub fn save_before_leaving_file(&mut self) -> bool {
         if self.bench.dirty() {
-            self.save_file();
+            self.try_save_file(false);
         }
+        !self.bench.dirty() && self.bench.remote_save.is_none()
     }
 
     pub fn save_file(&mut self) {
+        self.try_save_file(false);
+    }
+
+    fn try_save_file(&mut self, quiet: bool) {
+        if self.bench.remote_save.is_some() {
+            return;
+        }
+        self.bench.save_due = None;
+        if !self.bench.dirty() || (quiet && self.bench.save_conflict) {
+            return;
+        }
         let Some(v) = &self.bench.viewing else { return };
-        if v.note.is_some() {
+        if self.remote_host.is_some() {
+            let dir = Directory::from_view(self);
+            let rel = v.path.clone();
+            let before = self.bench.saved.clone();
+            let after = self.bench.code.text.clone();
+            let (tx, rx) = mpsc::channel();
+            self.bench.remote_save = Some(RemoteSave { result: rx, quiet });
+            if !quiet {
+                self.set_notice("Saving to remote host…");
+            }
+            std::thread::spawn(move || {
+                let result = dir.write_remote_file(&rel, before, &after);
+                let _ = tx.send((after, result));
+            });
             return;
         }
         let path = self.workspace.join(&v.path);
         let name = file_name(&v.path).to_string();
-        match std::fs::write(&path, self.bench.code.text.as_bytes()) {
-            Ok(()) => {
+        match write_local_file(&path, self.bench.saved.as_bytes(), self.bench.code.text.as_bytes()) {
+            Ok(true) => {
+                self.bench.save_conflict = false;
                 self.bench.saved = self.bench.code.text.clone();
                 self.bench.mtime = mtime(&path);
                 self.bench.last_poll = None;
-                self.set_notice(format!("Saved {name}"));
+                if !quiet {
+                    self.set_notice(format!("Saved {name}"));
+                }
+            }
+            Ok(false) => {
+                self.bench.save_conflict = true;
+                self.set_notice(format!("{name} changed on disk. Copy your edits and reload to review the changes."));
             }
             Err(e) => self.set_notice(format!("Couldn't save {name}: {e}")),
         }
     }
 
-    pub fn view_file(&mut self, rel: &str, _cx: &mut Context<Self>) {
-        self.autosave();
+    fn tick_remote_save(&mut self, cx: &mut Context<Self>) {
+        let Some(save) = &self.bench.remote_save else { return };
+        let quiet = save.quiet;
+        match save.result.try_recv() {
+            Ok((text, Ok(()))) => {
+                self.bench.save_conflict = false;
+                self.bench.saved = text;
+                self.bench.last_poll = None;
+                if !quiet {
+                    self.set_notice("Saved to remote host");
+                }
+            }
+            Ok((_, Err(error))) => {
+                self.bench.save_conflict = error.contains("The file changed on the host.");
+                self.set_notice(error);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => self.set_notice("The remote save stopped unexpectedly"),
+            Err(mpsc::TryRecvError::Empty) => return,
+        }
+        self.bench.remote_save = None;
+        cx.notify();
+    }
+
+    pub fn view_file(&mut self, rel: &str, cx: &mut Context<Self>) {
+        if !self.save_before_leaving_file() {
+            cx.notify();
+            return;
+        }
+        let dir = Directory::from_view(self);
+        if dir.host.is_none() {
+            let result = dir.read_file(rel);
+            self.show_file(rel, result);
+            return;
+        }
+        let rel = rel.to_string();
+        self.bench.file_request += 1;
+        let request = self.bench.file_request;
+        self.set_notice("Opening remote file…");
+        cx.spawn(async move |this, cx| {
+            let target = rel.clone();
+            let result = cx.background_executor().spawn(async move { dir.read_file(&target) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.bench.file_request == request && !this.bench.dirty() && this.bench.remote_save.is_none() {
+                    this.bench.notice = None;
+                    this.show_file(&rel, result);
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    fn show_file(&mut self, rel: &str, result: Result<Vec<u8>, String>) {
+        self.bench.save_conflict = false;
+        self.bench.save_due = None;
         // Open the folders leading to it so "back" lands in the right place.
         let parts: Vec<&str> = rel.split('/').collect();
         for i in 1..parts.len() {
             self.bench.dirs_open.insert(parts[..i].join("/"));
         }
-        let path = self.workspace.join(rel);
         let lang = lang_for(rel);
-        let note = match std::fs::read(&path) {
+        let note = match result {
             Err(e) => Some(format!("Couldn't open: {e}")),
             Ok(b) if b.len() > EDIT_MAX_BYTES => Some("This file is too large to edit here.".into()),
             Ok(b) if b.iter().take(8000).any(|&x| x == 0) => Some("Binary file".into()),
@@ -1001,7 +1386,7 @@ impl Gx {
         self.bench.find_open = false;
         self.bench.doc = Some(Doc::File);
         self.browser.editing_address = false;
-        self.bench.mtime = mtime(&path);
+        self.bench.mtime = self.remote_host.is_none().then(|| mtime(&self.workspace.join(rel))).flatten();
         self.bench.code_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.bench.viewing = Some(Viewed { path: rel.to_string(), lang, note });
         self.touch_caret();
@@ -1018,6 +1403,12 @@ impl Gx {
 
     /// The file's own indent unit: a tab, or four spaces (two if it uses two).
     fn indent_unit(&self) -> &'static str {
+        match self.editor_settings.indentation {
+            Indentation::TwoSpaces => return "  ",
+            Indentation::FourSpaces => return "    ",
+            Indentation::Tabs => return "\t",
+            Indentation::Detect => {}
+        }
         let text = &self.bench.code.text;
         let tabs = text.lines().take(400).filter(|l| l.starts_with('\t')).count();
         let spaces: Vec<usize> = text
@@ -1056,7 +1447,9 @@ impl Gx {
         let (a, b) = e.selection_range();
         let sel = a..b;
         let edit = match cmd {
-            CodeCmd::Comment => Some(k::toggle_comment(&text, sel, k::comment_style(&path))),
+            CodeCmd::Comment | CodeCmd::BlockComment => {
+                Some(k::comment_file(&text, sel, &path, matches!(cmd, CodeCmd::BlockComment)))
+            }
             CodeCmd::Indent => Some(k::indent(&text, sel, unit)),
             CodeCmd::Outdent => Some(k::outdent(&text, sel, unit)),
             CodeCmd::MoveUp => k::move_lines(&text, sel, true),
@@ -1093,7 +1486,7 @@ impl Gx {
     /// Returns false to let the character be typed normally.
     pub fn code_type(&mut self, c: char) -> bool {
         let e = &mut self.bench.code;
-        if e.ime_marked().is_some() {
+        if !self.editor_settings.auto_pairs || e.ime_marked().is_some() {
             return false;
         }
         let (a, b) = e.selection_range();
@@ -1126,6 +1519,9 @@ impl Gx {
 
     /// Backspace between a just-typed pair like () removes both.
     pub fn code_backspace_pair(&mut self) -> bool {
+        if !self.editor_settings.auto_pairs {
+            return false;
+        }
         let e = &mut self.bench.code;
         let (a, b) = e.selection_range();
         if a != b || a == 0 {
@@ -1187,7 +1583,8 @@ impl Gx {
 // ---------- rendering ----------
 
 impl Gx {
-    pub fn render_workbench(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// `inset`: leave room for the top bar (in the left and right docks).
+    pub fn render_workbench(&self, width: f32, inset: bool, cx: &mut Context<Self>) -> AnyElement {
         let b = &self.bench;
         let tab = b.tab();
         let tab_btn = |id: &'static str, label: &'static str, count: Option<usize>, t: Tab| {
@@ -1221,6 +1618,7 @@ impl Gx {
             .h(px(44.))
             .px_2()
             .flex_none()
+            .child(self.tool_grip(crate::docks::Tool::Workbench))
             .child(tab_btn("bench-changes", "Changes", Some(b.change_count()), Tab::Changes))
             .child(tab_btn("bench-files", "Files", None, Tab::Files))
             .child(div().flex_1())
@@ -1241,10 +1639,8 @@ impl Gx {
             .flex_none()
             .flex()
             .flex_col()
-            .border_l_1()
-            .border_color(rgba(0x00000012))
             .bg(rgb(0xffffff))
-            .pt(px(38.))
+            .when(inset, |d| d.pt(px(38.)))
             .child(header)
             // Switching tab, or opening a file, swings the new view in.
             .child(crate::swing_x(
@@ -1725,7 +2121,7 @@ impl Gx {
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.bench.confirm = None;
-                this.open_diff(&change);
+                this.open_diff(&change, cx);
                 cx.notify();
             }))
             .into_any_element()
@@ -1737,7 +2133,16 @@ impl Gx {
             (Some(Doc::File), Some(v)) => Some(v.path.as_str()),
             _ => None,
         };
-        let Some(tree) = &b.tree else { return empty_state("Reading files…", None) };
+        let Some(tree) = &b.tree else {
+            if self.remote_host.is_some() && !b.loading_tree {
+                let retry = text_button("retry-files", "Retry").on_click(cx.listener(|this, _, _, cx| {
+                    this.load_tree(cx);
+                    cx.notify();
+                }));
+                return empty_state("Couldn’t read remote files.", Some(retry.into_any_element()));
+            }
+            return empty_state("Reading files…", None);
+        };
         if tree.is_empty() {
             return empty_state("No files here yet.", None);
         }
@@ -2011,6 +2416,15 @@ impl Gx {
                         })),
                     );
                 }
+                if b.save_conflict && b.dirty() && b.remote_save.is_none() {
+                    let rel = v.path.clone();
+                    header = header.child(text_button("reload-edits", "Copy edits & reload").on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(this.bench.code.text.clone()));
+                        this.bench.code.set_text(&this.bench.saved);
+                        this.view_file(&rel, cx);
+                        cx.notify();
+                    })));
+                }
                 if v.note.is_none() {
                     header = header.child(icon_button("doc-find", "⌕").on_click(cx.listener(|this, _, _, cx| {
                         if this.bench.find_open {
@@ -2088,7 +2502,7 @@ impl Gx {
         let marks: Vec<(std::ops::Range<usize>, Hsla)> =
             matches.iter().map(|r| (r.clone(), rgba(0xf5c54266).into())).collect();
         let lines = b.code.text.matches('\n').count() + 1;
-        let gutter = 30. + lines.to_string().len() as f32 * 7.5;
+        let gutter = if self.editor_settings.line_numbers { 30. + lines.to_string().len() as f32 * 7.5 } else { 16. };
         let element = CodeElement {
             view: cx.entity(),
             pick: |g: &Gx| &g.bench.code,
@@ -2100,6 +2514,7 @@ impl Gx {
             line_bg: rgba(0x00000008).into(),
             number: rgb(0xc7c7cc).into(),
             number_active: rgb(MUTED).into(),
+            line_numbers: self.editor_settings.line_numbers,
             colors,
             marks,
             gutter: px(gutter),
@@ -2377,9 +2792,212 @@ fn empty_state(text: &str, action: Option<AnyElement>) -> AnyElement {
         .into_any_element()
 }
 
+impl Gx {
+    /// The current branch, beside the folder name above the prompt, which
+    /// switches branches.
+    pub fn render_branch_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let b = &self.bench;
+        if b.repo != Some(true) || b.status.branch.is_empty() {
+            return None;
+        }
+        let current = b.status.branch.clone();
+        let button = div()
+            .id("branch-picker")
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(12.5))
+            .text_color(rgb(MUTED))
+            .hover(|s| s.text_color(rgb(INK)))
+            .cursor_pointer()
+            .child(gpui::svg().path("icons/branch.svg").size(px(13.)).text_color(rgb(FAINT)))
+            .child(current.clone())
+            .child(div().text_size(px(9.)).text_color(rgb(FAINT)).child("⌄"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_branch_menu(cx);
+                cx.notify();
+            }));
+        let mut holder = div().relative().child(button);
+        if let Some(branches) = &b.branch_menu {
+            let mut list = div().id("branch-list").flex().flex_col().max_h(px(280.)).overflow_y_scroll();
+            for (i, name) in branches.iter().enumerate() {
+                let on = *name == current;
+                let target = name.clone();
+                list = list.child(
+                    crate::menu_row(ElementId::NamedInteger("branch".into(), i as u64), false)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(INK)).child(name.clone()))
+                        .child(div().text_color(rgb(ACCENT)).child(if on { "✓" } else { "" }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.bench.branch_menu = None;
+                            if target != this.bench.status.branch {
+                                this.switch_branch(target.clone(), cx);
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            let menu = crate::menu_panel()
+                .id("branch-menu")
+                .w(px(260.))
+                .border_0()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.bench.branch_menu = None;
+                    cx.notify();
+                }))
+                .child(list);
+            holder = holder.child(gpui::deferred(div().absolute().top(px(22.)).left_0().child(crate::fade_in(menu, "branch-menu-in".into()))).with_priority(1));
+        }
+        Some(holder.into_any_element())
+    }
+
+    fn toggle_branch_menu(&mut self, cx: &mut Context<Self>) {
+        if self.bench.branch_menu.take().is_some() {
+            return;
+        }
+        let dir = Directory::from_view(self);
+        let load = move || git(&dir, &["branch", "--format=%(refname:short)", "--sort=-committerdate"])
+            .map(|out| out.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect());
+        if self.remote_host.is_none() {
+            self.bench.branch_menu = Some(load().unwrap_or_default());
+            return;
+        }
+        self.bench.branch_menu = Some(Vec::new());
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { load() }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(branches) = &mut this.bench.branch_menu {
+                    match result {
+                        Ok(list) => *branches = list,
+                        Err(error) => { this.bench.branch_menu = None; this.set_notice(error); }
+                    }
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    /// `git switch`, off the main thread. Git refuses when uncommitted
+    /// changes would be overwritten; its message shows.
+    fn switch_branch(&mut self, branch: String, cx: &mut Context<Self>) {
+        let dir = Directory::from_view(self);
+        self.flash = Some(format!("Switching to {branch}…"));
+        cx.spawn(async move |this, cx| {
+            let b = branch.clone();
+            let result = cx.background_executor().spawn(async move { git(&dir, &["switch", &b]) }).await;
+            this.update(cx, |this, cx| {
+                this.flash = Some(match result {
+                    Ok(_) => format!("On {branch}"),
+                    Err(e) => e.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("Couldn't switch branch").to_string(),
+                });
+                this.bench.last_poll = None;
+                this.bench.tree = None;
+                this.poll_git(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_settings_preserve_defaults_and_round_trip() {
+        let mut settings: EditorSettings = serde_json::from_str(r#"{"line_numbers": false}"#).unwrap();
+        assert!(!settings.line_numbers);
+        assert!(settings.auto_pairs);
+        assert!(settings.auto_save == AutoSave::OnNavigation);
+        assert!(settings.indentation == Indentation::Detect);
+
+        settings.auto_save = AutoSave::AfterDelay;
+        settings.indentation = Indentation::Tabs;
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(serde_json::from_str::<EditorSettings>(&json).unwrap() == settings);
+    }
+
+    #[test]
+    fn delayed_save_waits_for_the_latest_edit_and_in_flight_upload() {
+        let mut bench = Workbench { doc: Some(Doc::File), ..Default::default() };
+        let now = Instant::now();
+        let next_edit = now + Duration::from_millis(500);
+        bench.schedule_save(AutoSave::AfterDelay, now);
+        bench.schedule_save(AutoSave::AfterDelay, next_edit);
+        assert!(!bench.auto_save_ready(now + AUTO_SAVE_DELAY));
+        assert!(bench.auto_save_ready(next_edit + AUTO_SAVE_DELAY));
+
+        let (_tx, result) = mpsc::channel();
+        bench.remote_save = Some(RemoteSave { result, quiet: true });
+        assert!(!bench.auto_save_ready(next_edit + AUTO_SAVE_DELAY));
+        bench.remote_save = None;
+        assert!(bench.auto_save_ready(next_edit + AUTO_SAVE_DELAY));
+
+        bench.schedule_save(AutoSave::OnNavigation, next_edit);
+        assert!(!bench.auto_save_ready(next_edit + AUTO_SAVE_DELAY));
+    }
+
+    #[test]
+    fn local_save_keeps_an_external_edit() {
+        let path = std::env::temp_dir().join(format!("gx-save-{:x}", rand::random::<u64>()));
+        std::fs::write(&path, b"original").unwrap();
+        assert!(write_local_file(&path, b"original", b"gx edit").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"gx edit");
+
+        std::fs::write(&path, b"external edit").unwrap();
+        assert!(!write_local_file(&path, b"gx edit", b"next gx edit").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"external edit");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_git_status_batches_commands_and_preserves_nul_delimiters() {
+        let path = std::env::temp_dir().join(format!("gx-status-{:x}", rand::random::<u64>()));
+        std::fs::create_dir(&path).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q", "-b", "example"])
+            .current_dir(&path).status().unwrap().success());
+        std::fs::write(path.join("spaces.txt"), b"hello").unwrap();
+        let marker = "gx-test-marker";
+        let script = crate::remote::in_folder(&path, &status_script(marker));
+        let output = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
+        assert!(output.status.success());
+        let git = parse_status_frames(&output.stdout, marker).unwrap();
+        assert_eq!(git[0].as_deref(), Some("true\n"));
+        assert!(git[1].is_none());
+        assert_eq!(git[2].as_deref(), Some("example\n"));
+        assert_eq!(git[7].as_deref(), Some("?? spaces.txt\0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_save_preserves_newer_edits_and_rejects_partial_uploads() {
+        use std::{io::Write, process::{Command, Stdio}};
+        let path = std::env::temp_dir().join(format!("gx-save-{:x}", rand::random::<u64>()));
+        std::fs::create_dir(&path).unwrap();
+        let name = "it's here.txt";
+        let file = path.join(name);
+        std::fs::write(&file, "old").unwrap();
+        let script = crate::remote::in_folder(&path, &remote_save_script(name, 3, 6).unwrap());
+        let run = |input: &[u8]| {
+            let mut child = Command::new("sh").args(["-c", &script])
+                .stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            child.wait_with_output().unwrap().status.success()
+        };
+        assert!(!run(b"oldx"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+        assert!(run(b"oldnew"));
+        assert!(!run(b"oldbad"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        std::fs::remove_dir_all(&path).unwrap();
+    }
 
     #[test]
     fn parses_hunks() {

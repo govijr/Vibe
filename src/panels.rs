@@ -10,7 +10,7 @@ use crate::{
     acp::Agent,
     compose, mcp,
     editor::PromptElement,
-    fade_in, menu_row, save_state,
+    fade_in, menu_row, remote, save_state,
     theme::{self, px, rgb, rgba, Appearance},
     Gx, Item, Pending, Status, ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED,
 };
@@ -24,6 +24,22 @@ pub struct Palette {
 pub enum PaletteMode {
     Search,
     Rename { id: String },
+    RemoteHosts,
+    RemoteEdit { index: Option<usize> },
+    RemoteFolder { host: remote::Host },
+}
+
+#[derive(Default)]
+pub struct RemotePicker {
+    hosts: Vec<remote::Host>,
+    select_machine: bool,
+    resolving_folder: bool,
+    folder_request: u64,
+    peers: Vec<remote::Peer>,
+    discovering: bool,
+    discovery_error: Option<String>,
+    profile_error: Option<String>,
+    message: Option<String>,
 }
 
 #[derive(Clone)]
@@ -45,6 +61,12 @@ enum Act {
     Shortcuts,
     Changes,
     Files,
+    RemoteHosts,
+    ConnectHost(usize),
+    RemoteShell(remote::Host),
+    AddHost(String),
+    RefreshTailnet,
+    ForwardedPort(u16),
 }
 
 struct Entry {
@@ -105,7 +127,191 @@ impl Gx {
         self.caret_since = std::time::Instant::now();
     }
 
+    pub fn open_remote_hosts(&mut self, cx: &mut Context<Self>) {
+        self.show_remote_hosts(false, cx);
+    }
+
+    pub fn show_remote_hosts(&mut self, select_machine: bool, cx: &mut Context<Self>) {
+        self.remote.select_machine = select_machine;
+        self.remote.message = None;
+        match remote::load_hosts() {
+            Ok(hosts) => {
+                self.remote.hosts = hosts;
+                self.remote.profile_error = None;
+            }
+            Err(error) => {
+                self.remote.hosts.clear();
+                self.remote.profile_error = Some(error);
+            }
+        }
+        self.open_palette(PaletteMode::RemoteHosts, "");
+        self.refresh_tailnet(cx);
+        cx.notify();
+    }
+
+    pub fn open_remote_folder_input(&mut self, host: remote::Host) {
+        self.remote.folder_request += 1;
+        self.remote.resolving_folder = false;
+        self.remote.message = None;
+        self.open_palette(PaletteMode::RemoteFolder { host }, "");
+    }
+
+    fn select_remote_host(&mut self, host: remote::Host, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.remote.select_machine {
+            self.palette = None;
+            cx.emit(crate::shell::ShellEvent::SelectMachine(host));
+            Ok(())
+        } else {
+            self.connect_remote(host)
+        }
+    }
+
+    fn resolve_remote_folder(&mut self, host: remote::Host, cx: &mut Context<Self>) {
+        if self.remote.resolving_folder {
+            return;
+        }
+        let text = self.query.text.trim();
+        let path = std::path::PathBuf::from(if text.is_empty() { "~" } else { text });
+        self.remote.message = None;
+        self.remote.resolving_folder = true;
+        let request = self.remote.folder_request;
+        cx.spawn(async move |this, cx| {
+            let remote = host.clone();
+            let result = cx.background_executor().spawn(async move { remote::resolve_folder(&remote, &path) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.remote.folder_request != request {
+                    return;
+                }
+                this.remote.resolving_folder = false;
+                // The palette can be dismissed while the connection is being checked.
+                if !matches!(this.palette.as_ref().map(|p| &p.mode), Some(PaletteMode::RemoteFolder { host: current }) if *current == host) {
+                    return;
+                }
+                match result {
+                    Ok(path) => {
+                        this.palette = None;
+                        cx.emit(crate::shell::ShellEvent::OpenRemoteFolder(host, path));
+                    }
+                    Err(error) => this.remote.message = Some(error),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn refresh_tailnet(&mut self, cx: &mut Context<Self>) {
+        if self.remote.discovering {
+            return;
+        }
+        self.remote.discovering = true;
+        self.remote.discovery_error = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async { remote::discover() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.remote.discovering = false;
+                match result {
+                    Ok(peers) => this.remote.peers = peers,
+                    Err(error) => {
+                        this.remote.peers.clear();
+                        this.remote.discovery_error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn edit_remote_host(&mut self, index: Option<usize>, input: &str) {
+        self.remote.message = None;
+        self.open_palette(PaletteMode::RemoteEdit { index }, input);
+        self.query.doc_end(false);
+    }
+
+    fn update_remote_host(&mut self, index: Option<usize>, remove: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        if let Some(error) = &self.remote.profile_error {
+            return Err(error.clone());
+        }
+        let mut hosts = self.remote.hosts.clone();
+        let connect = if remove {
+            if let Some(index) = index {
+                hosts.remove(index);
+            }
+            None
+        } else {
+            let host = remote::Host::parse(&self.query.text)?;
+            if hosts.iter().enumerate().any(|(i, saved)| Some(i) != index && saved.target() == host.target()) {
+                return Err("That SSH destination is already saved. Edit it from Remote Hosts.".into());
+            }
+            if let Some(index) = index {
+                hosts[index] = host;
+                None
+            } else {
+                hosts.push(host.clone());
+                Some(host)
+            }
+        };
+        remote::save_hosts(&hosts)?;
+        self.remote.hosts = hosts;
+        self.remote.message = None;
+        if let Some(host) = connect {
+            match self.select_remote_host(host, cx) {
+                Ok(()) => self.palette = None,
+                Err(error) => {
+                    self.open_palette(PaletteMode::RemoteHosts, "");
+                    self.remote.message = Some(error);
+                }
+            }
+        } else {
+            self.open_palette(PaletteMode::RemoteHosts, "");
+        }
+        Ok(())
+    }
+
+    fn remote_entries(&self) -> Vec<Entry> {
+        let mut entries = vec![Entry {
+            group: "Remote Hosts", label: "Add SSH host…".into(), detail: String::new(),
+            act: Act::AddHost(String::new()),
+        }];
+        for (index, host) in self.remote.hosts.iter().enumerate() {
+            let ports = host.local_ports().map(|port| port.to_string()).collect::<Vec<_>>();
+            entries.push(Entry {
+                group: "Saved hosts", label: host.target(),
+                detail: if ports.is_empty() { "SSH".into() } else { format!("Ports {}", ports.join(", ")) },
+                act: Act::ConnectHost(index),
+            });
+        }
+        for peer in &self.remote.peers {
+            let mut saved = self.remote.hosts.iter().enumerate()
+                .filter(|(_, host)| host.address == peer.host.address);
+            let act = match (saved.next(), saved.next()) {
+                (Some((index, _)), None) => Act::ConnectHost(index),
+                _ => Act::AddHost(peer.host.target()),
+            };
+            entries.push(Entry {
+                group: "Tailscale", label: peer.label.clone(),
+                detail: if peer.online { peer.host.address.clone() } else { format!("{} · Offline", peer.host.address) },
+                act,
+            });
+        }
+        entries.push(Entry {
+            group: "Tailscale",
+            label: if self.remote.discovering { "Looking for devices…".into() } else { "Refresh devices".into() },
+            detail: if !self.remote.discovering && self.remote.discovery_error.is_none() && self.remote.peers.is_empty() {
+                "No other devices found".into()
+            } else {
+                String::new()
+            },
+            act: Act::RefreshTailnet,
+        });
+        entries
+    }
+
     fn entries(&self) -> Vec<Entry> {
+        match self.palette.as_ref().map(|p| &p.mode) {
+            Some(PaletteMode::RemoteHosts) => return self.remote_entries(),
+            Some(PaletteMode::RemoteEdit { .. } | PaletteMode::RemoteFolder { .. }) => return Vec::new(),
+            _ => {}
+        }
         let mut out = Vec::new();
         let mut cmd = |label: &str, detail: &str, act: Act| {
             out.push(Entry { group: "Actions", label: label.into(), detail: detail.into(), act });
@@ -118,6 +324,13 @@ impl Gx {
         cmd("Keyboard shortcuts…", "", Act::Shortcuts);
         cmd("Changes", &crate::keymap::hint("ToggleChanges"), Act::Changes);
         cmd("Files", &crate::keymap::hint("ToggleFiles"), Act::Files);
+        cmd("Remote Hosts…", "SSH & Tailscale", Act::RemoteHosts);
+        if let Some(host) = self.active_remote_shell() {
+            cmd(&format!("New SSH shell on {}", host.target()), "Terminal", Act::RemoteShell(host));
+        }
+        for port in self.forwarded_ports() {
+            cmd(&format!("Open forwarded port {port}"), "Browser", Act::ForwardedPort(port));
+        }
         if !self.turns.is_empty() {
             cmd("Export conversation as Markdown…", &crate::keymap::hint("ExportConversation"), Act::Export);
         }
@@ -172,7 +385,9 @@ impl Gx {
                     return Some((rank, i, e));
                 }
                 let hay = e.label.to_lowercase();
-                let score = if hay.contains(&q) { 0 } else { compose::fuzzy(&hay, &q)? + 100 };
+                let detail_matches = matches!(self.palette.as_ref().map(|p| &p.mode), Some(PaletteMode::RemoteHosts))
+                    && e.detail.to_lowercase().contains(&q);
+                let score = if hay.contains(&q) || detail_matches { 0 } else { compose::fuzzy(&hay, &q)? + 100 };
                 Some((score, i, e))
             })
             .collect();
@@ -194,6 +409,16 @@ impl Gx {
             self.rename(&id, self.query.text.trim().to_string());
             return;
         }
+        if let PaletteMode::RemoteFolder { host } = &p.mode {
+            self.resolve_remote_folder(host.clone(), cx);
+            return;
+        }
+        if let PaletteMode::RemoteEdit { index } = p.mode {
+            if let Err(error) = self.update_remote_host(index, false, cx) {
+                self.remote.message = Some(error);
+            }
+            return;
+        }
         let entries = self.filtered();
         let Some(entry) = entries.into_iter().nth(ix.unwrap_or(p.selected)) else { return };
         self.palette = None;
@@ -209,6 +434,24 @@ impl Gx {
             Act::Export => self.export(cx),
             Act::History => self.toggle_sidebar(),
             Act::Settings => self.open_settings(),
+            Act::RemoteHosts => self.open_remote_hosts(cx),
+            Act::ConnectHost(index) => {
+                if let Err(error) = self.select_remote_host(self.remote.hosts[index].clone(), cx) {
+                    self.open_palette(PaletteMode::RemoteHosts, "");
+                    self.remote.message = Some(error);
+                }
+            }
+            Act::RemoteShell(host) => {
+                if let Err(error) = self.connect_remote(host) {
+                    self.flash = Some(error);
+                }
+            }
+            Act::AddHost(address) => self.edit_remote_host(None, &address),
+            Act::RefreshTailnet => {
+                self.open_palette(PaletteMode::RemoteHosts, "");
+                self.refresh_tailnet(cx);
+            }
+            Act::ForwardedPort(port) => self.open_browser(Some(&format!("http://127.0.0.1:{port}"))),
             Act::EditMcp => self.edit_mcp(cx),
             Act::Browser => self.toggle_browser(),
             Act::BrowserSignIn => {
@@ -231,9 +474,17 @@ impl Gx {
     pub fn render_palette(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(p) = &self.palette else { return div().into_any_element() };
         let renaming = matches!(p.mode, PaletteMode::Rename { .. });
+        let remote_hosts = matches!(p.mode, PaletteMode::RemoteHosts);
+        let placeholder = match p.mode {
+            PaletteMode::Rename { .. } => "Name this conversation",
+            PaletteMode::RemoteHosts => "Search remote hosts",
+            PaletteMode::RemoteEdit { .. } => "user@host[:port] [local:remote]",
+            PaletteMode::RemoteFolder { .. } => "Remote folder path, e.g. ~/projects/my-app",
+            PaletteMode::Search => "Search conversations and actions",
+        };
         let field = PromptElement {
             view: cx.entity(),
-            placeholder: if renaming { "Name this conversation".into() } else { "Search conversations and actions".into() },
+            placeholder: placeholder.into(),
             width: px(500.),
             caret_on: self.caret_on,
             caret: rgb(ACCENT).into(),
@@ -277,6 +528,54 @@ impl Gx {
                     .text_color(rgb(FAINT))
                     .child("Enter to save  ·  esc to cancel  ·  names stay on this Mac"),
             );
+        } else if let PaletteMode::RemoteFolder { host } = &p.mode {
+            let machine = host.clone();
+            card = card.child(div().px(px(20.)).pb_3().flex().items_center().justify_between()
+                .text_size(px(11.5)).text_color(rgb(MUTED))
+                .child(host.target())
+                .when(!self.remote.resolving_folder, |row| row.child(div().flex().gap_2()
+                    .child(menu_row("remote-verify".into(), false).px_2().child("SSH terminal")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match this.connect_remote(machine.shell_only()) {
+                                Ok(()) => this.palette = None,
+                                Err(error) => this.remote.message = Some(error),
+                            }
+                            cx.notify();
+                        })))
+                    .child(menu_row("remote-open".into(), false).px_2().child("Open folder")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.run_palette(None, window, cx);
+                            cx.notify();
+                        })))))
+                .when(self.remote.resolving_folder, |row| row.child("Connecting…")));
+        } else if let PaletteMode::RemoteEdit { index } = p.mode {
+            let save = if index.is_some() { "Save changes" } else if self.remote.select_machine { "Save host" } else { "Save and connect" };
+            card = card.child(
+                div().px(px(20.)).pb_3().flex().flex_col().gap_2().text_size(px(11.5)).text_color(rgb(MUTED))
+                    .child("Enter a hostname, IP, or SSH config alias. Add optional port pairs separated by spaces.")
+                    .child("For example, dev@buildbox 4000:3000 opens remote port 3000 at localhost:4000.")
+                    .child(div().flex().items_center().gap_2()
+                        .child(menu_row("remote-save".into(), false).px_2().child(save)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.run_palette(None, window, cx);
+                                cx.notify();
+                            })))
+                        .child(menu_row("remote-back".into(), false).px_2().child("Back")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.remote.message = None;
+                                this.open_palette(PaletteMode::RemoteHosts, "");
+                                cx.notify();
+                            })))
+                        .when(index.is_some(), |d| d.child(
+                            menu_row("remote-remove".into(), false).px_2().text_color(rgb(DANGER)).child("Remove host")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(error) = this.update_remote_host(index, true, cx) {
+                                        this.remote.message = Some(error);
+                                    }
+                                    cx.notify();
+                                })),
+                        ))),
+            );
         } else {
             let entries = self.filtered();
             let mut list = div()
@@ -301,12 +600,26 @@ impl Gx {
                 list = list.child(
                     menu_row(ElementId::NamedInteger("palette".into(), i as u64), i == p.selected)
                         .flex()
-                        .justify_between()
-                        .gap_4()
+                        .items_center()
+                        .gap_3()
                         .px_3()
                         .text_size(px(13.))
-                        .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(e.label.clone()))
-                        .child(div().flex_none().text_size(px(11.5)).text_color(rgb(FAINT)).child(e.detail.clone()))
+                        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(e.label.clone()))
+                        .child(div().max_w(px(230.)).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                            .text_size(px(11.5)).text_color(rgb(FAINT)).child(e.detail.clone()))
+                        .children(match e.act {
+                            Act::ConnectHost(index) if e.group == "Saved hosts" => Some(
+                                menu_row(ElementId::NamedInteger("remote-edit".into(), index as u64), false)
+                                    .px_2().flex_none().text_size(px(11.)).child("Edit")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let input = this.remote.hosts[index].profile();
+                                        this.edit_remote_host(Some(index), &input);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    })),
+                            ),
+                            _ => None,
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.run_palette(Some(i), window, cx);
                             cx.notify();
@@ -314,6 +627,15 @@ impl Gx {
                 );
             }
             card = card.child(list);
+        }
+        if remote_hosts || matches!(p.mode, PaletteMode::RemoteEdit { .. } | PaletteMode::RemoteFolder { .. }) {
+            let issue = self.remote.message.as_ref().or(self.remote.profile_error.as_ref());
+            let note = if remote_hosts { self.remote.discovery_error.as_ref() } else { None };
+            for (message, color) in [(issue, DANGER), (note, MUTED)] {
+                if let Some(message) = message {
+                    card = card.child(div().px(px(20.)).pb_3().text_size(px(11.5)).text_color(rgb(color)).child(message.clone()));
+                }
+            }
         }
         self.overlay(fade_in(card, "palette-in".into()).into_any_element(), 110.)
     }
@@ -417,6 +739,7 @@ impl Gx {
                 ),
             )
             .child(line().child(label("Context used")).child(div().text_color(rgb(BODY)).child(context)))
+            .child(self.render_editor_settings(cx))
             .child(self.render_mcp_settings(cx))
             .child(
                 div()
@@ -426,6 +749,37 @@ impl Gx {
                     .child("Notifications show when gx is in the background and a reply finishes or needs your OK."),
             );
         self.overlay(fade_in(card, "settings-in".into()).into_any_element(), 140.)
+    }
+
+    fn render_editor_settings(&self, cx: &mut Context<Self>) -> gpui::Div {
+        use crate::workbench::{AutoSave, Indentation};
+
+        let settings = self.editor_settings;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt_3()
+            .mt_2()
+            .border_t_1()
+            .border_color(rgba(0x0000000d))
+            .child(div().text_color(rgb(INK)).font_weight(FontWeight::MEDIUM).child("Editor"))
+            .child(editor_setting_row("auto-save", "Auto Save", settings.auto_save, &[
+                ("When leaving file", AutoSave::OnNavigation),
+                ("After 1 second", AutoSave::AfterDelay),
+            ], cx, |s, value| s.auto_save = value))
+            .child(editor_setting_row("indentation", "Indentation", settings.indentation, &[
+                ("Detect", Indentation::Detect),
+                ("2 spaces", Indentation::TwoSpaces),
+                ("4 spaces", Indentation::FourSpaces),
+                ("Tabs", Indentation::Tabs),
+            ], cx, |s, value| s.indentation = value))
+            .child(editor_setting_row("line-numbers", "Line numbers", settings.line_numbers, &[
+                ("On", true), ("Off", false),
+            ], cx, |s, value| s.line_numbers = value))
+            .child(editor_setting_row("auto-pairs", "Auto-close pairs", settings.auto_pairs, &[
+                ("On", true), ("Off", false),
+            ], cx, |s, value| s.auto_pairs = value))
     }
 
     pub fn open_settings(&mut self) {
@@ -517,6 +871,33 @@ impl Gx {
                         }))),
                 ),
         );
+        // Computer use: off until turned on, and asks before touching each app.
+        let desktop_on = self.desktop_on();
+        let installed = crate::desktop::find_bin().is_some();
+        let detail = if !installed {
+            format!("Needs agent-desktop: {}", crate::desktop::INSTALL_HINT)
+        } else if matches!(self.status, Status::Ready) && !self.mcp_http {
+            format!("{} can't connect to it", self.agent.label())
+        } else {
+            "Lets the agent see and use other apps. It asks you before touching each one".to_string()
+        };
+        col = col.child(builtin_row("desktop", "Computer use", detail, desktop_on, cx, |this, on| {
+            save_state("desktop", if on { "on" } else { "off" });
+            this.apply_desktop_setting();
+        }));
+        if desktop_on {
+            col = col.child(builtin_row(
+                "desktop-headed",
+                "Real mouse and keyboard",
+                "Off: the agent works through accessibility only, without moving your pointer".into(),
+                self.desktop_headed(),
+                cx,
+                |this, on| {
+                    save_state("desktop_headed", if on { "on" } else { "off" });
+                    this.apply_desktop_setting();
+                },
+            ));
+        }
         if self.mcp_servers.is_empty() && self.mcp_errors.is_empty() {
             col = col.child(
                 div()
@@ -786,12 +1167,79 @@ impl Gx {
             .pt(px(top))
             .bg(rgba(0x0000000a))
             .child(card);
-        if self.pane_multi {
+        // A split pane is clipped to its own area; deferred, the card
+        // escapes that and sits over the whole window.
+        if self.pane_multi || self.chat_only {
             gpui::deferred(scrim).with_priority(1).into_any_element()
         } else {
             scrim.into_any_element()
         }
     }
+}
+
+/// A built-in tool's row in Settings → Tools: name, a line about it, On/Off.
+fn builtin_row(id: &str, title: &str, detail: String, on: bool, cx: &mut Context<Gx>, set: fn(&mut Gx, bool)) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .min_h(px(38.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().text_color(rgb(BODY)).child(title.to_string()))
+                        .child(div().px_1().rounded_sm().bg(rgb(HOVER_BG)).text_size(px(10.)).text_color(rgb(MUTED)).child("built in")),
+                )
+                .child(div().text_size(px(11.)).text_color(rgb(FAINT)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(detail)),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .child(segment(ElementId::Name(format!("{id}-on").into()), "On", on).on_click(cx.listener(move |this, _, _, cx| {
+                    set(this, true);
+                    cx.notify();
+                })))
+                .child(segment(ElementId::Name(format!("{id}-off").into()), "Off", !on).on_click(cx.listener(move |this, _, _, cx| {
+                    set(this, false);
+                    cx.notify();
+                }))),
+        )
+}
+
+fn editor_setting_row<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    label: &'static str,
+    current: T,
+    options: &[(&str, T)],
+    cx: &mut Context<Gx>,
+    set: fn(&mut crate::workbench::EditorSettings, T),
+) -> gpui::Div {
+    use crate::workbench::EditorSettings;
+    let mut choices = div().flex().gap_1().flex_wrap();
+    for (index, &(name, value)) in options.iter().enumerate() {
+        choices = choices.child(segment(ElementId::NamedInteger(id.into(), index as u64), name, value == current)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                let mut settings = *cx.global::<EditorSettings>();
+                let previous = settings;
+                set(&mut settings, value);
+                if settings != previous {
+                    settings.persist();
+                    cx.set_global(settings);
+                }
+            })));
+    }
+    div().flex().items_center().min_h(px(34.)).gap_3()
+        .child(div().w(px(130.)).flex_none().text_color(rgb(MUTED)).child(label))
+        .child(choices)
 }
 
 fn segment(id: ElementId, label: &str, active: bool) -> gpui::Stateful<gpui::Div> {

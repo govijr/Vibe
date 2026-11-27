@@ -3,6 +3,7 @@
 mod acp;
 mod browser;
 mod browser_mcp;
+mod desktop;
 mod cdp;
 mod code_keys;
 mod compose;
@@ -18,6 +19,8 @@ mod run;
 mod shell;
 mod theme;
 mod terminal;
+mod remote;
+mod docks;
 mod themes;
 mod workbench;
 
@@ -56,7 +59,7 @@ actions!(
         Complete, CycleMode,
         Quit, CloseWindow, ZoomIn, ZoomOut, ZoomReset, TogglePalette, OpenSettings, ExportConversation,
         CycleAppearance, ToggleHistory, Minimize, ToggleBrowser, ToggleChanges, ToggleFiles, ToggleTerminal, SaveFile, Find, FindReplace, Space,
-        ToggleComment, IndentLines, OutdentLines, MoveLineUp, MoveLineDown, CopyLineUp, CopyLineDown,
+        ToggleComment, ToggleBlockComment, IndentLines, OutdentLines, MoveLineUp, MoveLineDown, CopyLineUp, CopyLineDown,
         DeleteLines, InsertLineBelow, InsertLineAbove, SelectLine, SelectNextOccurrence, FindNext, FindPrevious,
         NewWindow, OpenShortcuts, ToggleSwitcher, SplitRight, SplitDown, TogglePaneZoom, ClosePane, RunApp,
     ]
@@ -235,6 +238,7 @@ enum Status {
 }
 
 struct Gx {
+    remote_host: Option<remote::Host>,
     workspace: PathBuf,
     /// What the title shows for this folder: "project" or "project › task".
     place: String,
@@ -305,6 +309,7 @@ struct Gx {
     palette: Option<panels::Palette>,
     query: Editor,
     settings: bool,
+    editor_settings: workbench::EditorSettings,
     /// The keyboard shortcuts window, and the command waiting for new keys.
     shortcuts: bool,
     recording: Option<&'static str>,
@@ -321,6 +326,9 @@ struct Gx {
     /// Which remote MCP transports the agent accepts (stdio always works).
     mcp_http: bool,
     mcp_sse: bool,
+    /// Open "Allow the agent to use <app>?" questions: id → where the answer goes.
+    desktop_asks: HashMap<u64, std::sync::mpsc::Sender<Result<String, String>>>,
+    next_desktop_ask: u64,
     _subscriptions: Vec<gpui::Subscription>,
     /// A notification to post once this batch of messages is handled.
     pending_notice: Option<(String, String)>,
@@ -328,9 +336,23 @@ struct Gx {
     /// The changes / files side panel.
     bench: workbench::Workbench,
     /// Width of the side panel (browser or workbench) once dragged, in points.
-    side_w: Option<f32>,
-    resizing_side: bool,
+    /// Where the tools sit, and the docks' sizes.
+    docks: docks::Docks,
+    /// A chat pane from Split: only a conversation, inside its workspace's
+    /// window. Its workspace (`host`) has the tools.
+    chat_only: bool,
+    host: Option<gpui::WeakEntity<Gx>>,
+    /// The chat area, split between this conversation (0) and `split_chats`.
+    split_chats: Vec<(u64, gpui::Entity<Gx>)>,
+    chat_tree: shell::Node,
+    chat_focus: u64,
+    next_chat: u64,
+    /// Whether this view holds the keyboard, read each frame.
+    has_focus: bool,
+    /// A chat divider being dragged: which split, its axis, and its area in window points.
+    chat_drag: Option<(Vec<bool>, shell::Axis, shell::Rect)>,
     term: terminal::Terminal,
+    remote: panels::RemotePicker,
     run: run::Runner,
     /// The built-in MCP server that lets the agent use the browser.
     browser_mcp: Option<browser_mcp::Server>,
@@ -363,7 +385,7 @@ struct Gx {
 }
 
 impl Gx {
-    fn new(workspace: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(workspace: PathBuf, remote_host: Option<remote::Host>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
         let ticker = cx.spawn(async move |this, cx| loop {
@@ -372,8 +394,10 @@ impl Gx {
                 break;
             }
         });
+        let browser_mcp = remote_host.is_none().then(|| browser_mcp::Server::start().ok()).flatten();
         let mut gx = Self {
-            place: shell::place_label(&workspace),
+            place: shell::workspace_label(&workspace, remote_host.as_ref()),
+            remote_host,
             shown: true,
             pane: Bounds::default(),
             pane_focused: true,
@@ -428,6 +452,7 @@ impl Gx {
             palette: None,
             query: Editor::default(),
             settings: false,
+            editor_settings: *cx.global::<workbench::EditorSettings>(),
             shortcuts: false,
             recording: None,
             shortcut_note: None,
@@ -440,15 +465,25 @@ impl Gx {
             mcp_state: mcp::State::load(),
             mcp_http: false,
             mcp_sse: false,
+            desktop_asks: HashMap::new(),
+            next_desktop_ask: 0,
             _subscriptions: Vec::new(),
             pending_notice: None,
             browser: browser::Browser::default(),
             bench: workbench::Workbench::default(),
-            side_w: load_state("panel_width").and_then(|w| w.parse().ok()),
-            resizing_side: false,
+            docks: docks::Docks::load(),
+            chat_only: false,
+            host: None,
+            split_chats: Vec::new(),
+            chat_tree: shell::Node::Leaf(0),
+            chat_focus: 0,
+            next_chat: 1,
+            has_focus: true,
+            chat_drag: None,
             term: terminal::Terminal::default(),
+            remote: panels::RemotePicker::default(),
             run: run::Runner::default(),
-            browser_mcp: browser_mcp::Server::start().ok(),
+            browser_mcp,
             link_clicked: None,
             sidebar: false,
             sessions: Vec::new(),
@@ -477,6 +512,15 @@ impl Gx {
                 cx.notify();
             }),
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            cx.observe_global::<workbench::EditorSettings>(|this, cx| {
+                let settings = *cx.global::<workbench::EditorSettings>();
+                let save_mode_changed = this.editor_settings.auto_save != settings.auto_save;
+                this.editor_settings = settings;
+                if save_mode_changed {
+                    this.schedule_editor_save();
+                }
+                cx.notify();
+            }),
         ];
         // While recording a shortcut, the next keystroke is the shortcut,
         // before any binding gets to act on it.
@@ -488,6 +532,7 @@ impl Gx {
                 }
             }
         }));
+        gx.apply_desktop_setting();
         gx.connect();
         gx
     }
@@ -498,7 +543,7 @@ impl Gx {
         self.reset_browser_session();
         self.acp = None;
         self.pending.clear();
-        if !self.workspace.is_dir() || self.workspace == PathBuf::from("/") {
+        if self.remote_host.is_none() && (!self.workspace.is_dir() || self.workspace == PathBuf::from("/")) {
             self.status = Status::NeedsFolder;
             return;
         }
@@ -519,11 +564,16 @@ impl Gx {
         self.completion = None;
         self.context = None;
         let agent = self.agent.clone();
-        let Some((bin, args)) = agent.find() else {
-            self.status = Status::Failed(format!("{} isn't installed. {}", agent.label(), agent.install_hint()));
-            return;
+        let connection = if let Some(host) = &self.remote_host {
+            Acp::spawn_remote(host, &agent, &self.workspace)
+        } else {
+            let Some((bin, args)) = agent.find() else {
+                self.status = Status::Failed(format!("{} isn't installed. {}", agent.label(), agent.install_hint()));
+                return;
+            };
+            Acp::spawn(&bin, &args, &agent.env(), &self.workspace).map_err(|error| error.to_string())
         };
-        match Acp::spawn(&bin, &args, &agent.env(), &self.workspace) {
+        match connection {
             Ok(acp) => {
                 self.acp = Some(acp);
                 self.request(
@@ -584,7 +634,8 @@ impl Gx {
     fn start_auth(&mut self, method: AuthMethod) {
         match &method.terminal_args {
             Some(args) => {
-                let Some(command) = self.agent.shell_command(args) else {
+                let command = if self.remote_host.is_some() { Some(self.agent.remote_command(args)) } else { self.agent.shell_command(args) };
+                let Some(command) = command else {
                     self.flash = Some(format!("{} isn't installed", self.agent.label()));
                     return;
                 };
@@ -631,6 +682,11 @@ impl Gx {
     }
 
     fn choose_folder(&mut self, cx: &mut Context<Self>) {
+        if let Some(host) = self.remote_host.clone() {
+            self.open_remote_folder_input(host);
+            cx.notify();
+            return;
+        }
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
             directories: true,
@@ -684,11 +740,14 @@ impl Gx {
     /// The MCP servers that are on, in the agent's format. Remote ones are
     /// left out when the agent can't speak their transport.
     fn session_mcp_servers(&mut self) -> Vec<Value> {
+        if self.remote_host.is_some() {
+            return Vec::new();
+        }
         self.reload_mcp();
         let builtin = self
             .browser_mcp
             .as_ref()
-            .filter(|_| self.mcp_http && self.builtin_browser_on())
+            .filter(|_| self.mcp_http && (self.builtin_browser_on() || self.desktop_on()))
             .map(browser_mcp::Server::to_acp);
         builtin
             .into_iter()
@@ -703,11 +762,50 @@ impl Gx {
             .collect()
     }
 
+    /// Computer use is off until turned on in settings.
+    fn desktop_on(&self) -> bool {
+        load_state("desktop").as_deref() == Some("on")
+    }
+
+    fn desktop_headed(&self) -> bool {
+        load_state("desktop_headed").as_deref() == Some("on")
+    }
+
+    fn apply_desktop_setting(&mut self) {
+        let (on, headed) = (self.desktop_on(), self.desktop_headed());
+        if let Some(server) = &self.browser_mcp {
+            server.desktop().configure(on, headed);
+        }
+        if !on {
+            // Refuse anything still waiting for an answer.
+            for (_, tx) in self.desktop_asks.drain() {
+                let _ = tx.send(Err("Computer use was turned off".into()));
+            }
+        }
+    }
+
+    /// Ask "Allow <agent> to <ask>?" in the conversation, for a computer-use call.
+    fn ask_desktop(&mut self, call: browser_mcp::Call) {
+        let ask = call.args["ask"].as_str().unwrap_or("use another app").to_string();
+        self.next_desktop_ask += 1;
+        let n = self.next_desktop_ask;
+        self.desktop_asks.insert(n, call.reply);
+        let options = vec![
+            AskOption { id: "allow".into(), name: "Allow for this conversation".into(), kind: "allow_always".into() },
+            AskOption { id: "deny".into(), name: "Don't allow".into(), kind: "reject_once".into() },
+        ];
+        self.pending_notice = Some(("Needs your OK".into(), format!("{} wants to {ask}", self.agent.label())));
+        self.current_turn().items.push(Item::Ask { request_id: json!({"gx_desktop": n}), title: ask, options, chosen: None });
+    }
+
     fn builtin_browser_on(&self) -> bool {
         !self.mcp_state.disabled.iter().any(|d| d == BUILTIN_BROWSER)
     }
 
     fn reload_mcp(&mut self) {
+        if self.remote_host.is_some() {
+            return;
+        }
         let (servers, errors) = mcp::load(&self.workspace);
         self.mcp_servers = servers;
         self.mcp_errors = errors;
@@ -715,6 +813,9 @@ impl Gx {
 
     fn new_session(&mut self) {
         self.reset_browser_session();
+        for (_, tx) in self.desktop_asks.drain() {
+            let _ = tx.send(Err("The conversation has changed".into()));
+        }
         let servers = self.session_mcp_servers();
         self.request(
             "session/new",
@@ -751,6 +852,9 @@ impl Gx {
             self.flash = Some(format!("{} can't reopen past conversations", self.agent.label()));
             return;
         }
+        if !cwd.is_empty() && self.remote_host.is_none() && !self.save_before_leaving_file() {
+            return;
+        }
         self.turns.clear();
         self.active = 0;
         self.quote = None;
@@ -758,7 +862,7 @@ impl Gx {
         self.reset_browser_session();
         self.last_user_msg = None;
         self.session_id = Some(id.clone());
-        if !cwd.is_empty() {
+        if !cwd.is_empty() && self.remote_host.is_none() {
             self.workspace = PathBuf::from(&cwd);
             self.reset_workbench();
             save_workspace(&self.workspace);
@@ -839,8 +943,11 @@ impl Gx {
         if !prompt.is_empty() {
             blocks.push(json!({"type": "text", "text": prompt}));
         }
-        let mentioned = compose::mentioned_files(&text, &self.workspace);
+        let mentioned = if self.remote_host.is_none() { compose::mentioned_files(&text, &self.workspace) } else { Vec::new() };
         for a in attachments.iter().cloned().chain(mentioned.into_iter().map(|path| Attachment::File { path })) {
+            if self.remote_host.is_some() && matches!(a, Attachment::File { .. }) {
+                continue;
+            }
             blocks.push(a.content_block(&self.workspace));
         }
         let mut turn = Turn::new(text, true);
@@ -949,6 +1056,12 @@ impl Gx {
         }
         *chosen = Some(option.clone());
         let id = request_id.clone();
+        if let Some(n) = id["gx_desktop"].as_u64() {
+            if let Some(tx) = self.desktop_asks.remove(&n) {
+                let _ = tx.send(if option == "allow" { Ok("allowed".into()) } else { Err("The user didn't allow this.".into()) });
+            }
+            return;
+        }
         if let Some(acp) = self.acp.as_mut() {
             acp.respond(id, json!({"outcome": {"outcome": "selected", "optionId": option}}));
         }
@@ -1007,6 +1120,11 @@ impl Gx {
                     false
                 } else { true }
             });
+            let (asks, calls): (Vec<_>, Vec<_>) = calls.into_iter().partition(|c| c.tool == browser_mcp::DESKTOP_APPROVE);
+            for call in asks {
+                self.ask_desktop(call);
+                changed = true;
+            }
             let (run_calls, calls): (Vec<_>, Vec<_>) = calls.into_iter().partition(|c| c.tool.starts_with("run_"));
             for call in run_calls {
                 self.handle_run_call(call);
@@ -1127,7 +1245,10 @@ impl Gx {
                             .collect()
                     })
                     .unwrap_or_default();
-                self.sessions.retain(|s| !self.hidden.contains(&s.id));
+                self.sessions.retain(|s| {
+                    !self.hidden.contains(&s.id)
+                        && (self.remote_host.is_none() || PathBuf::from(&s.cwd) == self.workspace)
+                });
                 for s in &mut self.sessions {
                     if let Some(t) = self.titles.get(&s.id) {
                         s.title = t.clone();
@@ -1523,6 +1644,9 @@ impl Gx {
         }
         self.history_pos = None;
         self.touch_caret();
+        if self.bench.editing_code && self.bench.field_ref().is_none() {
+            self.schedule_editor_save();
+        }
         if self.bench.editing_find {
             self.find_incremental();
         }
@@ -1566,7 +1690,7 @@ impl Gx {
         let fresh = !self.completion.as_ref().is_some_and(|c| c.trigger == trigger && c.range.start == range.start);
         let choices = match trigger {
             Trigger::Slash => {
-                if fresh {
+                if fresh && self.remote_host.is_none() {
                     self.skills = compose::list_skills(&self.workspace);
                 }
                 // The agent's own commands win over a skill of the same name.
@@ -1575,6 +1699,7 @@ impl Gx {
                 all.extend(compose::app_actions());
                 compose::slash_choices(&all, query)
             }
+            Trigger::File if self.remote_host.is_some() => Vec::new(),
             Trigger::File => {
                 if self.files.is_none() && matches!(self.status, Status::Ready | Status::Starting) {
                     self.files = Some(compose::list_files(&self.workspace));
@@ -1890,6 +2015,9 @@ impl Gx {
         for p in paths {
             match Attachment::from_path(p) {
                 // Dropped or pasted files join the text as chips; images stay as thumbnails.
+                Some(Attachment::File { .. }) if self.remote_host.is_some() => {
+                    self.flash = Some("Use a path on the remote host in your prompt.".into());
+                }
                 Some(Attachment::File { path }) => {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let rel = compose::relative(&self.workspace, &path);
@@ -2010,12 +2138,29 @@ impl Gx {
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.resizing_side {
-            let (x, _, pane_w, _) = self.pane_rect(window);
-            let w = (x + pane_w - f32::from(ev.position.x)) / self.zoom;
-            self.side_w = Some(clamp_side(w, pane_w / self.zoom));
+        if let Some(side) = self.docks.resizing {
+            let (x, y, pane_w, pane_h) = self.pane_rect(window);
+            let (mx, my, z) = (f32::from(ev.position.x), f32::from(ev.position.y), self.zoom);
+            let side_max = (pane_w / z - 380.).max(240.);
+            match side {
+                docks::Side::Left => self.docks.left_w = Some(((mx - x) / z).clamp(240., side_max)),
+                docks::Side::Right => self.docks.right_w = Some(((x + pane_w - mx) / z).clamp(240., side_max)),
+                docks::Side::Bottom => self.docks.bottom_h = Some(((y + pane_h - my) / z).clamp(120., (pane_h / z - 160.).max(120.))),
+            }
             cx.notify();
             return;
+        }
+        if let Some((path, axis, area)) = self.chat_drag.clone() {
+            if ev.dragging() {
+                let r = match axis {
+                    shell::Axis::Row => (f32::from(ev.position.x) - area.x) / area.w.max(1.),
+                    shell::Axis::Column => (f32::from(ev.position.y) - area.y) / area.h.max(1.),
+                };
+                self.chat_tree.set_ratio(&path, r);
+                cx.notify();
+                return;
+            }
+            self.chat_drag = None;
         }
         if self.picker.drag.is_some() && ev.dragging() {
             self.picker_drag_to(ev.position);
@@ -2042,11 +2187,10 @@ impl Gx {
         if self.picker.drag.take().is_some() {
             self.save_custom_theme();
         }
-        if std::mem::take(&mut self.resizing_side) {
-            if let Some(w) = self.side_w {
-                save_state("panel_width", &w.round().to_string());
-            }
+        if self.docks.resizing.take().is_some() {
+            self.docks.save_sizes();
         }
+        self.chat_drag = None;
     }
 
     /// Wire the prompt box's keyboard actions onto the root element.
@@ -2221,6 +2365,7 @@ impl Gx {
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &ToggleComment, _, cx| this.run_code(workbench::CodeCmd::Comment, cx)))
+        .on_action(cx.listener(|this, _: &ToggleBlockComment, _, cx| this.run_code(workbench::CodeCmd::BlockComment, cx)))
         .on_action(cx.listener(|this, _: &IndentLines, _, cx| {
             if this.bench.editing_code {
                 this.code_indent();
@@ -2257,7 +2402,11 @@ impl Gx {
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &NewWindow, _, cx| {
-            let ws = this.workspace.clone();
+            let ws = if this.remote_host.is_some() {
+                load_state("workspace").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+            } else {
+                this.workspace.clone()
+            };
             cx.defer(move |cx| open_main_window(ws, cx));
         }))
         .on_action(cx.listener(|this, _: &OpenShortcuts, _, cx| {
@@ -2410,19 +2559,27 @@ impl Gx {
         .on_action(cx.listener(|this, _: &ExportConversation, _, cx| this.export(cx)))
         .on_action(cx.listener(|this, _: &CycleAppearance, _, cx| this.set_appearance(this.appearance.next(), cx)))
         .on_action(cx.listener(|this, _: &ToggleBrowser, _, cx| {
-            this.toggle_browser();
+            if !this.on_host(cx, |h, _| h.toggle_browser()) {
+                this.toggle_browser();
+            }
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &ToggleChanges, _, cx| {
-            this.toggle_workbench(workbench::Tab::Changes, cx);
+            if !this.on_host(cx, |h, cx| h.toggle_workbench(workbench::Tab::Changes, cx)) {
+                this.toggle_workbench(workbench::Tab::Changes, cx);
+            }
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &ToggleTerminal, _, cx| {
-            this.toggle_terminal();
+            if !this.on_host(cx, |h, _| h.toggle_terminal()) {
+                this.toggle_terminal();
+            }
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &ToggleFiles, _, cx| {
-            this.toggle_workbench(workbench::Tab::Files, cx);
+            if !this.on_host(cx, |h, cx| h.toggle_workbench(workbench::Tab::Files, cx)) {
+                this.toggle_workbench(workbench::Tab::Files, cx);
+            }
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &ToggleHistory, _, cx| {
@@ -2815,7 +2972,6 @@ impl Gx {
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .text_color(rgb(INK))
-                .when(commands, |d| d.font_family(crate::platform::MONO_FONT).text_size(px(12.)))
                 .child(ch.label.clone());
             let detail = div()
                 .min_w_0()
@@ -2837,17 +2993,7 @@ impl Gx {
             };
             list = list.child(row);
         }
-        let hint = div()
-            .flex_none()
-            .px_2()
-            .pt_1p5()
-            .mt_1()
-            .border_t_1()
-            .border_color(rgba(0x0000000a))
-            .text_size(px(10.5))
-            .text_color(rgb(FAINT))
-            .child(if commands { "↑↓ to choose  ·  tab or enter to use  ·  esc to close" } else { "↑↓ to choose  ·  tab or enter to attach  ·  esc to close" });
-        let panel = menu_panel().w(px(theme::content_w())).child(list).child(hint);
+        let panel = menu_panel().w(px(theme::content_w())).border_0().child(list);
         fade_in(panel, format!("complete-{}", c.range.start)).into_any_element()
     }
 
@@ -3071,7 +3217,8 @@ impl Gx {
             view: cx.entity(),
             placeholder: placeholder.into(),
             width: px(theme::content_w()),
-            caret_on: self.caret_on && !self.side_input(),
+            // Only the chat pane with the keyboard shows a caret.
+            caret_on: self.caret_on && self.has_focus && !self.side_input(),
             caret: rgb(ACCENT).into(),
             selection: rgba(0x4a6cf733).into(),
             placeholder_color: rgb(0xc4c4c9).into(),
@@ -3121,6 +3268,7 @@ impl Gx {
             .child(folder)
             .child(div().text_color(rgb(FAINT)).child(keymap::hint("OpenFolder")))
             .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx)));
+        let picker = div().flex().items_center().gap_3().child(picker).children((!needs_folder).then(|| self.render_branch_picker(cx)).flatten());
         let mut col = div().flex().flex_col().gap_3().child(row(picker, None));
         if !needs_folder {
             col = col.child(row(self.render_input(cx), None));
@@ -3369,7 +3517,7 @@ impl Gx {
             let mut list = div().id("model-list").flex().flex_col().max_h(px(420.)).overflow_y_scroll();
             list = list.child(div().px_2().pt_1().pb_1().text_size(px(10.5)).text_color(rgb(FAINT)).child("Agent"));
             for (i, agent) in Agent::all().into_iter().enumerate() {
-                let installed = agent.installed();
+                let installed = self.remote_host.is_some() || agent.installed();
                 let selected = agent.id() == self.agent.id();
                 list = list.child(
                     menu_row(ElementId::NamedInteger("agent".into(), i as u64), selected)
@@ -3553,61 +3701,25 @@ impl Gx {
             );
         }
 
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px_5()
-            .pt(px(50.))
-            .pb_3()
-            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).child("Conversations"))
-            .child(
-                div()
-                    .id("search-conversations")
-                    .ml_auto()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .text_size(px(12.))
-                    .text_color(rgb(MUTED))
-                    .hover(|s| s.text_color(rgb(INK)).bg(rgb(HOVER_BG)))
-                    .cursor_pointer()
-                    .child(format!("Search  {}", keymap::hint("TogglePalette")))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sidebar = false;
-                        this.open_palette(panels::PaletteMode::Search, "");
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("new-conversation")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .text_size(px(12.))
-                    .text_color(rgb(MUTED))
-                    .hover(|s| s.text_color(rgb(INK)).bg(rgb(HOVER_BG)))
-                    .cursor_pointer()
-                    .child(format!("New  {}", keymap::hint("NewConversation")))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.start_new_conversation();
-                        cx.notify();
-                    })),
-            );
+        // The header repeats the top bar's left buttons in the same spot, so
+        // they stay put while the list is open; the clock closes it.
+        let header = div().relative().flex_none().h(gpui::px(LIGHTS_Y * 2.)).mb_2().child(self.render_chat_tools(true, true, cx));
 
-        div()
+        // The whole window's height on its left edge, over every pane and
+        // dock, wherever this chat pane sits in the window.
+        let (x, y) = (f32::from(self.pane.origin.x), f32::from(self.pane.origin.y));
+        let panel = div()
             .id("sidebar")
             .absolute()
-            .top_0()
-            .right_0()
-            .h_full()
-            .w(px(300.))
+            .left(gpui::px(-x))
+            .top(gpui::px(-y))
+            .h(gpui::px(self.window_size.1))
+            .w(px(320.))
             .flex()
             .flex_col()
             .pb_4()
-            .bg(rgba(0xfcfcfdf5))
-            .border_l_1()
+            .bg(rgb(0xfcfcfd))
+            .border_r_1()
             .border_color(rgba(0x0000000d))
             .shadow_lg()
             .occlude()
@@ -3618,16 +3730,18 @@ impl Gx {
             .child(header)
             .child(list)
             .with_animation("sidebar-in", Animation::new(Duration::from_millis(SWING_MS)), |el, t| {
-                el.opacity((t * 2.2).min(1.)).mr(px(-28. * (1. - theme::swing(t))))
-            })
-            .into_any_element()
+                el.opacity((t * 2.2).min(1.)).ml(px(-28. * (1. - theme::swing(t))))
+            });
+        gpui::deferred(panel).with_priority(2).into_any_element()
     }
 
     /// `title_w`: with a side panel open, the width of the chat column, in
     /// window pixels. The bar then spans the whole pane: the title stays
     /// centred over the chat and the buttons sit at the far right, above the
     /// panel, rather than leaving the panel's top empty.
-    fn render_topbar(&self, title_w: Option<f32>, cx: &mut Context<Self>) -> AnyElement {
+    /// `fade`: where the chat area is (left and width, in window pixels
+    /// within the pane), so text scrolling under the bar fades there only.
+    fn render_topbar(&self, fade: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
         let label = self
             .title
             .clone()
@@ -3674,28 +3788,16 @@ impl Gx {
             // Text scrolling up passes under the bar and fades out, rather
             // than running into its title and buttons.
             .bg(page_fade(0., 1.))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(38.))
-                    .left_0()
-                    .map(|d| match title_w {
-                        Some(w) => d.w(gpui::px(w)),
-                        None => d.right_0(),
-                    })
-                    .h(px(22.))
-                    .bg(page_fade(180., 0.)),
-            )
-            .map(|d| {
-                let lead = div().flex_1().min_w(px(if lights { 76. } else { 8. }));
-                match title_w {
-                    // Centred over the chat column, which has room either side.
-                    Some(w) => d.child(
-                        div().w(gpui::px(w)).flex_none().min_w_0().flex().items_center().child(lead).child(switcher).child(div().flex_1().min_w(px(8.))),
-                    ),
-                    None => d.child(lead).child(switcher),
-                }
-            })
+            // Clicking the bar leaves the keyboard in the chat pane it was in,
+            // so its buttons act on that pane.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().absolute().top(px(38.)).left(gpui::px(fade.0)).w(gpui::px(fade.1)).h(px(22.)).bg(page_fade(180., 0.)))
+            // History, search and a new chat, beside the traffic lights; they
+            // act on the chat pane with the keyboard.
+            .child(div().flex_1().min_w(gpui::px(if lights { LIGHTS_W } else { 8. }) + px(3. * 24. + 12.)))
+            .child(self.render_chat_tools(self.focused_chat_sidebar(cx), lights, cx))
+            // The workspace picker.
+            .child(switcher)
             .child(
                 div()
                     .flex_1()
@@ -3734,20 +3836,11 @@ impl Gx {
                             cx.notify();
                         },
                     )))
-                    // One history button for the window: on the pane with the keyboard.
-                    .when(!self.pane_multi || self.pane_focused, |d| {
-                        d.child(self.topbar_icon("history", "icons/clock.svg", self.sidebar, false).on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_sidebar();
-                            cx.notify();
-                        })))
-                    })
-                    .child(div().mx_1().w(px(1.)).h(px(14.)).bg(rgba(0x00000014)))
-                    .child(self.topbar_icon("pane-split-right", "icons/split-right.svg", false, false).on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(shell::ShellEvent::Split(shell::Axis::Row));
+                    .child(self.topbar_icon("top-browser", "icons/globe.svg", self.browser.open, false).on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_browser();
+                        cx.notify();
                     })))
-                    .child(self.topbar_icon("pane-split-down", "icons/split-down.svg", false, false).on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(shell::ShellEvent::Split(shell::Axis::Column));
-                    })))
+
                     .when(self.pane_multi, |d| {
                         d.child(
                             self.topbar_icon(
@@ -3780,40 +3873,117 @@ impl Gx {
     }
 }
 
-/// Keep a dragged side panel between a usable minimum and leaving room for the chat.
-fn clamp_side(w: f32, window_w: f32) -> f32 {
-    w.clamp(320., (window_w - 380.).max(320.))
-}
-
 impl Gx {
-    /// The strip on the side panel's left edge that drags to resize it.
-    fn render_resize_handle(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Do something on the workspace this chat pane belongs to. False if
+    /// this is the workspace itself.
+    fn on_host(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut Gx, &mut Context<Gx>)) -> bool {
+        let Some(h) = self.host.as_ref().and_then(|w| w.upgrade()) else { return false };
+        h.update(cx, |h, cx| {
+            f(h, cx);
+            cx.notify();
+        });
+        true
+    }
+
+    /// Do something on the chat pane with the keyboard, when it's a split-off one.
+    fn on_focused_chat(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut Gx)) -> bool {
+        let Some((_, g)) = self.split_chats.iter().find(|(id, _)| *id == self.chat_focus) else { return false };
+        g.update(cx, |g, cx| {
+            f(g);
+            cx.notify();
+        });
+        true
+    }
+
+    fn focused_chat_sidebar(&self, cx: &App) -> bool {
+        match self.split_chats.iter().find(|(id, _)| *id == self.chat_focus) {
+            Some((_, g)) => g.read(cx).sidebar,
+            None => self.sidebar,
+        }
+    }
+
+    /// Split the chat pane with the keyboard, opening a new conversation
+    /// (its own agent) in this workspace's folder beside or below it.
+    fn split_chat(&mut self, axis: shell::Axis, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.next_chat;
+        self.next_chat += 1;
+        let host = cx.entity().downgrade();
+        let (path, place, machine) = (self.workspace.clone(), self.place.clone(), self.remote_host.clone());
+        let chat = cx.new(|cx| {
+            let mut g = Gx::new(path, machine, window, cx);
+            g.chat_only = true;
+            g.host = Some(host);
+            g.place = place;
+            g
+        });
+        cx.subscribe(&chat, move |this, _, ev: &shell::ShellEvent, cx| {
+            match ev {
+                shell::ShellEvent::ClosePane => this.close_chat(id),
+                shell::ShellEvent::ToggleSwitcher => cx.emit(shell::ShellEvent::ToggleSwitcher),
+                shell::ShellEvent::OpenRemoteFolder(host, path) => cx.emit(shell::ShellEvent::OpenRemoteFolder(host.clone(), path.clone())),
+                _ => {}
+            }
+            cx.notify();
+        })
+        .detach();
+        self.split_chats.push((id, chat));
+        self.chat_tree.split(self.chat_focus, axis, id);
+        self.chat_focus = id;
+        cx.notify();
+    }
+
+    /// Close a split-off chat; its agent stops.
+    fn close_chat(&mut self, id: u64) {
+        if let Some(t) = self.chat_tree.clone().remove(id) {
+            self.chat_tree = t;
+        }
+        self.split_chats.retain(|(c, _)| *c != id);
+        if self.chat_focus == id {
+            self.chat_focus = 0;
+        }
+    }
+
+    /// The clock, magnifier and plus beside the traffic lights, centred on
+    /// them (they don't scale with text size, so neither does this spot).
+    fn render_chat_tools(&self, history_on: bool, lights: bool, cx: &mut Context<Self>) -> AnyElement {
+        let z = self.zoom;
         div()
-            .id("side-resize")
             .absolute()
-            .top_0()
-            .bottom_0()
-            .left(px(-3.))
-            .w(px(6.))
-            .cursor(CursorStyle::ResizeLeftRight)
-            .when(self.resizing_side, |d| d.child(div().absolute().top_0().bottom_0().left(px(2.5)).w(px(1.)).bg(rgb(ACCENT))))
-            .hover(|s| s.bg(rgba(0x4a6cf722)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.resizing_side = true;
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
-                // Double-click puts the panel back to its default width.
-                if ev.click_count() >= 2 {
-                    this.side_w = None;
-                    save_state("panel_width", "");
-                    cx.notify();
+            .left(gpui::px(if lights { LIGHTS_W } else { 8. }))
+            .top(gpui::px(LIGHTS_Y - 12. * z))
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .child(self.topbar_icon("history", "icons/clock.svg", history_on, false).on_click(cx.listener(|this, _, _, cx| {
+                if !this.on_focused_chat(cx, |g| g.toggle_sidebar()) {
+                    this.toggle_sidebar();
                 }
-            }))
+                cx.notify();
+            })))
+            .child(self.topbar_icon("chat-search", "icons/search.svg", false, false).on_click(cx.listener(|this, _, _, cx| {
+                let open = |g: &mut Gx| {
+                    g.sidebar = false;
+                    g.open_palette(panels::PaletteMode::Search, "");
+                };
+                if !this.on_focused_chat(cx, open) {
+                    open(this);
+                }
+                cx.notify();
+            })))
+            .child(self.topbar_icon("chat-new", "icons/new-chat.svg", false, false).on_click(cx.listener(|this, _, _, cx| {
+                let new = |g: &mut Gx| {
+                    g.sidebar = false;
+                    if g.busy() {
+                        g.flash = Some(g.wait_message());
+                    } else {
+                        g.start_new_conversation();
+                    }
+                };
+                if !this.on_focused_chat(cx, new) {
+                    new(this);
+                }
+                cx.notify();
+            })))
             .into_any_element()
     }
 
@@ -3923,30 +4093,51 @@ impl Render for Gx {
             Appearance::Custom => theme::set_palette(Some(self.live_custom_theme())),
         }
         theme::set_zoom(self.zoom);
-        // With the browser open the reading column narrows and its notes
-        // margin goes away, so both fit side by side.
         let vp = window.viewport_size();
         self.window_size = (f32::from(vp.width), f32::from(vp.height));
-        // The pane's width, which is the window's unless it's split.
-        let window_w = self.pane_rect(window).2;
-        let panel_w = match self.side_w {
-            Some(w) => clamp_side(w, window_w / self.zoom),
-            None => browser::panel_width(window_w) / self.zoom,
-        };
-        if self.browser.open || self.bench.open {
-            if self.browser.open {
-                self.browser.ensure(window);
+        // Split-off chats sit inside this view, so "contains" would count
+        // their focus as ours: the workspace's own chat needs the exact handle.
+        self.has_focus = if self.chat_only { self.focus.contains_focused(window, cx) } else { self.focus.is_focused(window) };
+        // The chat pane with the keyboard is the one the top bar acts on.
+        if !self.chat_only {
+            if let Some(id) = self.split_chats.iter().find(|(_, g)| g.read(cx).focus.contains_focused(window, cx)).map(|(id, _)| *id) {
+                self.chat_focus = id;
+            } else if self.has_focus {
+                self.chat_focus = 0;
             }
-            let left = window_w / self.zoom - panel_w;
-            theme::set_columns((left - 110.).clamp(280., 580.), 0.);
-        } else {
-            // A narrow pane narrows the column, and drops the notes margin
-            // once it can't hang beside the column.
-            let pane = window_w / self.zoom;
-            let content = (pane - 64.).clamp(280., 580.);
-            let margin = if pane >= content + 2. * (48. + 220.) { 220. } else { 0. };
-            theme::set_columns(content, margin);
         }
+        let (pane_x, pane_y, pane_w, pane_h) = self.pane_rect(window);
+        let z = self.zoom;
+
+        // The docks around the chat area (a split-off chat has none).
+        let host = !self.chat_only;
+        let at = |side| if host { self.tool_at(side) } else { None };
+        let (left, right, bottom) = (at(docks::Side::Left), at(docks::Side::Right), at(docks::Side::Bottom));
+        let side_max = (pane_w / z - 380.).max(240.);
+        let default_w = browser::panel_width(pane_w) / z;
+        let left_w = left.map(|_| self.docks.left_w.unwrap_or(default_w).clamp(240., side_max));
+        let right_w = right.map(|_| self.docks.right_w.unwrap_or(default_w).clamp(240., side_max));
+        let bottom_h = bottom.map(|_| self.docks.bottom_h.unwrap_or(260.).clamp(120., (pane_h / z - 160.).max(120.)));
+        let chat_x = left_w.unwrap_or(0.) * z;
+        let chat_w = pane_w - (left_w.unwrap_or(0.) + right_w.unwrap_or(0.)) * z;
+        let chat_h = pane_h - bottom_h.unwrap_or(0.) * z;
+
+        // The chat area's panes: this conversation is pane 0.
+        let mut leaves = Vec::new();
+        let mut dividers = Vec::new();
+        if host && !self.split_chats.is_empty() {
+            self.chat_tree.layout(shell::Rect { x: 0., y: 0., w: chat_w, h: chat_h }, &mut Vec::new(), &mut leaves, &mut dividers);
+        } else {
+            leaves.push((0, shell::Rect { x: 0., y: 0., w: chat_w, h: chat_h }));
+        }
+        let own_w = leaves.iter().find(|l| l.0 == 0).map(|l| l.1.w).unwrap_or(chat_w);
+        // A narrow pane narrows the column, and drops the notes margin once
+        // it can't hang beside the column.
+        let pane = own_w / z;
+        let content = (pane - 64.).clamp(280., 580.);
+        let margin = if pane >= content + 2. * (48. + 220.) { 220. } else { 0. };
+        theme::set_columns(content, margin);
+
         let page = if self.turns.is_empty() || self.replaying {
             if self.replaying {
                 row(div().text_size(px(13.)).text_color(rgb(FAINT)).child("Opening conversation…"), None)
@@ -3958,16 +4149,12 @@ impl Render for Gx {
         };
         let top_pad = if self.turns.is_empty() { 180. } else { 96. };
 
-        let side_open = self.browser.open || self.bench.open;
-        let main_w = window_w - if side_open { panel_w * self.zoom } else { 0. };
-        let drawer = self.term.open.then(|| swing_in(div().flex_none().w_full().child(self.render_terminal(main_w, window, cx)), "terminal-in".into(), 24.));
-
         let main = div()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(match self.render_doc(main_w / self.zoom, cx) {
+            .child(match self.render_doc(own_w / z, cx) {
                 Some(doc) => doc,
                 None => div()
                     .id("page")
@@ -3991,9 +4178,9 @@ impl Render for Gx {
                 180.,
                 linear_color_stop(page_alpha(0.), 0.),
                 linear_color_stop(page_alpha(1.), 0.62),
-            )))
+            ))))
             // Run lives bottom left, opposite the pickers.
-            .child(div().absolute().left(px(14.)).bottom(px(12.)).child(self.render_run_controls(cx)))
+            .when(host, |d| d.child(div().absolute().left(px(14.)).bottom(px(12.)).child(self.render_run_controls(cx))))
             .child(
                 div()
                     .absolute()
@@ -4005,8 +4192,157 @@ impl Render for Gx {
                     .children(self.render_context_meter())
                     .children(self.render_mode_picker(cx))
                     .child(self.render_model_picker(cx)),
-            ));
-        let main = div().flex_1().min_w_0().h_full().flex().flex_col().child(main).children(drawer);
+            );
+        let main = div().size_full().flex().flex_col().child(main).into_any_element();
+
+        // The chat area: one pane, or the split panes with dividers.
+        let chat_area = if leaves.len() < 2 {
+            div().relative().flex_1().min_h_0().w_full().flex().flex_col().child(main)
+        } else {
+            let mut area = div().relative().flex_1().min_h_0().w_full();
+            let mut main = Some(main);
+            for (id, r) in &leaves {
+                let id = *id;
+                let el = if id == 0 {
+                    main.take().unwrap_or_else(|| div().into_any_element())
+                } else if let Some((_, g)) = self.split_chats.iter().find(|(c, _)| *c == id) {
+                    let bounds = Bounds::new(point(gpui::px(pane_x + chat_x + r.x), gpui::px(pane_y + r.y)), size(gpui::px(r.w), gpui::px(r.h)));
+                    g.update(cx, |g, _| {
+                        g.pane = bounds;
+                        g.shown = true;
+                        g.zoom = z;
+                        g.appearance = self.appearance;
+                    });
+                    g.clone().into_any_element()
+                } else {
+                    continue;
+                };
+                area = area.child(
+                    div()
+                        .absolute()
+                        .left(gpui::px(r.x))
+                        .top(gpui::px(r.y))
+                        .w(gpui::px(r.w))
+                        .h(gpui::px(r.h))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        // A click in a pane gives it the keyboard; only it shows a caret.
+                        .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                            this.chat_focus = id;
+                            match this.split_chats.iter().find(|(c, _)| *c == id) {
+                                Some((_, g)) => {
+                                    let f = g.read(cx).focus.clone();
+                                    window.focus(&f);
+                                }
+                                None => window.focus(&this.focus),
+                            }
+                            cx.notify();
+                        }))
+                        .child(el),
+                );
+            }
+            for (i, d) in dividers.iter().enumerate() {
+                let (path, axis) = (d.path.clone(), d.axis);
+                let win_area = shell::Rect { x: pane_x + chat_x + d.area.x, y: pane_y + d.area.y, ..d.area };
+                let grab = match axis {
+                    shell::Axis::Row => shell::Rect { x: d.line.x - 3., w: d.line.w + 6., ..d.line },
+                    shell::Axis::Column => shell::Rect { y: d.line.y - 3., h: d.line.h + 6., ..d.line },
+                };
+                area = area.child(div().absolute().left(gpui::px(d.line.x)).top(gpui::px(d.line.y)).w(gpui::px(d.line.w)).h(gpui::px(d.line.h)).bg(rgba(0x00000014))).child(
+                    div()
+                        .id(ElementId::NamedInteger("chat-divider".into(), i as u64))
+                        .absolute()
+                        .left(gpui::px(grab.x))
+                        .top(gpui::px(grab.y))
+                        .w(gpui::px(grab.w))
+                        .h(gpui::px(grab.h))
+                        .cursor(match axis {
+                            shell::Axis::Row => CursorStyle::ResizeLeftRight,
+                            shell::Axis::Column => CursorStyle::ResizeUpDown,
+                        })
+                        .hover(|s| s.bg(rgba(0x4a6cf722)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.chat_drag = Some((path.clone(), axis, win_area));
+                                cx.stop_propagation();
+                            }),
+                        ),
+                );
+            }
+            area
+        };
+
+        let dock = |this: &mut Self, side: docks::Side, t: docks::Tool, w: f32, h: f32, window: &mut Window, cx: &mut Context<Self>| -> AnyElement {
+            let tool = this.render_tool(t, side, w, h, window, cx);
+            let edge = this.render_dock_edge(side, cx);
+            let el = div().relative().flex_none().bg(rgb(0xffffff)).border_color(rgba(0x00000012));
+            match side {
+                docks::Side::Left => el.w(px(w)).h_full().border_r_1().child(swing_x(div().size_full().child(tool), "dock-left-in".into(), -36.)),
+                docks::Side::Right => el.w(px(w)).h_full().border_l_1().child(swing_x(div().size_full().child(tool), "dock-right-in".into(), 36.)),
+                docks::Side::Bottom => el.w_full().h(px(h)).border_t_1().child(swing_in(div().size_full().child(tool), "dock-bottom-in".into(), 24.)),
+            }
+            .child(edge)
+            .into_any_element()
+        };
+        let full_h = pane_h / z;
+        let left_el = match (left, left_w) {
+            (Some(t), Some(w)) => Some(dock(self, docks::Side::Left, t, w, full_h, window, cx)),
+            _ => None,
+        };
+        let right_el = match (right, right_w) {
+            (Some(t), Some(w)) => Some(dock(self, docks::Side::Right, t, w, full_h, window, cx)),
+            _ => None,
+        };
+        let bottom_el = match (bottom, bottom_h) {
+            (Some(t), Some(h)) => Some(dock(self, docks::Side::Bottom, t, chat_w / z, h, window, cx)),
+            _ => None,
+        };
+        // The browser's page only streams while it's showing.
+        if self.browser.open && !(left == Some(docks::Tool::Browser) || right == Some(docks::Tool::Browser) || bottom == Some(docks::Tool::Browser)) {
+            self.browser.hide();
+        }
+        let center = div().flex_1().min_w_0().h_full().flex().flex_col().child(chat_area).children(bottom_el);
+
+        // Each chat pane's own controls, in its top-right corner: split it,
+        // and close it if it was split off.
+        let mut pane_controls = Vec::new();
+        if host {
+            for (id, r) in &leaves {
+                let id = *id;
+                // An open file or diff has its own buttons there.
+                if id == 0 && self.bench.doc.is_some() {
+                    continue;
+                }
+                let top = if r.y < 1. { 44. * z } else { r.y + 8. * z };
+                let right = pane_w - (chat_x + r.x + r.w) + 10. * z;
+                let split = |this: &Self, key: &'static str, icon: &'static str, axis: shell::Axis| {
+                    this.topbar_icon(key, icon, false, false).on_click(cx.listener(move |this, _, window, cx| {
+                        this.chat_focus = id;
+                        this.split_chat(axis, window, cx);
+                    }))
+                };
+                let mut el = div()
+                    .id(ElementId::NamedInteger("pane-controls".into(), id))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .absolute()
+                    .top(gpui::px(top))
+                    .right(gpui::px(right))
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .child(split(self, "pane-split-right", "icons/split-right.svg", shell::Axis::Row))
+                    .child(split(self, "pane-split-down", "icons/split-down.svg", shell::Axis::Column));
+                if id != 0 {
+                    el = el.child(self.topbar_icon("pane-close", "icons/close.svg", false, false).on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_chat(id);
+                        cx.notify();
+                    })));
+                }
+                pane_controls.push(el.into_any_element());
+            }
+        }
 
         let root = self.with_actions(div(), cx);
         root
@@ -4047,18 +4383,12 @@ impl Render for Gx {
                     window.focus(&this.focus);
                 }
             }))
-            .child(main)
-            .when(self.browser.open || self.bench.open, |d| {
-                let panel = if self.browser.open {
-                    swing_x(div().h_full().flex_none().child(self.render_browser(panel_w, cx)), "browser-in".into(), 36.).into_any_element()
-                } else {
-                    swing_x(div().h_full().flex_none().child(self.render_workbench(panel_w, cx)), "workbench-in".into(), 36.).into_any_element()
-                };
-                d.child(div().relative().h_full().flex_none().child(panel).child(self.render_resize_handle(cx)))
-            })
-            // Above the chat and the side panel, so its buttons stay at the
-            // trailing edge whichever panel is open.
-            .child(self.render_topbar(side_open.then_some(main_w), cx))
+            .children(left_el)
+            .child(center)
+            .children(right_el)
+            .when(host, |d| d.child(self.render_topbar((chat_x, chat_w), cx)))
+            .children(pane_controls)
+            .when(host && cx.has_active_drag(), |d| d.child(self.render_drop_zones(38., cx)))
             .when(self.sidebar, |d| d.child(self.render_sidebar(cx)))
             .when(self.palette.is_some(), |d| d.child(self.render_palette(cx)))
             .when(self.settings, |d| d.child(self.render_settings(cx)))
@@ -4143,6 +4473,11 @@ fn page_alpha(a: f32) -> gpui::Hsla {
 fn page_fade(angle: f32, solid: f32) -> gpui::Background {
     linear_gradient(angle, linear_color_stop(page_alpha(1.), 0.), linear_color_stop(page_alpha(solid), 1.))
 }
+
+/// Where the top bar's left buttons start, past the traffic lights, and the
+/// lights' centre line, in window points (they don't zoom).
+const LIGHTS_W: f32 = 82.;
+const LIGHTS_Y: f32 = 19.;
 
 /// How long every open, switch and reveal takes.
 const SWING_MS: u64 = 340;
@@ -4585,6 +4920,8 @@ fn relative_time(iso: &str) -> String {
 
 // ---------- assets ----------
 
+const SEARCH_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4 4"/></svg>"#;
+const NEW_CHAT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>"#;
 const CLOCK_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>"#;
 
 const BRANCH_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2.2"/><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="7" r="2.2"/><path d="M6 7.2v9.6"/><path d="M18 9.2c0 4.3-6 3.6-11 7.6"/></svg>"#;
@@ -4610,6 +4947,8 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         Ok(match path {
             "icons/clock.svg" => Some(Cow::Borrowed(CLOCK_SVG.as_bytes())),
+            "icons/search.svg" => Some(Cow::Borrowed(SEARCH_SVG.as_bytes())),
+            "icons/new-chat.svg" => Some(Cow::Borrowed(NEW_CHAT_SVG.as_bytes())),
             "icons/branch.svg" => Some(Cow::Borrowed(BRANCH_SVG.as_bytes())),
             "icons/files.svg" => Some(Cow::Borrowed(FILES_SVG.as_bytes())),
             "icons/chat.svg" => Some(Cow::Borrowed(CHAT_SVG.as_bytes())),
@@ -4674,6 +5013,7 @@ fn main() {
     }
 
     Application::new().with_assets(Assets).run(move |cx: &mut App| {
+        cx.set_global(workbench::EditorSettings::load());
         cx.bind_keys(keymap::bindings(&keymap::load()));
         if let Err(e) = cx.text_system().add_fonts(vec![Cow::Borrowed(file_icons::FONT)]) {
             eprintln!("gx: couldn't load the file icon font: {e}");
@@ -4731,6 +5071,9 @@ mod key_tests {
             found.first().map(|b| b.action().name().to_string()).unwrap_or_default()
         };
         assert_eq!(action("cmd-/", "Gx Code"), "gx::ToggleComment");
+        let block_comment = if cfg!(target_os = "linux") { "ctrl-shift-a" } else { "alt-shift-a" };
+        assert_eq!(action(block_comment, "Gx Code"), "gx::ToggleBlockComment");
+        assert_eq!(action(block_comment, "Gx"), "");
         assert_eq!(action("cmd-enter", "Gx Code"), "gx::InsertLineBelow");
         assert_eq!(action("cmd-enter", "Gx"), "gx::Submit");
         assert_eq!(action("tab", "Gx Code"), "gx::IndentLines");

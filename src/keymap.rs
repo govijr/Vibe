@@ -104,6 +104,7 @@ commands! {
         (FindNext, "Find next", Code, ["cmd-g"]),
         (FindPrevious, "Find previous", Code, ["cmd-shift-g"]),
         (ToggleComment, "Toggle line comment", Code, ["cmd-/"]),
+        (ToggleBlockComment, "Toggle block comment", Code, ["alt-shift-a"]),
         (IndentLines, "Indent lines", Code, ["cmd-]", "tab"]),
         (OutdentLines, "Outdent lines", Code, ["cmd-[", "shift-tab"]),
         (MoveLineUp, "Move line up", Code, ["alt-up"]),
@@ -158,6 +159,7 @@ fn defaults_for(c: &Command, macos: bool) -> Vec<String> {
         "RunApp" => Some(&["f5"]),
         "SplitRight" => Some(&["ctrl-alt-\\"]),
         "SplitDown" => Some(&["ctrl-alt-shift-\\"]),
+        "ToggleBlockComment" if cfg!(target_os = "linux") => Some(&["ctrl-shift-a"]),
         _ => None,
     };
     match special {

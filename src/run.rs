@@ -6,6 +6,11 @@
 //! have several targets (a web dev server, a Mac app, an API…): with one,
 //! the button runs it; with more, it opens a menu of them.
 //!
+//! Projects nobody has configured still get a menu: gx detects common
+//! stacks (Cargo, Vite, Next.js, Express, Django, FastAPI…) in the project
+//! and its top-level folders; see `detect`. Saved targets win over detected
+//! ones with the same name or command.
+//!
 //! Each target runs in its own terminal tab. A target with a page opens in
 //! the browser panel once its server answers, and if it crashes or the page
 //! throws, one click hands the error back to the agent.
@@ -22,6 +27,8 @@ use gpui::{div, prelude::*, AnyElement, Context, ElementId, FontWeight, MouseBut
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod detect;
+
 use crate::{
     browser_mcp::Call,
     menu_panel, menu_row,
@@ -36,6 +43,12 @@ pub struct Target {
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// The stack it was detected as ("Vite", "Cargo"…), for the menu.
+    #[serde(skip)]
+    pub kind: Option<String>,
+    /// Found by gx rather than saved by the agent.
+    #[serde(skip)]
+    pub detected: bool,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -69,7 +82,11 @@ struct Live {
 pub struct Runner {
     /// The workspace `targets` were read for.
     loaded_for: Option<PathBuf>,
+    /// What the agent saved in .gx/run.json.
+    configured: Vec<Target>,
+    /// `configured` plus what gx detected, as the menu shows them.
     targets: Vec<Target>,
+    scanned: Option<Instant>,
     live: HashMap<String, Live>,
     /// Target name, exit code and last output, when a run crashed.
     failed: Option<(String, Option<i32>, String)>,
@@ -93,7 +110,13 @@ fn parse(text: &str) -> Vec<Target> {
     let targets = match serde_json::from_str::<RunFile>(text) {
         Ok(f) if !f.targets.is_empty() => f.targets,
         _ => match serde_json::from_str::<OldRunFile>(text) {
-            Ok(o) => vec![Target { name: o.label.unwrap_or_else(|| "App".into()), command: o.command, url: o.url }],
+            Ok(o) => vec![Target {
+                name: o.label.unwrap_or_else(|| "App".into()),
+                command: o.command,
+                url: o.url,
+                kind: None,
+                detected: false,
+            }],
             Err(_) => Vec::new(),
         },
     };
@@ -116,6 +139,24 @@ fn save(workspace: &Path, targets: &[Target]) -> Result<(), String> {
 fn same_name(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
+
+fn same_command(a: &str, b: &str) -> bool {
+    a.split_whitespace().eq(b.split_whitespace())
+}
+
+/// Saved targets, then detected ones that don't repeat a saved one.
+fn merge(configured: &[Target], detected: Vec<Target>) -> Vec<Target> {
+    let mut all = configured.to_vec();
+    for d in detected {
+        if !all.iter().any(|t| same_name(&t.name, &d.name) || same_command(&t.command, &d.command)) {
+            all.push(d);
+        }
+    }
+    all
+}
+
+/// How often the project is looked at again for new things to run.
+const RESCAN: Duration = Duration::from_secs(4);
 
 /// The first local web address a dev server printed, if any.
 fn find_url(output: &str) -> Option<String> {
@@ -208,17 +249,25 @@ impl Gx {
     }
 
     fn reload_run_config(&mut self) {
-        self.run.targets = load(&self.workspace);
+        self.run.configured = load(&self.workspace);
+        self.run.targets = merge(&self.run.configured, detect::detect(&self.workspace));
         self.run.loaded_for = Some(self.workspace.clone());
+        self.run.scanned = Some(Instant::now());
     }
 
     /// Called every frame from `tick`.
     pub fn tick_run(&mut self) {
+        if self.remote_host.is_some() {
+            return;
+        }
         if self.run.loaded_for.as_deref() != Some(self.workspace.as_path()) {
             // A different project: forget the last one's runs.
             self.stop_all();
             self.run.failed = None;
             self.run.menu = false;
+            self.reload_run_config();
+        } else if self.run.scanned.is_none_or(|t| t.elapsed() >= RESCAN) {
+            // Pick up a project added since (say a new Vite app in site/).
             self.reload_run_config();
         }
         let names: Vec<String> = self.run.live.keys().cloned().collect();
@@ -349,13 +398,16 @@ impl Gx {
                 self.reload_run_config();
                 let name = s("name").or_else(|| s("label")).unwrap_or_else(|| "App".into());
                 let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
-                let at = self.run.targets.iter().position(|t| same_name(&t.name, &name));
+                let at = self.run.configured.iter().position(|t| same_name(&t.name, &name));
                 let result = if remove {
                     match at {
                         Some(i) => {
-                            let t = self.run.targets.remove(i);
+                            let t = self.run.configured.remove(i);
                             self.stop_target(&t.name);
                             Ok(format!("Removed \"{}\".", t.name))
+                        }
+                        None if self.run.targets.iter().any(|t| same_name(&t.name, &name)) => {
+                            Err(format!("\"{name}\" was detected by gx, not saved, so there is nothing to remove. Save a target that runs the same command to replace it."))
                         }
                         None => Err(format!("No run target named \"{name}\".")),
                     }
@@ -363,7 +415,7 @@ impl Gx {
                     match s("command") {
                         None => Err("command is empty".to_string()),
                         Some(command) => {
-                            let t = Target { name: name.clone(), command, url: s("url") };
+                            let t = Target { name: name.clone(), command, url: s("url"), kind: None, detected: false };
                             let msg = format!(
                                 "Saved \"{}\": `{}`{}.",
                                 t.name,
@@ -371,15 +423,16 @@ impl Gx {
                                 t.url.as_deref().map(|u| format!(", opens {u}")).unwrap_or_default()
                             );
                             match at {
-                                Some(i) => self.run.targets[i] = t,
-                                None => self.run.targets.push(t),
+                                Some(i) => self.run.configured[i] = t,
+                                None => self.run.configured.push(t),
                             }
                             Ok(msg)
                         }
                     }
                 };
                 result.and_then(|msg| {
-                    save(&self.workspace, &self.run.targets)?;
+                    save(&self.workspace, &self.run.configured)?;
+                    self.reload_run_config();
                     let all: Vec<&str> = self.run.targets.iter().map(|t| t.name.as_str()).collect();
                     Ok(format!(
                         "{msg} The Run button now offers: {}. Call run_app to start one.",
@@ -432,6 +485,10 @@ impl Gx {
     /// after a crash or page error, Fix with agent.
     /// The Run shortcut: what the Run button would do.
     pub fn run_shortcut(&mut self) {
+        if self.remote_host.is_some() {
+            self.open_terminal();
+            return;
+        }
         match self.run.targets.len() {
             0 => self.set_up_run(),
             1 => {
@@ -449,6 +506,9 @@ impl Gx {
     }
 
     pub fn render_run_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.remote_host.is_some() {
+            return div().into_any_element();
+        }
         let mut bar = div().flex().items_center().gap_1();
         if self.run_errors().is_some() {
             bar = bar.child(
@@ -494,8 +554,21 @@ impl Gx {
                 }))
             }
         };
-        let mut holder = div().relative().child(button);
-        if self.run.menu && targets.len() > 1 {
+        let mut holder = div().relative().flex().items_center().child(button);
+        if targets.len() == 1 {
+            // A single target still gets the menu, for "Update targets".
+            holder = holder.child(
+                pill("run-more", MUTED)
+                    .px_1()
+                    .when(self.run.menu, |d| d.bg(rgb(HOVER_BG)))
+                    .child(div().text_size(px(9.)).child("⌄"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.run.menu = !this.run.menu;
+                        cx.notify();
+                    })),
+            );
+        }
+        if self.run.menu && !targets.is_empty() {
             holder = holder.child(self.render_run_menu(cx));
         }
         bar.child(holder).into_any_element()
@@ -509,7 +582,11 @@ impl Gx {
         for (i, t) in self.run.targets.iter().enumerate() {
             let live = self.is_live(&t.name);
             let name = t.name.clone();
-            let detail = t.url.clone().unwrap_or_else(|| t.command.clone());
+            let place = t.url.clone().unwrap_or_else(|| t.command.clone());
+            let detail = match &t.kind {
+                Some(k) => format!("{k} · {place}"),
+                None => place,
+            };
             panel = panel.child(
                 menu_row(ElementId::NamedInteger("run-target".into(), i as u64), false)
                     .flex()
@@ -627,7 +704,7 @@ mod tests {
         assert_eq!(new.len(), 2);
         assert_eq!(new[1].url, None);
         let old = parse(r#"{"command":"cargo run","label":"CLI"}"#);
-        assert_eq!(old, vec![Target { name: "CLI".into(), command: "cargo run".into(), url: None }]);
+        assert_eq!(old, vec![Target { name: "CLI".into(), command: "cargo run".into(), url: None, kind: None, detected: false }]);
         assert!(parse("{}").is_empty());
     }
 

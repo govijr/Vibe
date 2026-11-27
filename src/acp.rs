@@ -36,6 +36,17 @@ impl Acp {
     pub fn spawn(program: &Path, args: &[String], env: &[(String, String)], cwd: &Path) -> std::io::Result<Self> {
         let mut cmd = crate::platform::background_command(program);
         cmd.args(args).envs(env.iter().map(|(k, v)| (k, v))).current_dir(cwd);
+        Self::spawn_command(cmd)
+    }
+
+    pub fn spawn_remote(host: &crate::remote::Host, agent: &Agent, cwd: &Path) -> Result<Self, String> {
+        let mut cmd = crate::platform::background_command(crate::remote::ssh_program()?);
+        let command = crate::remote::in_folder(cwd, &agent.remote_command(&[]));
+        cmd.args(host.command_args(command));
+        Self::spawn_command(cmd).map_err(|e| e.to_string())
+    }
+
+    fn spawn_command(mut cmd: std::process::Command) -> std::io::Result<Self> {
         // Its own process group, so stopping it also stops what it started
         // (npx runs the adapter as a child, which runs the agent's CLI).
         #[cfg(unix)]
@@ -336,6 +347,32 @@ impl Agent {
         self.launches.iter().find_map(|l| l.resolve().map(|p| (p, l.args.clone())))
     }
 
+    pub fn remote_command(&self, extra: &[String]) -> String {
+        use crate::platform::quote_posix;
+        let mut script = String::from(
+            "PATH=\"$PATH:$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.npm-global/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin\"; export PATH; ",
+        );
+        for launch in &self.launches {
+            // Remote dependencies and credentials are managed on the selected host.
+            if launch.bin == "npx" && launch.args.first().is_some_and(|arg| arg == "-y") {
+                continue;
+            }
+            let bin = match launch.bin.strip_prefix("~/") {
+                Some(rel) => format!("\"$HOME\"/{}", quote_posix(rel)),
+                None => quote_posix(&launch.bin),
+            };
+            let mut args = launch.args.as_slice();
+            if self.id == "fx" && args.first().is_some_and(|arg| arg == "acp") && args.get(1).is_some_and(|arg| arg == "--log-file") {
+                args = &args[..1];
+            }
+            let args = args.iter().chain(extra).map(|arg| quote_posix(arg)).collect::<Vec<_>>().join(" ");
+            script.push_str(&format!("if command -v {bin} >/dev/null 2>&1; then exec {bin} {args}; fi; "));
+        }
+        let error = quote_posix(&format!("Install {} and its ACP adapter (if required) on the remote host, then retry.", self.label()));
+        script.push_str(&format!("printf '%s\\n' {error} >&2; exit 127"));
+        format!("sh -c {}", quote_posix(&script))
+    }
+
     pub fn installed(&self) -> bool {
         self.find().is_some()
     }
@@ -415,6 +452,18 @@ use crate::platform::quote_posix as shell_quote;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_launch_uses_the_remote_folder_and_does_not_copy_local_environment() {
+        let agents = parse_agents(r#"{"test": {"command": "/bin/sh", "args": ["-c", "pwd -P; printf '%s\\n' \"$GX_TEST_LOCAL\""], "env": {"GX_TEST_LOCAL": "private"}}}"#).unwrap();
+        let path = std::env::temp_dir();
+        let script = crate::remote::in_folder(&path, &agents[0].remote_command(&[]));
+        let output = std::process::Command::new("sh").args(["-c", &script])
+            .env_remove("GX_TEST_LOCAL").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), path.canonicalize().unwrap().to_string_lossy());
+    }
 
     #[test]
     fn user_agents_parse_and_override() {
