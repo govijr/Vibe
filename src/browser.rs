@@ -750,6 +750,7 @@ impl Gx {
             caret: rgb(ACCENT).into(),
             selection: rgba(0x4a6cf733).into(),
             placeholder_color: rgb(0xc4c4c9).into(),
+            chips: Vec::new(),
             pick: |g: &Gx| &g.browser.address,
             pick_mut: |g: &mut Gx| &mut g.browser.address,
             takes_input: b.editing_address && self.palette.is_none(),

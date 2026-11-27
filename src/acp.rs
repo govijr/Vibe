@@ -1,5 +1,5 @@
-//! Minimal Agent Client Protocol client for `fx acp`:
-//! newline-delimited JSON-RPC 2.0 over the child's stdin and stdout.
+//! Minimal Agent Client Protocol client: newline-delimited JSON-RPC 2.0 over
+//! the agent's stdin and stdout, plus the registry of agents gx can drive.
 
 use std::{
     collections::VecDeque,
@@ -8,14 +8,18 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{Arc, Mutex},
     thread,
+    time::SystemTime,
 };
 
 use serde_json::{json, Value};
 
+/// How many of the agent's last stderr lines to keep for error messages.
+const STDERR_LINES: usize = 40;
+
 pub enum Incoming {
-    /// A JSON-RPC message from fx (response, notification or request).
+    /// A JSON-RPC message from the agent (response, notification or request).
     Message(Value),
-    /// fx exited or its stdout closed.
+    /// The agent exited or its stdout closed.
     Closed(String),
 }
 
@@ -24,21 +28,44 @@ pub struct Acp {
     stdin: ChildStdin,
     next_id: u64,
     inbox: Arc<Mutex<VecDeque<Incoming>>>,
+    stderr: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl Acp {
-    pub fn spawn(program: &Path, args: &[String], cwd: &Path) -> std::io::Result<Self> {
-        let mut child = Command::new(program)
-            .args(args)
-            .current_dir(cwd)
+    pub fn spawn(program: &Path, args: &[String], env: &[(String, String)], cwd: &Path) -> std::io::Result<Self> {
+        let mut cmd = Command::new(program);
+        cmd.args(args).envs(env.iter().map(|(k, v)| (k, v))).current_dir(cwd);
+        // Its own process group, so stopping it also stops what it started
+        // (npx runs the adapter as a child, which runs the agent's CLI).
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
+        let stderr_pipe = child.stderr.take().expect("piped stderr");
         let inbox = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr = Arc::new(Mutex::new(VecDeque::new()));
+
+        // Keep the tail of stderr: that's where adapters explain why they
+        // failed to start (not logged in, Node missing, bad flag…).
+        let tail = stderr.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr_pipe).lines() {
+                let Ok(line) = line else { break };
+                let mut t = tail.lock().unwrap();
+                if t.len() == STDERR_LINES {
+                    t.pop_front();
+                }
+                t.push_back(line);
+            }
+        });
+
         let sink = inbox.clone();
+        let tail = stderr.clone();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
@@ -49,13 +76,24 @@ impl Acp {
                     sink.lock().unwrap().push_back(Incoming::Message(v));
                 }
             }
-            sink.lock().unwrap().push_back(Incoming::Closed("The agent stopped".into()));
+            // Give the stderr reader a moment to catch the last words.
+            thread::sleep(std::time::Duration::from_millis(100));
+            let why = match last_lines(&tail, 6) {
+                Some(t) => format!("The agent stopped:\n{t}"),
+                None => "The agent stopped".into(),
+            };
+            sink.lock().unwrap().push_back(Incoming::Closed(why));
         });
-        Ok(Self { child, stdin, next_id: 1, inbox })
+        Ok(Self { child, stdin, next_id: 1, inbox, stderr })
     }
 
     pub fn drain(&self) -> Vec<Incoming> {
         self.inbox.lock().unwrap().drain(..).collect()
+    }
+
+    /// The agent's last few stderr lines, if it wrote any.
+    pub fn stderr_tail(&self, n: usize) -> Option<String> {
+        last_lines(&self.stderr, n)
     }
 
     fn send(&mut self, msg: Value) {
@@ -87,78 +125,364 @@ impl Acp {
 
 impl Drop for Acp {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            // The whole group: npx's children would otherwise live on.
+            let _ = Command::new("/bin/kill").args(["-TERM", &format!("-{}", self.child.id())]).stderr(Stdio::null()).status();
+        }
         let _ = self.child.kill();
+        // Reap it so it doesn't linger as a zombie.
+        let _ = self.child.wait();
     }
 }
 
-/// A coding agent gx can drive over ACP.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Agent {
-    Fx,
-    OpenCode,
+fn last_lines(buf: &Mutex<VecDeque<String>>, n: usize) -> Option<String> {
+    let b = buf.lock().unwrap();
+    let lines: Vec<&str> = b.iter().map(|s| s.trim_end()).filter(|s| !s.is_empty()).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(lines[lines.len().saturating_sub(n)..].join("\n"))
 }
 
-impl Agent {
-    pub const ALL: [Agent; 2] = [Agent::Fx, Agent::OpenCode];
+/// JSON-RPC error code ACP agents use when the user has to log in first.
+pub const AUTH_REQUIRED: i64 = -32000;
 
-    pub fn id(self) -> &'static str {
-        match self {
-            Agent::Fx => "fx",
-            Agent::OpenCode => "opencode",
-        }
+/// A way to log in that the agent offered in its `initialize` reply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuthMethod {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// For `"type": "terminal"` methods: the arguments to run the agent's own
+    /// command with, in a terminal, to log in. Other methods go through
+    /// `authenticate`.
+    pub terminal_args: Option<Vec<String>>,
+}
+
+impl AuthMethod {
+    pub fn parse_all(init_result: &Value) -> Vec<AuthMethod> {
+        init_result["authMethods"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let id = m["id"].as_str()?.to_string();
+                let terminal_args = (m["type"].as_str() == Some("terminal")).then(|| {
+                    m["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+                });
+                Some(AuthMethod {
+                    name: m["name"].as_str().unwrap_or(&id).to_string(),
+                    description: m["description"].as_str().unwrap_or_default().to_string(),
+                    id,
+                    terminal_args,
+                })
+            })
+            .collect()
+    }
+}
+
+/// One way to start an agent: a program (a bare name looked up on PATH, or a
+/// path, `~/` allowed) and its arguments.
+#[derive(Clone, Debug, PartialEq)]
+struct Launch {
+    bin: String,
+    args: Vec<String>,
+}
+
+impl Launch {
+    fn new(bin: &str, args: &[&str]) -> Self {
+        Launch { bin: bin.into(), args: args.iter().map(|s| s.to_string()).collect() }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Agent::Fx => "fx",
-            Agent::OpenCode => "OpenCode",
+    fn resolve(&self) -> Option<PathBuf> {
+        let bin = expand_home(&self.bin);
+        if bin.contains('/') {
+            let p = PathBuf::from(bin);
+            return p.is_file().then_some(p);
         }
-    }
-
-    pub fn from_id(id: &str) -> Option<Agent> {
-        Agent::ALL.into_iter().find(|a| a.id() == id.trim())
-    }
-
-    pub fn install_hint(self) -> &'static str {
-        match self {
-            Agent::Fx => "Install it with: curl -fsSL https://fx.sh/setup.sh | bash",
-            Agent::OpenCode => "Install it from opencode.ai",
-        }
-    }
-
-    /// Where the agent's binary lives: an env override, its installer's
-    /// default folder, then PATH (a Dock-launched app has a minimal PATH).
-    pub fn find(self) -> Option<PathBuf> {
-        let (env, home_rel, bin) = match self {
-            Agent::Fx => ("FX_BIN", ".local/bin/fx", "fx"),
-            Agent::OpenCode => ("OPENCODE_BIN", ".opencode/bin/opencode", "opencode"),
-        };
-        if let Ok(p) = std::env::var(env) {
-            return Some(PathBuf::from(p));
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            let p = PathBuf::from(home).join(home_rel);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-        let extra = ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from);
+        // A Dock-launched app has a minimal PATH, so also look where Homebrew
+        // and common installers put things.
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let extra = ["/opt/homebrew/bin", "/usr/local/bin"]
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(home.iter().flat_map(|h| [h.join(".local/bin"), h.join(".npm-global/bin"), h.join(".bun/bin")]));
         std::env::var_os("PATH")
             .map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
             .unwrap_or_default()
             .into_iter()
             .chain(extra)
-            .map(|d| d.join(bin))
-            .find(|p| p.exists())
+            .map(|d| d.join(&bin))
+            .find(|p| p.is_file())
+    }
+}
+
+/// A coding agent gx can drive over ACP: one of the built-ins, or one you
+/// add in `~/.gx/agents.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Agent {
+    id: String,
+    label: String,
+    /// Tried in order; the first whose program exists is used.
+    launches: Vec<Launch>,
+    /// An environment variable that, when set, names the program to run.
+    bin_env: Option<String>,
+    env: Vec<(String, String)>,
+    install_hint: String,
+    /// Message text starting with one of these is housekeeping, shown as a
+    /// quiet hint rather than part of the reply.
+    notices: Vec<String>,
+    /// An environment variable the adapter reads to find the agent's own
+    /// CLI, and that CLI's name: when you have it installed, gx points the
+    /// adapter at it, so it uses your login and version rather than the copy
+    /// npx downloads.
+    cli: Option<(String, String)>,
+}
+
+impl Agent {
+    fn builtins() -> Vec<Agent> {
+        let fx_log = std::env::temp_dir().join("gx-fx-acp.log").to_string_lossy().into_owned();
+        let fx_args = ["acp", "--log-file", fx_log.as_str()];
+        vec![
+            Agent {
+                id: "fx".into(),
+                label: "fx".into(),
+                launches: vec![Launch::new("~/.local/bin/fx", &fx_args), Launch::new("fx", &fx_args)],
+                bin_env: Some("FX_BIN".into()),
+                env: vec![],
+                install_hint: "Install it with: curl -fsSL https://fx.sh/setup.sh | bash".into(),
+                notices: vec!["skill discovery warning".into(), "[context]".into()],
+                cli: None,
+            },
+            Agent {
+                id: "opencode".into(),
+                label: "OpenCode".into(),
+                launches: vec![Launch::new("~/.opencode/bin/opencode", &["acp"]), Launch::new("opencode", &["acp"])],
+                bin_env: Some("OPENCODE_BIN".into()),
+                env: vec![],
+                install_hint: "Install it from opencode.ai".into(),
+                notices: vec![],
+                cli: None,
+            },
+            Agent {
+                id: "claude".into(),
+                label: "Claude Code".into(),
+                launches: vec![
+                    Launch::new("claude-agent-acp", &[]),
+                    Launch::new("npx", &["-y", "@agentclientprotocol/claude-agent-acp"]),
+                ],
+                bin_env: Some("CLAUDE_ACP_BIN".into()),
+                env: vec![],
+                install_hint: "It needs Node.js. Install Node, or run: npm i -g @agentclientprotocol/claude-agent-acp".into(),
+                notices: vec![],
+                cli: Some(("CLAUDE_CODE_EXECUTABLE".into(), "claude".into())),
+            },
+            Agent {
+                id: "codex".into(),
+                label: "Codex".into(),
+                launches: vec![
+                    Launch::new("codex-acp", &[]),
+                    Launch::new("npx", &["-y", "@agentclientprotocol/codex-acp"]),
+                ],
+                bin_env: Some("CODEX_ACP_BIN".into()),
+                env: vec![],
+                install_hint: "It needs Node.js. Install Node, or run: npm i -g @agentclientprotocol/codex-acp".into(),
+                notices: vec![],
+                cli: Some(("CODEX_PATH".into(), "codex".into())),
+            },
+        ]
     }
 
-    pub fn args(self) -> Vec<String> {
-        match self {
-            Agent::Fx => {
-                let log = std::env::temp_dir().join("gx-fx-acp.log");
-                vec!["acp".into(), "--log-file".into(), log.to_string_lossy().into_owned()]
+    /// Built-ins plus `~/.gx/agents.json`. An entry there with a built-in's
+    /// id replaces it.
+    pub fn all() -> Vec<Agent> {
+        let mut agents = Self::builtins();
+        for a in user_agents() {
+            match agents.iter_mut().find(|b| b.id == a.id) {
+                Some(b) => *b = a,
+                None => agents.push(a),
             }
-            Agent::OpenCode => vec!["acp".into()],
         }
+        agents
+    }
+
+    pub fn default_agent() -> Agent {
+        Self::builtins().remove(0)
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub fn from_id(id: &str) -> Option<Agent> {
+        Self::all().into_iter().find(|a| a.id == id.trim())
+    }
+
+    pub fn install_hint(&self) -> &str {
+        &self.install_hint
+    }
+
+    /// The environment to start the agent with: its own `env`, plus the
+    /// path to your installed CLI when the adapter can use it.
+    pub fn env(&self) -> Vec<(String, String)> {
+        let mut env = self.env.clone();
+        if let Some((var, bin)) = &self.cli {
+            let set = std::env::var_os(var).is_some() || env.iter().any(|(k, _)| k == var);
+            if !set {
+                if let Some(p) = Launch::new(bin, &[]).resolve() {
+                    env.push((var.clone(), p.to_string_lossy().into_owned()));
+                }
+            }
+        }
+        env
+    }
+
+    pub fn is_notice(&self, text: &str) -> bool {
+        self.notices.iter().any(|p| text.starts_with(p.as_str()))
+    }
+
+    /// The program to run and its arguments: the env override, else the
+    /// first launch whose program exists.
+    pub fn find(&self) -> Option<(PathBuf, Vec<String>)> {
+        if let Some(p) = self.bin_env.as_ref().and_then(std::env::var_os) {
+            let args = self.launches.first().map(|l| l.args.clone()).unwrap_or_default();
+            return Some((PathBuf::from(p), args));
+        }
+        self.launches.iter().find_map(|l| l.resolve().map(|p| (p, l.args.clone())))
+    }
+
+    pub fn installed(&self) -> bool {
+        self.find().is_some()
+    }
+
+    /// A shell command that runs the agent with `extra` arguments, for
+    /// terminal logins.
+    pub fn shell_command(&self, extra: &[String]) -> Option<String> {
+        let (bin, args) = self.find()?;
+        let env = self.env().into_iter().map(|(k, v)| format!("{k}={}", shell_quote(&v)));
+        let words = std::iter::once(shell_quote(&bin.to_string_lossy())).chain(args.iter().chain(extra).map(|a| shell_quote(a)));
+        Some(env.chain(words).collect::<Vec<_>>().join(" "))
+    }
+}
+
+pub fn agents_path() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gx").join("agents.json"))
+}
+
+/// Agents from `~/.gx/agents.json`, re-read only when the file changes.
+fn user_agents() -> Vec<Agent> {
+    static CACHE: Mutex<Option<(Option<SystemTime>, Vec<Agent>)>> = Mutex::new(None);
+    let Some(path) = agents_path() else { return vec![] };
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((t, agents)) = cache.as_ref() {
+        if *t == mtime {
+            return agents.clone();
+        }
+    }
+    let agents = match std::fs::read_to_string(&path) {
+        Ok(text) => parse_agents(&text).unwrap_or_else(|e| {
+            eprintln!("gx: {}: {e}", path.display());
+            vec![]
+        }),
+        Err(_) => vec![],
+    };
+    *cache = Some((mtime, agents.clone()));
+    agents
+}
+
+/// `{"agents": {id: {"label", "command", "args", "env", "installHint"}}}`.
+pub fn parse_agents(text: &str) -> Result<Vec<Agent>, String> {
+    let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let map = v.get("agents").unwrap_or(&v).as_object().ok_or("expected an \"agents\" object")?;
+    let mut out = Vec::new();
+    for (id, cfg) in map {
+        if cfg.get("disabled").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let command = cfg["command"].as_str().ok_or_else(|| format!("\"{id}\" needs a \"command\""))?;
+        let args = cfg["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        let env = cfg["env"]
+            .as_object()
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect())
+            .unwrap_or_default();
+        out.push(Agent {
+            id: id.clone(),
+            label: cfg["label"].as_str().unwrap_or(id).to_string(),
+            launches: vec![Launch { bin: command.to_string(), args }],
+            bin_env: None,
+            env,
+            install_hint: cfg["installHint"].as_str().map(str::to_string).unwrap_or_else(|| format!("gx couldn't find `{command}`.")),
+            notices: vec![],
+            cli: None,
+        });
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(out)
+}
+
+fn expand_home(s: &str) -> String {
+    match (s.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(tail), Ok(home)) => format!("{home}/{tail}"),
+        _ => s.to_string(),
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=@:+,".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_agents_parse_and_override() {
+        let text = r#"{"agents": {
+            "gemini": {"label": "Gemini CLI", "command": "gemini", "args": ["--experimental-acp"], "env": {"A": "1"}},
+            "off": {"command": "x", "disabled": true}
+        }}"#;
+        let a = parse_agents(text).unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].label(), "Gemini CLI");
+        assert_eq!(a[0].launches[0].args, ["--experimental-acp"]);
+        assert_eq!(a[0].env(), [("A".to_string(), "1".to_string())]);
+        assert_eq!(a[0].cli, None);
+        assert!(parse_agents(r#"{"agents": {"bad": {}}}"#).is_err());
+    }
+
+    #[test]
+    fn builtins_include_claude_and_codex() {
+        let ids: Vec<String> = Agent::builtins().iter().map(|a| a.id().to_string()).collect();
+        assert_eq!(ids, ["fx", "opencode", "claude", "codex"]);
+        assert!(Agent::default_agent().is_notice("[context] 40%"));
+    }
+
+    #[test]
+    fn auth_methods_parse() {
+        let init = json!({"authMethods": [
+            {"id": "claude-ai-login", "name": "Claude Subscription", "type": "terminal", "args": ["--cli", "auth", "login"]},
+            {"id": "chat-gpt", "name": "ChatGPT", "description": "Use ChatGPT"}
+        ]});
+        let m = AuthMethod::parse_all(&init);
+        assert_eq!(m[0].terminal_args.as_deref(), Some(&["--cli".to_string(), "auth".into(), "login".into()][..]));
+        assert_eq!(m[1].terminal_args, None);
+        assert_eq!(m[1].description, "Use ChatGPT");
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(shell_quote("--cli"), "--cli");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
     }
 }

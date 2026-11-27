@@ -29,8 +29,6 @@ const ADD_FG: u32 = 0x2d6a3e;
 const DEL_BG: u32 = 0xff3b3012;
 const DEL_FG: u32 = 0x9b2c2c;
 const MOD_FG: u32 = 0x895503;
-/// Lines shown per file in a diff before it's cut short.
-const DIFF_MAX: usize = 600;
 /// Files bigger than this open as a note instead of in the editor.
 const EDIT_MAX_BYTES: usize = 2_000_000;
 
@@ -61,7 +59,7 @@ fn key(staged: bool, path: &str) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LineKind {
+pub enum LineKind {
     Hunk,
     Add,
     Del,
@@ -69,7 +67,7 @@ enum LineKind {
 }
 
 #[derive(Clone)]
-struct DiffLine {
+pub struct DiffLine {
     kind: LineKind,
     old: Option<usize>,
     new: Option<usize>,
@@ -102,8 +100,44 @@ struct Viewed {
     note: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+pub enum CodeCmd {
+    Comment,
+    Indent,
+    Outdent,
+    MoveUp,
+    MoveDown,
+    CopyUp,
+    CopyDown,
+    DeleteLines,
+    LineBelow,
+    LineAbove,
+    SelectLine,
+    NextOccurrence,
+}
+
+/// What the main pane shows instead of the conversation.
+pub enum Doc {
+    Diff { change: Change, lines: Vec<DiffLine> },
+    File,
+}
+
 #[derive(Default)]
 pub struct Workbench {
+    /// A diff or file open in the main pane, over the conversation.
+    pub doc: Option<Doc>,
+    pub find: Editor,
+    pub replace: Editor,
+    pub find_open: bool,
+    pub replace_open: bool,
+    pub editing_find: bool,
+    pub editing_replace: bool,
+    find_case: bool,
+    publish_open: bool,
+    pub repo_name: Editor,
+    pub editing_repo: bool,
+    public: bool,
+    diff_scroll: gpui::UniformListScrollHandle,
     pub open: bool,
     pub tab: Option<Tab>,
     repo: Option<bool>,
@@ -138,6 +172,54 @@ impl Workbench {
     pub fn change_count(&self) -> usize {
         let mut seen = HashSet::new();
         self.status.changes.iter().filter(|c| seen.insert(c.path.as_str())).count()
+    }
+
+    /// Stop typing into any of the workbench's fields.
+    pub fn blur(&mut self) {
+        self.editing_message = false;
+        self.editing_code = false;
+        self.editing_find = false;
+        self.editing_replace = false;
+        self.editing_repo = false;
+    }
+
+    /// The find, replace or repository-name field, when one has the keyboard.
+    pub fn field(&mut self) -> Option<&mut Editor> {
+        if self.editing_find {
+            Some(&mut self.find)
+        } else if self.editing_replace {
+            Some(&mut self.replace)
+        } else if self.editing_repo {
+            Some(&mut self.repo_name)
+        } else {
+            None
+        }
+    }
+
+    pub fn field_ref(&self) -> Option<&Editor> {
+        if self.editing_find {
+            Some(&self.find)
+        } else if self.editing_replace {
+            Some(&self.replace)
+        } else if self.editing_repo {
+            Some(&self.repo_name)
+        } else {
+            None
+        }
+    }
+
+    /// Where the find query occurs in the open file.
+    fn matches(&self) -> Vec<std::ops::Range<usize>> {
+        let q = &self.find.text;
+        if q.is_empty() || !self.find_open {
+            return Vec::new();
+        }
+        let (hay, needle) = if self.find_case {
+            (self.code.text.clone(), q.clone())
+        } else {
+            (self.code.text.to_ascii_lowercase(), q.to_ascii_lowercase())
+        };
+        hay.match_indices(&needle).take(5000).map(|(i, m)| i..i + m.len()).collect()
     }
 
     fn dirty(&self) -> bool {
@@ -389,6 +471,56 @@ fn pull(dir: &Path) -> Result<String, String> {
     git(dir, &["pull", "-q", "--ff-only"]).map(|_| "Pulled".into())
 }
 
+/// A GitHub-friendly repository name.
+fn repo_slug(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' })
+        .collect();
+    s.trim_matches('-').to_string()
+}
+
+/// The GitHub CLI. Apps opened from the Dock don't get the shell's PATH,
+/// so look where Homebrew and the installer put it too.
+fn gh_bin() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
+    dirs.into_iter().map(|d| d.join("gh")).find(|p| p.is_file())
+}
+
+/// Make the folder a repository if it isn't, commit what's there if
+/// nothing is yet, then create the GitHub repository and push to it.
+fn publish_to_github(dir: &Path, name: &str, public: bool) -> Result<String, String> {
+    let gh = gh_bin().ok_or("Publishing needs the GitHub CLI. Install it with: brew install gh, then run: gh auth login")?;
+    let run_gh = |args: &[&str]| -> Result<String, String> {
+        let out = Command::new(&gh)
+            .args(args)
+            .current_dir(dir)
+            .env("GH_PROMPT_DISABLED", "1")
+            .output()
+            .map_err(|e| format!("Couldn't run gh: {e}"))?;
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if out.status.success() { Ok(text) } else { Err(text.trim().to_string()) }
+    };
+    run_gh(&["auth", "status"]).map_err(|_| "Sign in to GitHub first: run gh auth login in a terminal".to_string())?;
+    if git(dir, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+        git(dir, &["init", "-q", "-b", "main"])?;
+    }
+    if !has_head(dir) {
+        git(dir, &["add", "-A"])?;
+        git(dir, &["commit", "-q", "-m", "Initial commit"]).map_err(|e| {
+            if e.contains("nothing to commit") { "Add some files before publishing".to_string() } else { e }
+        })?;
+    }
+    if git(dir, &["remote", "get-url", "origin"]).is_ok() {
+        return Err("This repository already has a remote named origin; use Push instead".into());
+    }
+    let visibility = if public { "--public" } else { "--private" };
+    let out = run_gh(&["repo", "create", name, visibility, "--source", ".", "--remote", "origin", "--push"])?;
+    let url = out.split_whitespace().find(|w| w.starts_with("https://github.com/")).unwrap_or("").to_string();
+    Ok(if url.is_empty() { format!("Published {name} to GitHub") } else { format!("Published to {url}") })
+}
+
 fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
@@ -581,7 +713,10 @@ impl Gx {
         self.bench.polling = true;
         self.bench.last_poll = Some(Instant::now());
         let dir = self.workspace.clone();
-        let expanded: HashSet<String> = self.bench.expanded.clone();
+        let mut expanded: HashSet<String> = self.bench.expanded.clone();
+        if let Some(Doc::Diff { change, .. }) = &self.bench.doc {
+            expanded.insert(change.key());
+        }
         cx.spawn(async move |this, cx| {
             let (status, diffs) = cx
                 .background_executor()
@@ -606,6 +741,14 @@ impl Gx {
                 b.expanded.retain(|k| live.contains(k));
                 // Keep diffs opened while this poll ran; refresh the rest.
                 b.diffs.retain(|k, _| live.contains(k));
+                if let Some(Doc::Diff { change, lines }) = &mut b.doc {
+                    if let Some(fresh) = diffs.get(&change.key()) {
+                        *lines = fresh.clone();
+                    }
+                    if let Some(c) = b.status.changes.iter().find(|c| c.key() == change.key()) {
+                        *change = c.clone();
+                    }
+                }
                 b.diffs.extend(diffs);
                 cx.notify();
             })
@@ -651,6 +794,10 @@ impl Gx {
     /// With nothing to commit, the button pushes instead.
     pub fn commit_changes(&mut self, and_push: bool, cx: &mut Context<Self>) {
         let s = &self.bench.status;
+        if s.changes.is_empty() && !s.has_remote && s.has_commits {
+            self.open_publish();
+            return;
+        }
         if s.changes.is_empty() {
             if and_push || s.ahead > 0 || (!s.upstream && s.has_remote && s.has_commits) {
                 self.git_action(cx, push);
@@ -674,13 +821,142 @@ impl Gx {
         });
     }
 
-    fn toggle_diff(&mut self, c: &Change) {
-        let k = c.key();
-        if !self.bench.expanded.remove(&k) {
-            self.bench.expanded.insert(k.clone());
-            let lines = read_diff(&self.workspace, c);
-            self.bench.diffs.insert(k, lines);
+    /// Show a change's diff in the main pane.
+    fn open_diff(&mut self, c: &Change) {
+        self.autosave();
+        let lines = read_diff(&self.workspace, c);
+        self.bench.blur();
+        self.bench.find_open = false;
+        self.bench.diff_scroll = Default::default();
+        self.bench.doc = Some(Doc::Diff { change: c.clone(), lines });
+    }
+
+    /// Back to the conversation.
+    pub fn close_doc(&mut self) {
+        self.autosave();
+        self.bench.doc = None;
+        self.bench.viewing = None;
+        self.bench.blur();
+        self.bench.find_open = false;
+    }
+
+    // ---------- find and replace ----------
+
+    pub fn open_find(&mut self, replace: bool) {
+        if !matches!(self.bench.doc, Some(Doc::File)) || self.bench.viewing.as_ref().is_some_and(|v| v.note.is_some()) {
+            return;
         }
+        let b = &mut self.bench;
+        if let Some(sel) = b.code.selected_text().filter(|t| !t.contains('\n')) {
+            let sel = sel.to_string();
+            b.find.set_text(&sel);
+        }
+        b.find.select_all();
+        b.find_open = true;
+        b.replace_open = b.replace_open || replace;
+        b.blur();
+        b.editing_find = true;
+        self.touch_caret();
+    }
+
+    pub fn close_find(&mut self) {
+        self.bench.find_open = false;
+        self.bench.blur();
+        self.bench.editing_code = true;
+        self.touch_caret();
+    }
+
+    /// Select the next (or previous) match after the selection.
+    pub fn find_step(&mut self, forward: bool) {
+        let m = self.bench.matches();
+        if m.is_empty() {
+            return;
+        }
+        let e = &self.bench.code;
+        let (start, end) = e.selection_range();
+        let pick = if forward {
+            m.iter().find(|r| r.start >= end).or(m.first())
+        } else {
+            m.iter().rev().find(|r| r.end <= start).or(m.last())
+        };
+        if let Some(r) = pick.cloned() {
+            self.bench.code.select_range(r);
+            self.bench.code.reveal = true;
+        }
+    }
+
+    /// While typing a query, jump to the first match from where the selection starts.
+    pub fn find_incremental(&mut self) {
+        let m = self.bench.matches();
+        let start = self.bench.code.selection_range().0;
+        if let Some(r) = m.iter().find(|r| r.start >= start).or(m.first()).cloned() {
+            self.bench.code.select_range(r);
+            self.bench.code.reveal = true;
+        }
+    }
+
+    /// Replace the selected match, then move on to the next.
+    pub fn replace_one(&mut self) {
+        let m = self.bench.matches();
+        let (start, end) = self.bench.code.selection_range();
+        if m.iter().any(|r| r.start == start && r.end == end) {
+            let with = self.bench.replace.text.clone();
+            self.bench.code.insert(&with);
+        }
+        self.find_step(true);
+    }
+
+    pub fn replace_all(&mut self) {
+        let m = self.bench.matches();
+        if m.is_empty() {
+            return;
+        }
+        let with = self.bench.replace.text.clone();
+        let mut text = self.bench.code.text.clone();
+        for r in m.iter().rev() {
+            text.replace_range(r.clone(), &with);
+        }
+        let at = self.bench.code.cursor().min(text.len());
+        let mut at = at;
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        // One edit, so one undo puts everything back.
+        self.bench.code.select_all();
+        self.bench.code.insert(&text);
+        self.bench.code.move_to(at);
+        self.set_notice(format!("Replaced {} match{}", m.len(), if m.len() == 1 { "" } else { "es" }));
+    }
+
+    // ---------- GitHub ----------
+
+    fn open_publish(&mut self) {
+        let b = &mut self.bench;
+        b.publish_open = true;
+        b.commit_menu = false;
+        let name = self.workspace.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "project".into());
+        b.repo_name.set_text(&repo_slug(&name));
+        b.repo_name.select_all();
+        b.blur();
+        b.editing_repo = true;
+        self.touch_caret();
+    }
+
+    pub fn cancel_publish(&mut self) {
+        self.bench.publish_open = false;
+        self.bench.blur();
+    }
+
+    pub fn publish_repo(&mut self, cx: &mut Context<Self>) {
+        let name = repo_slug(self.bench.repo_name.text.trim());
+        if name.is_empty() {
+            self.set_notice("Give the repository a name");
+            return;
+        }
+        let public = self.bench.public;
+        self.bench.publish_open = false;
+        self.bench.blur();
+        self.git_action(cx, move |dir| publish_to_github(dir, &name, public));
     }
 
     /// Save the open file if it has unsaved edits.
@@ -708,9 +984,8 @@ impl Gx {
         }
     }
 
-    pub fn view_file(&mut self, rel: &str, cx: &mut Context<Self>) {
+    pub fn view_file(&mut self, rel: &str, _cx: &mut Context<Self>) {
         self.autosave();
-        self.open_workbench(Tab::Files, cx);
         // Open the folders leading to it so "back" lands in the right place.
         let parts: Vec<&str> = rel.split('/').collect();
         for i in 1..parts.len() {
@@ -733,8 +1008,10 @@ impl Gx {
                 Err(_) => Some("This file isn't UTF-8 text.".into()),
             },
         };
+        self.bench.blur();
         self.bench.editing_code = note.is_none();
-        self.bench.editing_message = false;
+        self.bench.find_open = false;
+        self.bench.doc = Some(Doc::File);
         self.browser.editing_address = false;
         self.bench.mtime = mtime(&path);
         self.bench.code_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -751,18 +1028,153 @@ impl Gx {
         e.insert(&format!("\n{indent}"));
     }
 
-    /// Tab in the code editor: the file's own indent unit.
-    pub fn code_indent(&mut self) {
+    /// The file's own indent unit: a tab, or four spaces (two if it uses two).
+    fn indent_unit(&self) -> &'static str {
         let text = &self.bench.code.text;
         let tabs = text.lines().take(400).filter(|l| l.starts_with('\t')).count();
-        let spaces = text.lines().take(400).filter(|l| l.starts_with("  ")).count();
-        self.bench.code.insert(if tabs > spaces { "\t" } else { "    " });
+        let spaces: Vec<usize> = text
+            .lines()
+            .take(400)
+            .map(|l| l.len() - l.trim_start_matches(' ').len())
+            .filter(|n| *n > 0)
+            .collect();
+        if tabs > spaces.len() {
+            "\t"
+        } else if spaces.iter().min() == Some(&2) {
+            "  "
+        } else {
+            "    "
+        }
+    }
+
+    /// Tab: indent the lines when the selection spans several, else insert an indent.
+    pub fn code_indent(&mut self) {
+        let unit = self.indent_unit();
+        let (a, b) = self.bench.code.selection_range();
+        if self.bench.code.text[a..b].contains('\n') {
+            self.code_cmd(CodeCmd::Indent);
+        } else {
+            self.bench.code.insert(unit);
+        }
+    }
+
+    /// Run one of the editor's VS Code-style commands on the open file.
+    pub fn code_cmd(&mut self, cmd: CodeCmd) {
+        use crate::code_keys as k;
+        let path = self.bench.viewing.as_ref().map(|v| v.path.clone()).unwrap_or_default();
+        let unit = self.indent_unit();
+        let e = &mut self.bench.code;
+        let text = e.text.clone();
+        let (a, b) = e.selection_range();
+        let sel = a..b;
+        let edit = match cmd {
+            CodeCmd::Comment => Some(k::toggle_comment(&text, sel, k::comment_style(&path))),
+            CodeCmd::Indent => Some(k::indent(&text, sel, unit)),
+            CodeCmd::Outdent => Some(k::outdent(&text, sel, unit)),
+            CodeCmd::MoveUp => k::move_lines(&text, sel, true),
+            CodeCmd::MoveDown => k::move_lines(&text, sel, false),
+            CodeCmd::CopyUp => Some(k::copy_lines(&text, sel, true)),
+            CodeCmd::CopyDown => Some(k::copy_lines(&text, sel, false)),
+            CodeCmd::DeleteLines => Some(k::delete_lines(&text, sel)),
+            CodeCmd::LineBelow => Some(k::insert_line(&text, sel, true)),
+            CodeCmd::LineAbove => Some(k::insert_line(&text, sel, false)),
+            CodeCmd::SelectLine => {
+                e.select_range(k::select_line(&text, sel));
+                None
+            }
+            CodeCmd::NextOccurrence => {
+                if sel.is_empty() {
+                    e.select_word_at(a);
+                } else if let Some(r) = k::next_occurrence(&text, sel) {
+                    e.select_range(r);
+                }
+                None
+            }
+        };
+        if let Some((t, s)) = edit {
+            if t != text || s != (a..b) {
+                e.apply(t, s);
+            }
+        }
+        e.reveal = true;
+        self.touch_caret();
+    }
+
+    /// Typing one character in the code editor: close brackets and quotes,
+    /// wrap a selection in them, or step over a closer that's already there.
+    /// Returns false to let the character be typed normally.
+    pub fn code_type(&mut self, c: char) -> bool {
+        let e = &mut self.bench.code;
+        if e.ime_marked().is_some() {
+            return false;
+        }
+        let (a, b) = e.selection_range();
+        let next = e.text[b..].chars().next();
+        let prev = e.text[..a].chars().next_back();
+        let is_closer = matches!(c, ')' | ']' | '}' | '"' | '\'' | '`');
+        if a == b && is_closer && next == Some(c) {
+            e.move_to(b + c.len_utf8());
+            return true;
+        }
+        let Some(close) = crate::code_keys::closer(c) else { return false };
+        let quote = close == c;
+        if a != b {
+            let inner = e.text[a..b].to_string();
+            let mut t = e.text.clone();
+            t.replace_range(a..b, &format!("{c}{inner}{close}"));
+            let s = a + c.len_utf8()..a + c.len_utf8() + inner.len();
+            e.apply(t, s);
+            return true;
+        }
+        let free_after = next.is_none_or(|n| n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':'));
+        let word_before = prev.is_some_and(|p| p.is_alphanumeric() || p == '_' || (quote && p == c));
+        if !free_after || (quote && word_before) {
+            return false;
+        }
+        e.insert(&format!("{c}{close}"));
+        e.move_to(a + c.len_utf8());
+        true
+    }
+
+    /// Backspace between a just-typed pair like () removes both.
+    pub fn code_backspace_pair(&mut self) -> bool {
+        let e = &mut self.bench.code;
+        let (a, b) = e.selection_range();
+        if a != b || a == 0 {
+            return false;
+        }
+        let prev = e.text[..a].chars().next_back();
+        let next = e.text[a..].chars().next();
+        match (prev.and_then(crate::code_keys::closer), next) {
+            (Some(close), Some(n)) if close == n => {
+                let p = prev.unwrap().len_utf8();
+                e.select_range(a - p..a + n.len_utf8());
+                e.insert("");
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// ⌘C / ⌘X with nothing selected take the whole line, as in VS Code.
+    pub fn code_line_clip(&mut self, cut: bool) -> Option<String> {
+        let e = &mut self.bench.code;
+        let (a, b) = e.selection_range();
+        if a != b {
+            return None;
+        }
+        let (line, range) = crate::code_keys::line_text(&e.text, a..b);
+        if cut {
+            let (t, s) = crate::code_keys::delete_lines(&e.text, range.start..range.start);
+            e.apply(t, s);
+        }
+        Some(line)
     }
 
     fn on_code_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut gpui::Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
         self.browser.editing_address = false;
-        self.bench.editing_message = false;
+        self.bench.blur();
         self.bench.editing_code = true;
         let e = &mut self.bench.code;
         let ix = e.index_for_mouse(ev.position);
@@ -844,7 +1256,7 @@ impl Gx {
             .border_l_1()
             .border_color(rgba(0x00000012))
             .bg(rgb(0xffffff))
-            .pt(px(30.))
+            .pt(px(38.))
             .child(header)
             // Switching tab, or opening a file, swings the new view in.
             .child(crate::swing_x(
@@ -864,11 +1276,42 @@ impl Gx {
         match b.repo {
             None => return empty_state("Reading git status…", None),
             Some(false) => {
-                let init = text_button("git-init", "Start tracking changes").on_click(cx.listener(|this, _, _, cx| {
-                    this.git_action(cx, |dir| git(dir, &["init", "-q"]).map(|_| "Started a git repository".into()));
+                let init = text_button("git-init", "Initialize repository").on_click(cx.listener(|this, _, _, cx| {
+                    this.cancel_publish();
+                    this.git_action(cx, |dir| git(dir, &["init", "-q", "-b", "main"]).map(|_| "Initialized a git repository".into()));
                     cx.notify();
                 }));
-                return empty_state("This folder isn't a git repository.", Some(init.into_any_element()));
+                let publish = div()
+                    .id("git-publish")
+                    .flex_none()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(ACCENT))
+                    .text_size(px(11.5))
+                    .text_color(gpui::rgb(0xffffff))
+                    .hover(|s| s.opacity(0.9))
+                    .cursor_pointer()
+                    .child("Publish to GitHub")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_publish();
+                        cx.notify();
+                    }));
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .pt(px(48.))
+                    .px_6()
+                    .text_size(px(12.5))
+                    .text_color(rgb(FAINT))
+                    .child("This folder isn't a git repository yet.")
+                    .child(div().flex().gap_2().child(init).child(publish));
+                if b.publish_open {
+                    col = col.child(div().w_full().pt_2().child(self.render_publish_form(width, cx)));
+                }
+                return col.into_any_element();
             }
             Some(true) => {}
         }
@@ -886,6 +1329,7 @@ impl Gx {
             caret: rgb(ACCENT).into(),
             selection: rgba(0x4a6cf733).into(),
             placeholder_color: rgb(0xb0b0b5).into(),
+            chips: Vec::new(),
             pick: |g: &Gx| &g.bench.message,
             pick_mut: |g: &mut Gx| &mut g.bench.message,
             takes_input: b.editing_message && self.palette.is_none(),
@@ -928,6 +1372,8 @@ impl Gx {
             (format!("Push  ↑{}", s.ahead), true)
         } else if publish {
             ("Publish branch".to_string(), true)
+        } else if !s.has_remote && s.has_commits {
+            ("Publish to GitHub".to_string(), true)
         } else {
             ("Commit".to_string(), false)
         };
@@ -981,6 +1427,7 @@ impl Gx {
             .px_3()
             .pb_3()
             .flex_none()
+            .when(b.publish_open, |d| d.child(self.render_publish_form(width, cx)))
             .child(field)
             .child(div().flex().child(main_btn).child(chevron_btn));
         if b.commit_menu {
@@ -1008,13 +1455,19 @@ impl Gx {
                     this.commit_changes(true, cx);
                     cx.notify();
                 })))
-                .child(
-                    item("m-push", if s.ahead > 0 { format!("Push  ↑{}", s.ahead) } else { "Push".into() }, s.has_commits)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                .child(if s.has_remote {
+                    item("m-push", if s.ahead > 0 { format!("Push  ↑{}", s.ahead) } else { "Push".into() }, s.has_commits).on_click(
+                        cx.listener(|this, _, _, cx| {
                             this.git_action(cx, push);
                             cx.notify();
-                        })),
-                )
+                        }),
+                    )
+                } else {
+                    item("m-publish", "Publish to GitHub…".into(), true).on_click(cx.listener(|this, _, _, cx| {
+                        this.open_publish();
+                        cx.notify();
+                    }))
+                })
                 .child(
                     item("m-pull", if s.behind > 0 { format!("Pull  ↓{}", s.behind) } else { "Pull".into() }, s.upstream)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1043,7 +1496,7 @@ impl Gx {
         }
 
         let mut col = div().flex().flex_col().size_full().child(commit_area).child(list);
-        if let Some((n, _)) = &b.notice {
+        if let (Some((n, _)), None) = (&b.notice, &b.doc) {
             col = col.child(
                 div()
                     .flex_none()
@@ -1059,7 +1512,7 @@ impl Gx {
         col.into_any_element()
     }
 
-    fn render_section(&self, staged: bool, changes: &[&Change], width: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_section(&self, staged: bool, changes: &[&Change], _width: f32, cx: &mut Context<Self>) -> AnyElement {
         let b = &self.bench;
         let section_key = key(staged, "");
         let open = !b.collapsed.contains(&section_key);
@@ -1111,12 +1564,6 @@ impl Gx {
                 col = col.child(self.render_change_dir(staged, node, depth, i, changes, cx));
             } else if let Some(c) = by_path.get(node.path.as_str()) {
                 col = col.child(self.render_change_file(c, depth, i, cx));
-                if b.expanded.contains(&c.key()) {
-                    if let Some(lines) = b.diffs.get(&c.key()) {
-                        let indent = 22. + depth as f32 * 12.;
-                        col = col.child(div().pl(px(indent)).child(render_diff_lines(lines, &lang_for(&c.path), width - indent - 20.)));
-                    }
-                }
             }
         }
         col.into_any_element()
@@ -1226,7 +1673,7 @@ impl Gx {
     }
 
     fn render_change_file(&self, c: &Change, depth: usize, i: usize, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.bench.expanded.contains(&c.key());
+        let open = matches!(&self.bench.doc, Some(Doc::Diff { change, .. }) if change.key() == c.key());
         let group: SharedString = format!("cfile-{}-{i}", c.staged).into();
         let (letter, color) = status_style(c);
         let deleted = c.status == 'D';
@@ -1290,7 +1737,7 @@ impl Gx {
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.bench.confirm = None;
-                this.toggle_diff(&change);
+                this.open_diff(&change);
                 cx.notify();
             }))
             .into_any_element()
@@ -1298,9 +1745,10 @@ impl Gx {
 
     fn render_files(&self, cx: &mut Context<Self>) -> AnyElement {
         let b = &self.bench;
-        if b.viewing.is_some() {
-            return self.render_editor(cx);
-        }
+        let showing = match (&b.doc, &b.viewing) {
+            (Some(Doc::File), Some(v)) => Some(v.path.as_str()),
+            _ => None,
+        };
         let Some(tree) = &b.tree else { return empty_state("Reading files…", None) };
         if tree.is_empty() {
             return empty_state("No files here yet.", None);
@@ -1333,6 +1781,7 @@ impl Gx {
                     .pl(px(6. + depth as f32 * 12.))
                     .pr_1p5()
                     .rounded_md()
+                    .when(showing == Some(node.path.as_str()), |d| d.bg(rgb(0xf0f0f2)))
                     .hover(|s| s.bg(rgb(HOVER_BG)))
                     .cursor_pointer()
                     .map(|d| {
@@ -1380,24 +1829,139 @@ impl Gx {
         list.into_any_element()
     }
 
-    fn render_editor(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_publish_form(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let b = &self.bench;
-        let Some(v) = &b.viewing else { return div().into_any_element() };
-        let dirty = b.dirty();
-        let crumb = div()
+        let input = PromptElement {
+            view: cx.entity(),
+            placeholder: "repository-name".into(),
+            width: px(width - 80.),
+            caret_on: self.caret_on && b.editing_repo,
+            caret: rgb(ACCENT).into(),
+            selection: rgba(0x4a6cf733).into(),
+            placeholder_color: rgb(0xb0b0b5).into(),
+            chips: Vec::new(),
+            pick: |g: &Gx| &g.bench.repo_name,
+            pick_mut: |g: &mut Gx| &mut g.bench.repo_name,
+            takes_input: b.editing_repo && self.palette.is_none(),
+        };
+        let field = div()
+            .id("repo-name")
+            .px_2p5()
+            .py(px(6.))
+            .rounded_md()
+            .bg(rgb(if b.editing_repo { 0xffffff } else { 0xf5f5f7 }))
+            .border_1()
+            .border_color(rgb(if b.editing_repo { 0xcfcfd4 } else { 0xf5f5f7 }))
+            .cursor(gpui::CursorStyle::IBeam)
+            .text_size(px(12.5))
+            .line_height(relative(1.4))
+            .text_color(rgb(INK))
+            .child(input)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus);
+                    this.browser.editing_address = false;
+                    this.bench.blur();
+                    this.bench.editing_repo = true;
+                    this.touch_caret();
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+        let choice = |id: &'static str, label: &'static str, detail: &'static str, public: bool| {
+            let on = b.public == public;
+            div()
+                .id(id)
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .px_2p5()
+                .py_1p5()
+                .rounded_md()
+                .border_1()
+                .border_color(if on { rgb(ACCENT) } else { rgba(0x00000014) })
+                .when(on, |d| d.bg(rgba(0x4a6cf70f)))
+                .cursor_pointer()
+                .child(div().text_size(px(12.)).text_color(rgb(INK)).child(label))
+                .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child(detail))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.bench.public = public;
+                    cx.notify();
+                }))
+        };
+        div()
             .flex()
-            .items_center()
-            .gap_1p5()
-            .px_2()
-            .pb_2()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgba(0x0000000f))
+            .bg(rgb(0xfafafb))
+            .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(rgb(INK)).child("Publish to GitHub"))
+            .child(field)
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(choice("vis-private", "Private", "Only you and people you add", false))
+                    .child(choice("vis-public", "Public", "Anyone can see it", true)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(text_button("publish-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| {
+                        this.bench.publish_open = false;
+                        this.bench.blur();
+                        cx.notify();
+                    })))
+                    .child(
+                        div()
+                            .id("publish-go")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(ACCENT))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(gpui::rgb(0xffffff))
+                            .hover(|s| s.opacity(0.9))
+                            .cursor_pointer()
+                            .child(if b.public { "Publish public repository" } else { "Publish private repository" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.publish_repo(cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The diff or file open in the main pane, in place of the conversation.
+    pub fn render_doc(&self, width: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let b = &self.bench;
+        let (path, staged_note) = match b.doc.as_ref()? {
+            Doc::Diff { change, .. } => (change.path.clone(), Some(change.staged)),
+            Doc::File => (b.viewing.as_ref()?.path.clone(), None),
+        };
+        let close = icon_button("doc-close", "✕").on_click(cx.listener(|this, _, _, cx| {
+            this.close_doc();
+            cx.notify();
+        }));
+        let mut header = div()
+            .flex()
             .flex_none()
-            .child(icon_button("viewer-back", "‹").on_click(cx.listener(|this, _, _, cx| {
-                this.autosave();
-                this.bench.viewing = None;
-                this.bench.editing_code = false;
-                cx.notify();
-            })))
-            .child(file_icons::icon(file_name(&v.path)))
+            .items_center()
+            .gap_2()
+            .h(px(40.))
+            .px_4()
+            .border_b_1()
+            .border_color(rgba(0x0000000d))
+            .child(file_icons::icon(file_name(&path)))
             .child(
                 div()
                     .flex()
@@ -1407,22 +1971,118 @@ impl Gx {
                     .gap_2()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(div().flex_none().text_size(px(12.5)).text_color(rgb(INK)).child(file_name(&v.path).to_string()))
-                    .child(div().min_w_0().text_ellipsis().text_size(px(11.5)).text_color(rgb(FAINT)).child(v.path.clone())),
-            )
-            .when(dirty, |d| {
-                d.child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(ACCENT))).child(
-                    text_button("save-file", "Save  ⌘S").on_click(cx.listener(|this, _, _, cx| {
-                        this.save_file();
+                    .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(rgb(INK)).child(file_name(&path).to_string()))
+                    .child(div().min_w_0().text_ellipsis().text_size(px(11.5)).text_color(rgb(FAINT)).child(path.clone()))
+                    .when_some(staged_note, |d, staged| {
+                        d.child(div().flex_none().text_size(px(11.)).text_color(rgb(MUTED)).child(if staged { "Staged" } else { "Working tree" }))
+                    }),
+            );
+        let body = match b.doc.as_ref()? {
+            Doc::Diff { change, lines } => {
+                let deleted = change.status == 'D';
+                let open_path = path.clone();
+                header = header
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap_1()
+                            .font_family("Menlo")
+                            .text_size(px(11.))
+                            .when(change.added > 0, |d| d.child(div().text_color(rgb(ADD_FG)).child(format!("+{}", change.added))))
+                            .when(change.removed > 0, |d| d.child(div().text_color(rgb(DEL_FG)).child(format!("−{}", change.removed)))),
+                    )
+                    .when(!deleted, |d| {
+                        d.child(text_button("doc-open-file", "Edit file").on_click(cx.listener(move |this, _, _, cx| {
+                            this.view_file(&open_path, cx);
+                            cx.notify();
+                        })))
+                    })
+                    .child({
+                        let c = change.clone();
+                        text_button("doc-stage", if change.staged { "Unstage" } else { "Stage" }).on_click(cx.listener(move |this, _, _, cx| {
+                            let p = vec![c.path.clone()];
+                            if c.staged {
+                                this.git_action(cx, move |dir| unstage(dir, &p));
+                            } else {
+                                this.git_action(cx, move |dir| stage(dir, &p));
+                            }
+                            this.close_doc();
+                            cx.notify();
+                        }))
+                    });
+                self.render_diff_view(lines, &lang_for(&path), width, cx)
+            }
+            Doc::File => {
+                let v = b.viewing.as_ref()?;
+                if b.dirty() {
+                    header = header.child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(ACCENT))).child(
+                        text_button("save-file", "Save  ⌘S").on_click(cx.listener(|this, _, _, cx| {
+                            this.save_file();
+                            cx.notify();
+                        })),
+                    );
+                }
+                if v.note.is_none() {
+                    header = header.child(icon_button("doc-find", "⌕").on_click(cx.listener(|this, _, _, cx| {
+                        if this.bench.find_open {
+                            this.close_find();
+                        } else {
+                            this.open_find(false);
+                        }
                         cx.notify();
-                    })),
-                )
-            });
-        let mut col = div().flex().flex_col().size_full().child(crumb);
-        if let Some(n) = &v.note {
-            return col.child(div().px_4().pt_2().text_size(px(12.)).text_color(rgb(FAINT)).child(n.clone())).into_any_element();
+                    })));
+                }
+                self.render_file_body(v, cx)
+            }
+        };
+        header = header.child(close);
+        let mut col = div().size_full().flex().flex_col().pt(px(38.)).bg(rgb(0xffffff)).child(header).child(body);
+        if let Some((n, _)) = &b.notice {
+            col = col.child(
+                div()
+                    .flex_none()
+                    .px_4()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(rgba(0x0000000d))
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .child(n.clone()),
+            );
         }
+        Some(col.into_any_element())
+    }
 
+    fn render_diff_view(&self, lines: &[DiffLine], lang: &str, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        if lines.is_empty() {
+            return empty_state("No differences to show.", None);
+        }
+        let lang = lang.to_string();
+        let count = lines.len();
+        gpui::uniform_list(
+            "doc-diff",
+            count,
+            cx.processor(move |this: &mut Gx, range: std::ops::Range<usize>, _, _| {
+                let Some(Doc::Diff { lines, .. }) = &this.bench.doc else { return Vec::new() };
+                range.filter_map(|i| lines.get(i)).map(|l| diff_row(l, &lang, width)).collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(self.bench.diff_scroll.clone())
+        .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
+        .flex_1()
+        .min_h_0()
+        .py_2()
+        .font_family("Menlo")
+        .text_size(px(11.5))
+        .into_any_element()
+    }
+
+    fn render_file_body(&self, v: &Viewed, cx: &mut Context<Self>) -> AnyElement {
+        let b = &self.bench;
+        if let Some(n) = &v.note {
+            return div().px_5().pt_4().text_size(px(12.)).text_color(rgb(FAINT)).child(n.clone()).into_any_element();
+        }
         // Syntax colours for the whole file, as byte ranges.
         let mut colors: Vec<(std::ops::Range<usize>, Hsla)> = Vec::new();
         let mut at = 0;
@@ -1434,8 +2094,13 @@ impl Gx {
             }
             at += line.len() + 1;
         }
+        let matches = b.matches();
+        let (sel_a, sel_b) = b.code.selection_range();
+        let current = matches.iter().position(|r| r.start == sel_a && r.end == sel_b);
+        let marks: Vec<(std::ops::Range<usize>, Hsla)> =
+            matches.iter().map(|r| (r.clone(), rgba(0xf5c54266).into())).collect();
         let lines = b.code.text.matches('\n').count() + 1;
-        let gutter = 26. + lines.to_string().len() as f32 * 7.5;
+        let gutter = 30. + lines.to_string().len() as f32 * 7.5;
         let element = CodeElement {
             view: cx.entity(),
             pick: |g: &Gx| &g.bench.code,
@@ -1448,6 +2113,7 @@ impl Gx {
             number: rgb(0xc7c7cc).into(),
             number_active: rgb(MUTED).into(),
             colors,
+            marks,
             gutter: px(gutter),
             scroll: b.code_scroll.clone(),
         };
@@ -1460,83 +2126,203 @@ impl Gx {
             .cursor(gpui::CursorStyle::IBeam)
             .child(
                 div()
+                    .pt_2()
                     .font_family("Menlo")
-                    .text_size(px(11.5))
-                    .line_height(px(19.))
+                    .text_size(px(12.))
+                    .line_height(px(20.))
                     .text_color(rgb(BODY))
                     .child(element)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_code_mouse_down)),
             );
-        col = col.child(scroller);
-        if let Some((n, _)) = &b.notice {
-            col = col.child(div().flex_none().px_4().py_1p5().text_size(px(11.)).text_color(rgb(FAINT)).child(n.clone()));
+        let mut col = div().relative().flex_1().min_h_0().flex().flex_col().child(scroller);
+        if b.find_open {
+            col = col.child(self.render_find_bar(matches.len(), current, cx));
         }
         col.into_any_element()
     }
+
+    /// The floating find (and replace) box at the editor's top right.
+    fn render_find_bar(&self, total: usize, current: Option<usize>, cx: &mut Context<Self>) -> AnyElement {
+        let b = &self.bench;
+        let field = |id: &'static str, placeholder: &'static str, which: u8, editing: bool| {
+            let input = PromptElement {
+                view: cx.entity(),
+                placeholder: placeholder.into(),
+                width: px(190.),
+                caret_on: self.caret_on && editing,
+                caret: rgb(ACCENT).into(),
+                selection: rgba(0x4a6cf733).into(),
+                placeholder_color: rgb(0xb0b0b5).into(),
+                chips: Vec::new(),
+                pick: if which == 0 { |g: &Gx| &g.bench.find } else { |g: &Gx| &g.bench.replace },
+                pick_mut: if which == 0 { |g: &mut Gx| &mut g.bench.find } else { |g: &mut Gx| &mut g.bench.replace },
+                takes_input: editing && self.palette.is_none(),
+            };
+            div()
+                .id(id)
+                .w(px(206.))
+                .px_2()
+                .py(px(4.))
+                .rounded_md()
+                .bg(rgb(0xf5f5f7))
+                .border_1()
+                .border_color(rgb(if editing { 0xcfcfd4 } else { 0xf5f5f7 }))
+                .cursor(gpui::CursorStyle::IBeam)
+                .text_size(px(12.))
+                .line_height(relative(1.4))
+                .text_color(rgb(INK))
+                .overflow_hidden()
+                .child(input)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus);
+                        this.bench.blur();
+                        if which == 0 {
+                            this.bench.editing_find = true;
+                        } else {
+                            this.bench.editing_replace = true;
+                        }
+                        this.touch_caret();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+        };
+        let count = if b.find.text.is_empty() {
+            String::new()
+        } else if total == 0 {
+            "No results".into()
+        } else {
+            match current {
+                Some(i) => format!("{} of {total}", i + 1),
+                None => format!("{total} found"),
+            }
+        };
+        let small = |id: &'static str, label: &'static str| icon_button(id, label).text_size(px(12.));
+        let find_row = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                small("find-toggle-replace", if b.replace_open { "⌄" } else { "›" }).on_click(cx.listener(|this, _, _, cx| {
+                    this.bench.replace_open = !this.bench.replace_open;
+                    cx.notify();
+                })),
+            )
+            .child(field("find-field", "Find", 0, b.editing_find))
+            .child(
+                div()
+                    .id("find-case")
+                    .h(px(22.))
+                    .px_1()
+                    .flex()
+                    .items_center()
+                    .rounded_md()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if b.find_case { ACCENT } else { MUTED }))
+                    .when(b.find_case, |d| d.bg(rgba(0x4a6cf71a)))
+                    .hover(|s| s.bg(rgb(HOVER_BG)))
+                    .cursor_pointer()
+                    .child("Aa")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.bench.find_case = !this.bench.find_case;
+                        cx.notify();
+                    })),
+            )
+            .child(div().w(px(64.)).text_size(px(11.)).text_color(rgb(if total == 0 && !b.find.text.is_empty() { DEL_FG } else { MUTED })).child(count))
+            .child(small("find-prev", "↑").on_click(cx.listener(|this, _, _, cx| {
+                this.find_step(false);
+                cx.notify();
+            })))
+            .child(small("find-next", "↓").on_click(cx.listener(|this, _, _, cx| {
+                this.find_step(true);
+                cx.notify();
+            })))
+            .child(small("find-close", "✕").on_click(cx.listener(|this, _, _, cx| {
+                this.close_find();
+                cx.notify();
+            })));
+        let mut bar = div()
+            .absolute()
+            .top(px(8.))
+            .right(px(18.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1p5()
+            .rounded_lg()
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(rgba(0x00000014))
+            .shadow_md()
+            .child(find_row);
+        if b.replace_open {
+            let btn = |id: &'static str, label: &'static str| text_button(id, label).py_0p5();
+            bar = bar.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pl(px(26.))
+                    .child(field("replace-field", "Replace", 1, b.editing_replace))
+                    .child(btn("replace-one", "Replace").on_click(cx.listener(|this, _, _, cx| {
+                        this.replace_one();
+                        cx.notify();
+                    })))
+                    .child(btn("replace-all", "All").on_click(cx.listener(|this, _, _, cx| {
+                        this.replace_all();
+                        cx.notify();
+                    }))),
+            );
+        }
+        bar.into_any_element()
+    }
+}
+
+/// One line of a full diff: old and new line numbers, sign, code.
+/// `width` is the pane's, so line colours run edge to edge however short the line.
+fn diff_row(l: &DiffLine, lang: &str, width: f32) -> AnyElement {
+    if l.kind == LineKind::Hunk {
+        return div()
+            .min_w(px(width))
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .px_4()
+            .mt_1()
+            .bg(rgba(0x4a6cf70a))
+            .text_color(rgb(MUTED))
+            .whitespace_nowrap()
+            .child(if l.text.is_empty() { "⋯".to_string() } else { format!("⋯   {}", l.text) })
+            .into_any_element();
+    }
+    let (bg, sign, sign_color) = match l.kind {
+        LineKind::Add => (Some(ADD_BG), "+", ADD_FG),
+        LineKind::Del => (Some(DEL_BG), "−", DEL_FG),
+        _ => (None, " ", FAINT),
+    };
+    let shown = if l.text.is_empty() { " ".to_string() } else { l.text.replace('\t', "    ") };
+    let hl: Vec<_> = md::highlight(&shown, lang).into_iter().map(|(r, t)| (r, token_style(t))).collect();
+    let num = |n: Option<usize>| {
+        div().w(px(44.)).flex_none().pr_2().flex().justify_end().text_color(rgb(0xc7c7cc)).child(n.map(|n| n.to_string()).unwrap_or_default())
+    };
+    div()
+        .min_w(px(width))
+        .h(px(20.))
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .when_some(bg, |d, bg| d.bg(rgba(bg)))
+        .child(num(l.old))
+        .child(num(l.new))
+        .child(div().w(px(20.)).flex_none().flex().justify_center().text_color(rgb(sign_color)).child(sign))
+        .child(div().pr_6().text_color(rgb(BODY)).child(StyledText::new(SharedString::from(shown)).with_highlights(hl)))
+        .into_any_element()
 }
 
 // ---------- small pieces ----------
-
-fn render_diff_lines(lines: &[DiffLine], lang: &str, width: f32) -> AnyElement {
-    let mut col = div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .mr_1()
-        .mt_0p5()
-        .mb_2()
-        .py_1()
-        .rounded_md()
-        .border_1()
-        .border_color(rgba(0x0000000a))
-        .bg(rgb(0xfafafb))
-        .overflow_hidden()
-        .font_family("Menlo")
-        .text_size(px(11.))
-        .line_height(relative(1.65))
-        .max_w(px(width));
-    for l in lines.iter().take(DIFF_MAX) {
-        if l.kind == LineKind::Hunk {
-            col = col.child(
-                div()
-                    .px_3()
-                    .py_0p5()
-                    .text_color(rgb(FAINT))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(if l.text.is_empty() { "⋯".to_string() } else { format!("⋯  {}", l.text) }),
-            );
-            continue;
-        }
-        let bg = match l.kind {
-            LineKind::Add => Some(ADD_BG),
-            LineKind::Del => Some(DEL_BG),
-            _ => None,
-        };
-        let num = l.new.or(l.old).map(|n| n.to_string()).unwrap_or_default();
-        let (sign, sign_color) = match l.kind {
-            LineKind::Add => ("+", ADD_FG),
-            LineKind::Del => ("−", DEL_FG),
-            _ => (" ", FAINT),
-        };
-        let shown = if l.text.is_empty() { " ".to_string() } else { l.text.replace('\t', "    ") };
-        let hl: Vec<_> = md::highlight(&shown, lang).into_iter().map(|(r, t)| (r, token_style(t))).collect();
-        col = col.child(
-            div()
-                .flex()
-                .whitespace_nowrap()
-                .when_some(bg, |d, bg| d.bg(rgba(bg)))
-                .child(div().w(px(38.)).flex_none().pr_2().flex().justify_end().text_color(rgb(0xc7c7cc)).child(num))
-                .child(div().w(px(14.)).flex_none().text_color(rgb(sign_color)).child(sign))
-                .child(div().text_color(rgb(BODY)).child(StyledText::new(SharedString::from(shown)).with_highlights(hl))),
-        );
-    }
-    if lines.len() > DIFF_MAX {
-        col = col.child(div().px_3().text_color(rgb(MUTED)).child(format!("… {} more lines", lines.len() - DIFF_MAX)));
-    }
-    col.into_any_element()
-}
 
 fn chevron(open: bool) -> gpui::Div {
     let icon = svg().path("icons/chevron.svg").size(px(10.)).text_color(rgb(MUTED));

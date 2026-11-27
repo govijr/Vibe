@@ -430,8 +430,26 @@ impl Gx {
 
     /// The Run button (a menu of targets when there are several) and,
     /// after a crash or page error, Fix with agent.
+    /// The Run shortcut: what the Run button would do.
+    pub fn run_shortcut(&mut self) {
+        match self.run.targets.len() {
+            0 => self.set_up_run(),
+            1 => {
+                let name = self.run.targets[0].name.clone();
+                if self.run.live.is_empty() {
+                    if let Err(e) = self.start_target(&name) {
+                        self.flash = Some(e);
+                    }
+                } else {
+                    self.stop_target(&name);
+                }
+            }
+            _ => self.run.menu = !self.run.menu,
+        }
+    }
+
     pub fn render_run_controls(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut bar = div().flex().items_center().gap_1().mr_1();
+        let mut bar = div().flex().items_center().gap_1();
         if self.run_errors().is_some() {
             bar = bar.child(
                 pill("run-fix", DANGER)
@@ -551,10 +569,11 @@ impl Gx {
                         cx.notify();
                     })),
             );
+        // The Run button sits at the bottom left, so its menu opens upward.
         div()
             .absolute()
-            .top(px(30.))
-            .right_0()
+            .bottom(px(30.))
+            .left_0()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(panel)
             .into_any_element()

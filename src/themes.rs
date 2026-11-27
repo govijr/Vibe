@@ -219,6 +219,7 @@ impl Gx {
                     caret: rgb(ACCENT).into(),
                     selection: rgba(0x4a6cf733).into(),
                     placeholder_color: rgb(0xc4c4c9).into(),
+                    chips: Vec::new(),
                     pick: |g: &Gx| &g.picker.hex,
                     pick_mut: |g: &mut Gx| &mut g.picker.hex,
                     takes_input: self.palette.is_none(),

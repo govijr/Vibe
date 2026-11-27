@@ -17,6 +17,8 @@ pub enum Attachment {
     File { path: PathBuf },
     /// Text picked out of somewhere in gx, such as terminal output.
     Text { name: String, text: String },
+    /// An earlier conversation, as a Markdown transcript.
+    Chat { title: String, text: String },
 }
 
 impl Attachment {
@@ -25,6 +27,7 @@ impl Attachment {
             Attachment::Image { name, .. } => name.clone(),
             Attachment::File { path } => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             Attachment::Text { name, .. } => name.clone(),
+            Attachment::Chat { title, .. } => title.clone(),
         }
     }
 
@@ -68,6 +71,10 @@ impl Attachment {
             Attachment::Text { name, text } => json!({
                 "type": "text",
                 "text": format!("{name}:\n```\n{}\n```", text.trim_end()),
+            }),
+            Attachment::Chat { title, text } => json!({
+                "type": "text",
+                "text": format!("For context, an earlier conversation, \"{title}\":\n\n<conversation>\n{}\n</conversation>", text.trim_end()),
             }),
         }
     }
@@ -154,11 +161,33 @@ pub enum Trigger {
     File,
 }
 
+/// What a suggestion stands for; the menu groups them under these.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Command,
+    File,
+    Folder,
+    Chat,
+}
+
+impl Kind {
+    pub fn heading(self) -> &'static str {
+        match self {
+            Kind::Command => "Commands",
+            Kind::File => "Files",
+            Kind::Folder => "Folders",
+            Kind::Chat => "Past chats",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Choice {
+    pub kind: Kind,
     pub label: String,
     pub detail: String,
-    /// Text that replaces the trigger token.
+    /// For a command, the text that replaces the token; for a file or
+    /// folder its workspace-relative path; for a chat its transcript file.
     pub insert: String,
 }
 
@@ -176,14 +205,15 @@ pub struct Command {
     pub hint: Option<String>,
 }
 
-/// The `/word` or `@word` token the cursor is in, if any. Slash commands
-/// only count at the very start of the prompt.
+/// The `/word` or `@word` token the cursor is in, if any. A slash command
+/// can be typed anywhere (it moves to the front when picked), but not a
+/// path like `/usr/bin`.
 pub fn token_at(text: &str, cursor: usize) -> Option<(Trigger, std::ops::Range<usize>)> {
     let before = &text[..cursor];
     let start = before.rfind(char::is_whitespace).map_or(0, |i| i + before[i..].chars().next().unwrap().len_utf8());
     let token = &before[start..];
     let end = cursor + text[cursor..].find(char::is_whitespace).unwrap_or(text.len() - cursor);
-    if token.starts_with('/') && start == 0 {
+    if token.starts_with('/') && !token[1..].contains('/') {
         Some((Trigger::Slash, start..end))
     } else if token.starts_with('@') {
         Some((Trigger::File, start..end))
@@ -192,12 +222,31 @@ pub fn token_at(text: &str, cursor: usize) -> Option<(Trigger, std::ops::Range<u
     }
 }
 
+/// Commands matching `query`: name starts first, then name contains, then
+/// description mentions.
 pub fn slash_choices(commands: &[Command], query: &str) -> Vec<Choice> {
     let q = query.to_lowercase();
-    commands
+    let mut scored: Vec<(u8, &Command)> = commands
         .iter()
-        .filter(|c| c.name.to_lowercase().contains(&q))
-        .map(|c| Choice {
+        .filter_map(|c| {
+            let name = c.name.to_lowercase();
+            let rank = if name.starts_with(&q) {
+                0
+            } else if name.contains(&q) {
+                1
+            } else if q.len() > 1 && c.description.to_lowercase().contains(&q) {
+                2
+            } else {
+                return None;
+            };
+            Some((rank, c))
+        })
+        .collect();
+    scored.sort_by_key(|(r, _)| *r);
+    scored
+        .into_iter()
+        .map(|(_, c)| Choice {
+            kind: Kind::Command,
             label: format!("/{}", c.name),
             detail: match &c.hint {
                 Some(h) if c.description.is_empty() => h.clone(),
@@ -208,33 +257,152 @@ pub fn slash_choices(commands: &[Command], query: &str) -> Vec<Choice> {
         .collect()
 }
 
-/// Files whose path matches every character of `query` in order; shorter,
-/// name-matching paths first.
+/// Files and folders whose path matches every character of `query` in
+/// order; shorter, name-matching paths first. Folders end in `/`.
 pub fn file_choices(files: &[String], query: &str) -> Vec<Choice> {
     let q = query.to_lowercase();
+    let q = q.trim_end_matches('/');
     let mut scored: Vec<(i64, &String)> = files
         .iter()
         .filter_map(|f| {
             let lower = f.to_lowercase();
-            let name = lower.rsplit('/').next().unwrap_or(&lower);
-            let mut score = if q.is_empty() { 0 } else { fuzzy(&lower, &q)? };
-            if name.starts_with(&q) {
+            let lower = lower.trim_end_matches('/');
+            let name = lower.rsplit('/').next().unwrap_or(lower);
+            let mut score = if q.is_empty() { 0 } else { fuzzy(lower, q)? };
+            if name.starts_with(q) {
                 score -= 1000;
-            } else if name.contains(&q) {
+            } else if name.contains(q) {
                 score -= 500;
             }
             Some((score + f.len() as i64, f))
         })
         .collect();
     scored.sort_by_key(|(s, _)| *s);
-    scored
-        .into_iter()
-        .take(8)
-        .map(|(_, f)| {
-            let (dir, name) = f.rsplit_once('/').map_or(("", f.as_str()), |(d, n)| (d, n));
-            Choice { label: name.to_string(), detail: dir.to_string(), insert: format!("@{f} ") }
+    let (mut files_out, mut dirs_out) = (Vec::new(), Vec::new());
+    for (_, f) in scored {
+        let folder = f.ends_with('/');
+        let bare = f.trim_end_matches('/');
+        let (dir, name) = bare.rsplit_once('/').map_or(("", bare), |(d, n)| (d, n));
+        let choice = Choice {
+            kind: if folder { Kind::Folder } else { Kind::File },
+            label: name.to_string(),
+            detail: dir.to_string(),
+            insert: bare.to_string(),
+        };
+        if folder && dirs_out.len() < 4 {
+            dirs_out.push(choice);
+        } else if !folder && files_out.len() < 7 {
+            files_out.push(choice);
+        }
+        if files_out.len() >= 7 && dirs_out.len() >= 4 {
+            break;
+        }
+    }
+    files_out.extend(dirs_out);
+    files_out
+}
+
+/// A past conversation for `@` mentions: one gx saved, or one the agent lists.
+#[derive(Clone)]
+pub struct ChatRef {
+    pub id: String,
+    pub title: String,
+    /// gx's own transcript, when it has one.
+    pub path: Option<PathBuf>,
+    pub cwd: String,
+    pub when: String,
+}
+
+/// Where gx keeps conversation transcripts: ~/.gx/chats/<session>.md.
+pub fn chats_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gx").join("chats"))
+}
+
+/// A session id as a file name.
+pub fn chat_file_name(id: &str) -> String {
+    let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    format!("{safe}.md")
+}
+
+/// Saved conversations, newest first. Each file starts with `# title`
+/// and a `<!-- cwd: … -->` line.
+pub fn list_chats() -> Vec<ChatRef> {
+    let Some(dir) = chats_dir() else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<(std::time::SystemTime, ChatRef)> = entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
+        .filter_map(|e| {
+            let path = e.path();
+            let modified = e.metadata().ok()?.modified().ok()?;
+            let text = std::fs::read_to_string(&path).ok()?;
+            let mut lines = text.lines();
+            let title = lines.next()?.trim_start_matches('#').trim().to_string();
+            let cwd = lines.next().and_then(|l| l.strip_prefix("<!-- cwd: ")).map(|l| l.trim_end_matches("-->").trim().to_string()).unwrap_or_default();
+            let id = path.file_stem()?.to_string_lossy().into_owned();
+            Some((modified, ChatRef { id, title, path: Some(path), cwd, when: ago(modified) }))
         })
+        .collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.into_iter().map(|(_, c)| c).collect()
+}
+
+/// Past chats matching `query`, this folder's first, in the given order
+/// otherwise. `current` is the open conversation's id, which isn't offered.
+pub fn chat_choices(chats: &[ChatRef], query: &str, workspace: &Path, current: Option<&str>) -> Vec<Choice> {
+    let q = query.to_lowercase();
+    let here = workspace.to_string_lossy();
+    let mut picked: Vec<(i64, &ChatRef)> = chats
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| Some(c.id.as_str()) != current && !c.title.trim().is_empty())
+        .filter_map(|(i, c)| {
+            let score = if q.is_empty() { 0 } else { fuzzy(&c.title.to_lowercase(), &q)? };
+            Some((score + i as i64 + if c.cwd.is_empty() || c.cwd == here { 0 } else { 10_000 }, c))
+        })
+        .collect();
+    picked.sort_by_key(|(s, _)| *s);
+    picked
+        .into_iter()
+        .take(if q.is_empty() { 3 } else { 5 })
+        .map(|(_, c)| Choice { kind: Kind::Chat, label: c.title.clone(), detail: c.when.clone(), insert: c.id.clone() })
         .collect()
+}
+
+/// A Claude Code session's transcript from its own log
+/// (~/.claude/projects/<folder>/<id>.jsonl), as Markdown.
+pub fn claude_transcript(id: &str) -> Option<String> {
+    let projects = PathBuf::from(std::env::var_os("HOME")?).join(".claude").join("projects");
+    let file = std::fs::read_dir(projects).ok()?.flatten().map(|d| d.path().join(format!("{id}.jsonl"))).find(|p| p.is_file())?;
+    let mut out = String::new();
+    for line in std::fs::read_to_string(file).ok()?.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let who = match v["type"].as_str() {
+            Some("user") => "You",
+            Some("assistant") => "Agent",
+            _ => continue,
+        };
+        let content = &v["message"]["content"];
+        let text = match content {
+            Value::String(t) => t.clone(),
+            Value::Array(parts) => parts.iter().filter_map(|p| (p["type"] == "text").then(|| p["text"].as_str().unwrap_or_default().to_string())).collect::<Vec<_>>().join("\n"),
+            _ => String::new(),
+        };
+        if !text.trim().is_empty() {
+            out.push_str(&format!("## {who}\n\n{}\n\n", text.trim()));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn ago(t: std::time::SystemTime) -> String {
+    let s = t.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", s / 60),
+        3600..=86_399 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86_400),
+    }
 }
 
 /// Gap-penalty score for `q` as a subsequence of `s`, or None.
@@ -250,7 +418,7 @@ pub fn fuzzy(s: &str, q: &str) -> Option<i64> {
     Some(score)
 }
 
-/// Project files for `@` mentions, relative to the workspace. Skips hidden
+/// Project files and folders (ending in `/`) for `@` mentions, relative to the workspace. Skips hidden
 /// folders and the usual build and dependency directories.
 pub fn list_files(root: &Path) -> Vec<String> {
     const SKIP: &[&str] = &["node_modules", "target", "dist", "build", "out", "vendor", "__pycache__", "venv", "Pods", "DerivedData"];
@@ -267,6 +435,7 @@ pub fn list_files(root: &Path) -> Vec<String> {
             }
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() {
+                out.push(format!("{}/", relative(root, &e.path())));
                 stack.push(e.path());
             } else if ft.is_file() {
                 out.push(relative(root, &e.path()));
@@ -310,16 +479,19 @@ mod tests {
     #[test]
     fn tokens() {
         assert!(matches!(token_at("/rev", 4), Some((Trigger::Slash, r)) if r == (0..4)));
-        assert!(token_at("hi /rev", 7).is_none());
+        assert!(matches!(token_at("hi /rev", 7), Some((Trigger::Slash, r)) if r == (3..7)));
+        assert!(token_at("see /usr/bin", 12).is_none());
         assert!(matches!(token_at("look at @src/ma now", 15), Some((Trigger::File, r)) if r == (8..15)));
         assert!(token_at("plain words", 5).is_none());
     }
 
     #[test]
     fn file_ranking() {
-        let files = vec!["src/main.rs".to_string(), "docs/maintenance.md".to_string(), "src/md.rs".to_string()];
+        let files = vec!["src/".to_string(), "src/main.rs".to_string(), "docs/maintenance.md".to_string(), "src/md.rs".to_string()];
         let c = file_choices(&files, "main");
-        assert_eq!(c[0].insert, "@src/main.rs ");
+        assert_eq!(c[0].insert, "src/main.rs");
+        let d = file_choices(&files, "src");
+        assert!(d.iter().any(|c| c.kind == Kind::Folder && c.insert == "src"));
         assert_eq!(file_choices(&files, "smd")[0].label, "md.rs");
     }
 

@@ -49,6 +49,12 @@ fn tint(c: u32) -> Rgba {
     gpui::rgb(f(c >> 16 & 0xff) << 16 | f(c >> 8 & 0xff) << 8 | f(c & 0xff))
 }
 
+/// The glyph and colour for a file name, for drawing it yourself.
+pub fn glyph(name: &str) -> (char, Rgba) {
+    let (g, c) = lookup(name);
+    (char::from_u32(g).unwrap_or(' '), tint(c))
+}
+
 pub fn icon(name: &str) -> gpui::Div {
     let (glyph, color) = lookup(name);
     div()

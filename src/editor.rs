@@ -90,6 +90,11 @@ impl Editor {
         if self.reversed { self.sel.start } else { self.sel.end }
     }
 
+    /// The selection as (start, end) byte offsets.
+    pub fn selection_range(&self) -> (usize, usize) {
+        (self.sel.start, self.sel.end)
+    }
+
     pub fn selected_text(&self) -> Option<&str> {
         (!self.sel.is_empty()).then(|| &self.text[self.sel.clone()])
     }
@@ -310,6 +315,17 @@ impl Editor {
         self.splice(range, new);
     }
 
+    /// Replace the whole text and selection as one undoable step (a code command).
+    pub fn apply(&mut self, text: String, sel: Range<usize>) {
+        self.snapshot(EditKind::Other);
+        self.last_kind = None;
+        self.text = text;
+        self.sel = sel.start.min(self.text.len())..sel.end.min(self.text.len());
+        self.reversed = false;
+        self.marked = None;
+        self.goal_x = None;
+    }
+
     pub fn backspace(&mut self, unit: Unit) {
         if self.sel.is_empty() {
             let c = self.cursor();
@@ -493,6 +509,24 @@ pub trait EditorHost: EntityInputHandler {
     fn input_focus(&self) -> FocusHandle;
 }
 
+/// What sits in place of a chip's first character (the `@`).
+#[derive(Clone)]
+pub enum ChipIcon {
+    /// A character in some font, such as a file-type glyph in `seti`.
+    Glyph { ch: char, font: SharedString, color: Hsla },
+    Svg { path: SharedString, color: Hsla },
+}
+
+/// A span of the text drawn as a pill: a mention or a command.
+#[derive(Clone)]
+pub struct Chip {
+    pub range: std::ops::Range<usize>,
+    /// Replaces the first character when set.
+    pub icon: Option<ChipIcon>,
+    pub bg: Hsla,
+    pub text: Hsla,
+}
+
 pub struct PromptElement<V: EditorHost> {
     pub view: Entity<V>,
     /// Which of the host's editors this element shows.
@@ -506,6 +540,8 @@ pub struct PromptElement<V: EditorHost> {
     pub caret: Hsla,
     pub selection: Hsla,
     pub placeholder_color: Hsla,
+    /// Spans to draw as inline chips. Ranges must not overlap.
+    pub chips: Vec<Chip>,
 }
 
 pub struct Prepaint {
@@ -568,6 +604,34 @@ impl<V: EditorHost> gpui::Element for PromptElement<V> {
             .into_iter()
             .filter(|r| r.len > 0)
             .collect(),
+            None if !editor.text.is_empty() && !self.chips.is_empty() => {
+                let mut runs = Vec::new();
+                let mut pos = 0;
+                let mut chips: Vec<&Chip> = self.chips.iter().filter(|c| c.range.end <= text.len() && c.range.start < c.range.end).collect();
+                chips.sort_by_key(|c| c.range.start);
+                for c in chips {
+                    if c.range.start < pos || !text.is_char_boundary(c.range.start) || !text.is_char_boundary(c.range.end) {
+                        continue;
+                    }
+                    if c.range.start > pos {
+                        runs.push(TextRun { len: c.range.start - pos, ..base.clone() });
+                    }
+                    let mut start = c.range.start;
+                    if c.icon.is_some() {
+                        let first = text[start..].chars().next().map_or(1, char::len_utf8);
+                        runs.push(TextRun { len: first, color: gpui::transparent_black(), ..base.clone() });
+                        start += first;
+                    }
+                    if c.range.end > start {
+                        runs.push(TextRun { len: c.range.end - start, color: c.text, ..base.clone() });
+                    }
+                    pos = c.range.end;
+                }
+                if text.len() > pos {
+                    runs.push(TextRun { len: text.len() - pos, ..base.clone() });
+                }
+                runs
+            }
             None => vec![base],
         };
         let font_size = style.font_size.to_pixels(window.rem_size());
@@ -611,6 +675,27 @@ impl<V: EditorHost> gpui::Element for PromptElement<V> {
         };
         let lh = state.line_height;
         let mut quads = Vec::new();
+        if !editor.text.is_empty() {
+            for c in &self.chips {
+                if c.range.end > editor.text.len() {
+                    continue;
+                }
+                let a = layout.position_for(c.range.start);
+                let b = layout.position_for(c.range.end);
+                let (pad, top, h) = (px(3.), lh * 0.12, lh * 0.76);
+                let mut push = |x0: Pixels, x1: Pixels, y: Pixels| {
+                    quads.push(
+                        fill(Bounds::new(bounds.origin + point(x0 - pad, y + top), size(x1 - x0 + pad * 2., h)), c.bg).corner_radii(px(5.)),
+                    );
+                };
+                if a.y == b.y {
+                    push(a.x, b.x, a.y);
+                } else {
+                    push(a.x, bounds.size.width, a.y);
+                    push(px(0.), b.x, b.y);
+                }
+            }
+        }
         let sel = editor.sel.clone();
         if editor.text.is_empty() || sel.is_empty() {
             if self.caret_on {
@@ -653,7 +738,8 @@ impl<V: EditorHost> gpui::Element for PromptElement<V> {
             window.handle_input(&focus, ElementInputHandler::new(bounds, self.view.clone()), cx);
         }
         let editor = (self.pick)(self.view.read(cx));
-        let caret = if editor.sel.is_empty() || editor.is_empty() {
+        // The caret, when drawn, is the last quad; chip backgrounds come first.
+        let caret = if self.caret_on && (editor.sel.is_empty() || editor.is_empty()) {
             quads.pop()
         } else {
             None
@@ -666,15 +752,44 @@ impl<V: EditorHost> gpui::Element for PromptElement<V> {
         for (_, top, line) in &state.lines {
             let _ = line.paint(bounds.origin + point(indent, *top), state.line_height, gpui::TextAlign::Left, None, window, cx);
         }
-        if let Some(c) = caret {
-            window.paint_quad(c);
-        }
         let layout = Layout {
             lines: std::mem::take(&mut state.lines),
             origin: bounds.origin,
             line_height: state.line_height,
             height: state.height,
         };
+        // Chip icons sit over the hidden first character.
+        if !(self.pick)(self.view.read(cx)).is_empty() {
+            let lh = state.line_height;
+            let font_size = window.text_style().font_size.to_pixels(window.rem_size());
+            for c in &self.chips {
+                let Some(icon) = &c.icon else { continue };
+                let a = layout.position_for(c.range.start);
+                let b = layout.position_for((c.range.start + 1).min(c.range.end));
+                let slot = if b.y == a.y { b.x - a.x } else { font_size };
+                let side = font_size * 0.95;
+                let x = a.x + (slot - side) / 2.;
+                match icon {
+                    ChipIcon::Glyph { ch, font, color } => {
+                        let mut f = window.text_style().font();
+                        f.family = font.clone();
+                        let run = TextRun { len: ch.len_utf8(), font: f, color: *color, background_color: None, underline: None, strikethrough: None };
+                        let shaped = window.text_system().shape_line(ch.to_string().into(), font_size * 1.1, &[run], None);
+                        let gx = a.x + (slot - shaped.width) / 2.;
+                        let _ = shaped.paint(bounds.origin + point(gx, a.y), lh, window, cx);
+                    }
+                    ChipIcon::Svg { path, color } => {
+                        let side = side * 0.85;
+                        let r = Bounds::new(bounds.origin + point(a.x + (slot - side) / 2., a.y + (lh - side) / 2.), size(side, side));
+                        let _ = window.paint_svg(r, path.clone(), gpui::TransformationMatrix::unit(), *color, cx);
+                        let _ = x;
+                    }
+                }
+            }
+        }
+        if let Some(c) = caret {
+            window.paint_quad(c);
+        }
         let pick_mut = self.pick_mut;
         self.view.update(cx, |v, _| pick_mut(v).layout = Some(layout));
     }
@@ -695,6 +810,8 @@ pub struct CodeElement<V: EditorHost> {
     pub number_active: Hsla,
     /// Byte ranges and their colours; the rest uses the text style's colour.
     pub colors: Vec<(Range<usize>, Hsla)>,
+    /// Background marks (find matches), as byte ranges and colours.
+    pub marks: Vec<(Range<usize>, Hsla)>,
     pub gutter: Pixels,
     /// The scroll container this element sits in, to keep the caret in view.
     pub scroll: ScrollHandle,
@@ -850,6 +967,16 @@ impl<V: EditorHost> gpui::Element for CodeElement<V> {
             let y = bounds.origin.y + *top;
             if on_line && self.takes_input && sel.is_empty() {
                 window.paint_quad(fill(Bounds::new(point(bounds.origin.x, y), size(bounds.size.width, lh)), self.line_bg));
+            }
+            // Find matches on this line.
+            for (m, color) in self.marks.iter().filter(|(m, _)| m.start <= end && m.end >= *start && !m.is_empty()) {
+                let a = m.start.max(*start) - start;
+                let b = m.end.min(end) - start;
+                let xa = line.position_for_index(a, lh).map(|p| p.x).unwrap_or_default();
+                let xb = line.position_for_index(b, lh).map(|p| p.x).unwrap_or_default();
+                if xb > xa {
+                    window.paint_quad(fill(Bounds::new(point(text_origin.x + xa, y), size(xb - xa, lh)), *color));
+                }
             }
             // Selection on this line.
             if !sel.is_empty() && sel.start <= end && sel.end >= *start {

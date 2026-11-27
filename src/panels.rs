@@ -43,6 +43,7 @@ enum Act {
     Session { id: String, cwd: String },
     EditMcp,
     Browser,
+    Shortcuts,
     Changes,
     Files,
 }
@@ -112,6 +113,7 @@ impl Gx {
         cmd("Open folder…", "⌘O", Act::Open);
         cmd("Conversation history", "⇧⌘H", Act::History);
         cmd(if self.browser.open { "Close browser" } else { "Open browser" }, "⇧⌘B", Act::Browser);
+        cmd("Keyboard shortcuts…", "", Act::Shortcuts);
         cmd("Changes", "⇧⌘G", Act::Changes);
         cmd("Files", "⇧⌘O", Act::Files);
         if !self.turns.is_empty() {
@@ -132,8 +134,8 @@ impl Gx {
             "",
             Act::Notify(!self.notify),
         );
-        for agent in Agent::ALL {
-            if agent != self.agent {
+        for agent in Agent::all() {
+            if agent.id() != self.agent.id() {
                 cmd(&format!("Switch to {}", agent.label()), "", Act::Agent(agent));
             }
         }
@@ -207,6 +209,7 @@ impl Gx {
             Act::Settings => self.open_settings(),
             Act::EditMcp => self.edit_mcp(),
             Act::Browser => self.toggle_browser(),
+            Act::Shortcuts => self.open_shortcuts(),
             Act::Changes => self.open_workbench(crate::workbench::Tab::Changes, cx),
             Act::Files => self.open_workbench(crate::workbench::Tab::Files, cx),
             Act::Appearance(a) => self.set_appearance(a, cx),
@@ -229,6 +232,7 @@ impl Gx {
             caret: rgb(ACCENT).into(),
             selection: rgba(0x4a6cf733).into(),
             placeholder_color: rgb(0xc4c4c9).into(),
+            chips: Vec::new(),
             pick: |g: &Gx| &g.query,
             pick_mut: |g: &mut Gx| &mut g.query,
             takes_input: true,
@@ -336,10 +340,11 @@ impl Gx {
                 cx.notify();
             })));
         let mut agents = div().flex().gap_1();
-        for a in Agent::ALL {
-            agents = agents.child(segment(ElementId::Name(format!("agent-{}", a.id()).into()), a.label(), a == self.agent).on_click(
+        for a in Agent::all() {
+            let selected = a.id() == self.agent.id();
+            agents = agents.child(segment(ElementId::Name(format!("agent-{}", a.id()).into()), a.label(), selected).on_click(
                 cx.listener(move |this, _, _, cx| {
-                    this.set_agent(a);
+                    this.set_agent(a.clone());
                     cx.notify();
                 }),
             ));
@@ -366,12 +371,15 @@ impl Gx {
         let card = div()
             .id("settings")
             .w(px(460.))
+            // Never taller than the window: the rest scrolls.
+            .max_h(gpui::px((self.window_size.1 - 140. * self.zoom - 24.).max(200.)))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1()
             .p(px(20.))
             .rounded_xl()
-            .bg(rgba(0xffffffee))
+            .bg(rgb(0xffffff))
             .border_1()
             .border_color(rgba(0x00000012))
             .shadow_lg()
@@ -387,6 +395,20 @@ impl Gx {
             .child(line().child(label("Notify when done")).child(notify))
             .child(line().child(label("Agent")).child(agents))
             .child(line().child(label("Folder")).child(folder))
+            .child(
+                line().child(label("Keyboard shortcuts")).child(
+                    div()
+                        .id("settings-shortcuts")
+                        .text_color(rgb(BODY))
+                        .hover(|s| s.text_color(rgb(INK)))
+                        .cursor_pointer()
+                        .child("Customize…")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_shortcuts();
+                            cx.notify();
+                        })),
+                ),
+            )
             .child(line().child(label("Context used")).child(div().text_color(rgb(BODY)).child(context)))
             .child(self.render_mcp_settings(cx))
             .child(
@@ -690,7 +712,7 @@ impl Gx {
         .detach();
     }
 
-    fn to_markdown(&self, title: &str) -> String {
+    pub(crate) fn to_markdown(&self, title: &str) -> String {
         let mut out = format!("# {title}\n\n");
         for t in &self.turns {
             out.push_str("## You\n\n");
@@ -738,7 +760,7 @@ impl Gx {
     /// A card over the window, dimming what's behind. In a split window it
     /// still sits in the middle of the window (it acts on this pane), drawn
     /// above every pane rather than clipped to this one.
-    fn overlay(&self, card: AnyElement, top: f32) -> AnyElement {
+    pub(crate) fn overlay(&self, card: AnyElement, top: f32) -> AnyElement {
         let (x, y) = (f32::from(self.pane.origin.x), f32::from(self.pane.origin.y));
         let (w, h) = self.window_size;
         let scrim = div()
@@ -801,6 +823,7 @@ pub fn menus() -> Vec<Menu> {
             name: "gx".into(),
             items: vec![
                 MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action("Keyboard Shortcuts…", OpenShortcuts),
                 MenuItem::separator(),
                 MenuItem::action("Quit gx", Quit),
             ],
@@ -809,6 +832,7 @@ pub fn menus() -> Vec<Menu> {
             name: "File".into(),
             items: vec![
                 MenuItem::action("New Conversation", NewConversation),
+                MenuItem::action("New Window", NewWindow),
                 MenuItem::action("Open Folder…", OpenFolder),
                 MenuItem::separator(),
                 MenuItem::action("Export Conversation…", ExportConversation),
@@ -833,7 +857,16 @@ pub fn menus() -> Vec<Menu> {
             items: vec![
                 MenuItem::action("Search…", TogglePalette),
                 MenuItem::action("Conversation History", ToggleHistory),
+                MenuItem::action("Changes", ToggleChanges),
+                MenuItem::action("Files", ToggleFiles),
+                MenuItem::action("Terminal", ToggleTerminal),
                 MenuItem::action("Browser", ToggleBrowser),
+                MenuItem::action("Run", RunApp),
+                MenuItem::separator(),
+                MenuItem::action("Split Right", SplitRight),
+                MenuItem::action("Split Down", SplitDown),
+                MenuItem::action("Maximize Pane", TogglePaneZoom),
+                MenuItem::action("Close Pane", ClosePane),
                 MenuItem::separator(),
                 MenuItem::action("Bigger Text", ZoomIn),
                 MenuItem::action("Smaller Text", ZoomOut),
