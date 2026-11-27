@@ -1,6 +1,6 @@
 # Extending gx
 
-gx gives agents new abilities through **MCP servers**: small programs that offer the agent tools. A server you add to gx is handed to whichever agent you use (fx, OpenCode, …), so you write a tool once and every agent can use it.
+gx gives agents new abilities through **MCP servers**: small programs that offer the agent tools. A server you add to gx is handed to whichever agent you use (fx, OpenCode, Claude Code, Codex, or [one you add](agents.md)), so you write a tool once and every agent can use it.
 
 The built-in browser works the same way: gx runs its own MCP server, and that's how an agent opens pages, reads them and clicks around in the browser panel.
 
@@ -96,6 +96,7 @@ Both files use the `mcpServers` format Claude Desktop, Cursor and Claude Code us
 | --- | --- | --- | --- |
 | fx | Yes | Yes | No |
 | OpenCode | Yes | Yes | No |
+| Claude Code, Codex, others | Yes | Whatever the agent reports | Whatever the agent reports |
 
 gx reads this from each agent when it starts. A server the current agent can't use is marked in red in settings and isn't passed to it.
 
@@ -144,14 +145,19 @@ gx's own server, `gx-browser`, lets the agent use the browser panel. You watch i
 | `browser_open` | Opens a URL (or `example.com`, `localhost:3000`) and waits for it to load |
 | `browser_read` | Returns the page's URL, title and visible text |
 | `browser_find` | Lists links, buttons, fields and other clickable things, each with a `[ref]` number, role, name and state. Covers shadow DOM and same-site frames, and groups controls inside an open dialog. `query` filters by name; `only_new` lists only what appeared since the last call (a menu that just opened) |
-| `browser_click` | Clicks an element by `ref` with the full pointer and mouse event sequence, then waits for any page load it started. Fails if the element is disabled or covered, unless `force: true` |
-| `browser_type` | Types into a field or rich-text editor by `ref`, or picks a `<select>` option by its text; `submit: true` presses Enter |
+| `browser_click` | Clicks an element by `ref` with a real mouse click, then waits for any page load it started. Fails if the element is disabled or covered, unless `force: true` |
+| `browser_type` | Types into a field or rich-text editor by `ref` with real key presses, or picks a `<select>` option by its text; `submit: true` presses Enter. Says so if the field ends up showing something else |
+| `browser_press` | Presses a key such as `Enter`, `Escape`, `ArrowDown` or `Shift+Tab`, optionally after focusing a `ref` |
 | `browser_navigate` | `back`, `forward` or `reload` |
 | `browser_eval` | Runs a JavaScript expression in the page and returns the result |
 
 It's a good model for your own servers: a few small tools, short text results, and refs that let the agent point at things.
 
 A ref keeps naming the same element for as long as it stays on the page, so the agent doesn't need to list the page again before every action. Ref numbers are never reused, even after a navigation, so a ref from an old page fails with a clear error instead of hitting something else. If a framework re-renders an element, a ref still finds it when exactly one control has the same role and name.
+
+Clicks and key presses are real macOS events sent to the web view, so the page sees them as coming from a person (`isTrusted`), the same as yours. They don't take keyboard focus away from gx, and macOS smart quotes, dashes and text replacement are paused while the agent types, so text arrives exactly as written. If a real click doesn't reach the element, gx clicks it with script events instead and says so.
+
+To try the tools by hand while working on gx, start it with `GX_PRINT_BROWSER_MCP=1`; it prints the server's address and token to the terminal.
 
 How it's wired: gx serves MCP over HTTP on `127.0.0.1`, on a random port. It answers only requests that carry a token gx creates at startup and gives to the agent, so other programs on your Mac can't drive your browser.
 
