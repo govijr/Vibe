@@ -1,0 +1,63 @@
+name: Desktop builds
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop
+      - name: Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake pkg-config libfontconfig1-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libasound2-dev libglib2.0-dev libssl-dev libzstd-dev dpkg-dev fonts-dejavu-core
+      - name: Windows SDK and installer tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $fxc) { throw "Windows SDK shader compiler was not found" }
+          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed" }
+          }
+      - name: Test
+        run: cargo test --locked -- --test-threads=1
+      - name: Prepare isolated Chromium
+        run: python packaging/ci_browser.py
+      - name: Browser integration tests
+        run: cargo test --locked -- --ignored --test-threads=1
+      - name: Build and package
+        run: python packaging/package.py
+      - name: Upload native packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: gx-${{ matrix.os }}
+          path: |
+            target/packages/*.tar.gz
+            target/packages/*.dmg
+            target/packages/*.zip
+            target/packages/*.deb
+            target/packages/*-setup.exe
+            target/packages/SHA256SUMS-*.txt
+          if-no-files-found: error
