@@ -19,7 +19,11 @@ for s in 16 32 128 256 512; do
   sips -z $s $s packaging/icon-1024.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
   sips -z $((s * 2)) $((s * 2)) packaging/icon-1024.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
 done
-iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/gx.icns"
+ICON="$APP/Contents/Resources/gx.icns"
+if ! iconutil -c icns "$ICONSET" -o "$ICON"; then
+  # Keep packaging if iconutil rejects the iconset on this machine.
+  sips -s format icns -z 1024 1024 "$ICONSET/icon_512x512@2x.png" --out "$ICON" >/dev/null
+fi
 
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 cat > "$APP/Contents/Info.plist" <<PLIST
