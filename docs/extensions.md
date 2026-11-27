@@ -138,7 +138,14 @@ Then add the server to gx, start a new conversation, and ask the agent to use th
 
 ## The built-in browser tools
 
-gx's own server, `gx-browser`, lets the agent use the browser panel. You watch it happen as the agent works. It's on by default and can be turned off in **Settings → Tools**.
+gx's own server, `gx-browser`, lets the agent use the browser panel, terminal drawer and Run button. It advertises two tools to keep the agent's context small.
+
+- `gx_search_tools` takes a task description or tool name and returns up to three matching tool schemas.
+- `gx_use_tool` invokes a discovered tool by its exact `name` and `arguments`.
+
+For example, search with `{"query":"browser click"}`, then invoke with `{"name":"browser_click","arguments":{"ref":7}}`. The browser capabilities below are available through discovery. Direct calls to existing tool names continue to work.
+
+Browser access is on by default and can be turned off immediately in **Settings → Tools**. **Take over** cancels pending browser calls and pauses further agent input. Clicking the page or address bar also takes control. Choose **Resume agent** when you finish.
 
 | Tool | What it does |
 | --- | --- |
@@ -153,13 +160,17 @@ gx's own server, `gx-browser`, lets the agent use the browser panel. You watch i
 
 It's a good model for your own servers: a few small tools, short text results, and refs that let the agent point at things.
 
-A ref keeps naming the same element for as long as it stays on the page, so the agent doesn't need to list the page again before every action. Ref numbers are never reused, even after a navigation, so a ref from an old page fails with a clear error instead of hitting something else. If a framework re-renders an element, a ref still finds it when exactly one control has the same role and name.
+A ref keeps naming the same element for as long as it stays on the page, so the agent doesn't need to list the page again before every action. Ref numbers are never reused, even after a navigation, so a ref from an old page fails with a clear error instead of hitting something else. If a framework replaces an element, its old ref fails and the agent must call `browser_find` again.
 
-Clicks and key presses are real macOS events sent to the web view, so the page sees them as coming from a person (`isTrusted`), the same as yours. They don't take keyboard focus away from gx, and macOS smart quotes, dashes and text replacement are paused while the agent types, so text arrives exactly as written. If a real click doesn't reach the element, gx clicks it with script events instead and says so.
+The panel streams a Chromium page over CDP. Clicks and key presses are trusted Chromium input events. Browser calls execute in order so typing, clicking and navigation cannot race with another agent call. A fallback to script input is reported in the result.
+
+Each conversation uses an isolated browser context. Popups stay in separate tabs and retain their browser-defined relationship to the opener. JavaScript alerts, confirmations and prompts appear in the panel for the user to answer.
+
+Use **Browser: sign in** in the command palette to sign in directly while agent access is paused. Sign-ins are shared by tabs in that conversation and end when the conversation's browser context closes. Starting or loading another conversation closes the old context and rotates its MCP credential.
 
 To try the tools by hand while working on gx, start it with `GX_PRINT_BROWSER_MCP=1`; it prints the server's address and token to the terminal.
 
-How it's wired: gx serves MCP over HTTP on `127.0.0.1`, on a random port. It answers only requests that carry a token gx creates at startup and gives to the agent, so other programs on your Mac can't drive your browser.
+gx serves MCP over HTTP on `127.0.0.1`, on a random port, with a credential scoped to the conversation. Browser-origin requests are rejected, and access is checked when a call is admitted. Disabling browser access or taking control cancels queued and active browser calls.
 
 ## Example: iOS Simulator
 
