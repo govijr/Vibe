@@ -1,0 +1,138 @@
+@import 'tailwindcss';
+
+/* Tailwind theme for the gx site. Everything else is utilities in the components;
+   this file only holds the design tokens, keyframes and a few element defaults. */
+
+@theme {
+  --font-sans: 'Geist Variable', -apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  --font-mono: 'Geist Mono Variable', ui-monospace, Menlo, monospace;
+  --breakpoint-wide: 56.25rem; /* 900px */
+}
+
+/* Site colours switch with [data-theme]; the pretend gx window sets its own --g-* inline. */
+@theme inline {
+  --color-paper: var(--paper);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-faint: var(--faint);
+  --color-rule: var(--rule);
+  --color-well: var(--well);
+  --color-accent: var(--accent);
+
+  --color-g-bg: var(--g-bg);
+  --color-g-fg: var(--g-fg);
+  --color-g-accent: var(--g-accent);
+  --color-g-body: var(--g-body);
+  --color-g-muted: var(--g-muted);
+  --color-g-faint: var(--g-faint);
+  --color-g-line: var(--g-line);
+  --color-g-hover: var(--g-hover);
+  --color-g-panel: var(--g-panel);
+  --color-g-menu: var(--g-menu);
+  --color-g-add: #2d9a4e;
+  --color-g-del: #d0453a;
+  --color-g-mod: #d9a23a;
+}
+
+@layer base {
+  :root {
+    --paper: #10120f;
+    --ink: #ececea;
+    --muted: #737b6f;
+    --faint: #4a5047;
+    --rule: #262a24;
+    --well: #171a16;
+    --accent: #f0915f;
+    --mark-filter: invert(1);
+    --mark-blend: screen;
+    --grad: linear-gradient(180deg, #c3a6ff 0%, #d9a3d6 22%, #f39a76 48%, #e9814f 62%, #b07a2c 82%, #6b6a1c 100%);
+    --grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0.5 0 0 0 0 0.5 0 0 0 0 0.5 0 0 0 1.4 -0.2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+    color-scheme: dark;
+  }
+  :root[data-theme='light'] {
+    --paper: #f3f2ec;
+    --ink: #161814;
+    --muted: #6c7468;
+    --faint: #a9ada3;
+    --rule: #dddcd3;
+    --well: #e9e8e0;
+    --accent: #d0602c;
+    --mark-filter: none;
+    --mark-blend: multiply;
+    color-scheme: light;
+  }
+
+  html {
+    @apply scroll-smooth bg-paper motion-reduce:scroll-auto;
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    @apply bg-paper font-sans text-[17px] leading-[1.4] font-[330] tracking-[-0.01em] text-ink antialiased transition-colors duration-250 sm:text-[19px];
+  }
+  /* Tailwind's preflight gives buttons the default cursor; this page wants the hand. */
+  button:not(:disabled),
+  [role='button']:not(:disabled) {
+    cursor: pointer;
+  }
+  ::selection {
+    @apply bg-accent text-paper;
+  }
+
+  /* Links, code and keys inside running prose (the page copy is plain JSX text). */
+  a {
+    @apply underline decoration-faint decoration-1 underline-offset-3 transition-colors hover:decoration-ink;
+  }
+  code,
+  kbd {
+    @apply font-mono text-[0.8em] font-normal tracking-normal;
+  }
+  code {
+    @apply rounded-[5px] border border-rule bg-well px-[5px] py-px;
+  }
+  kbd {
+    @apply rounded-[5px] border border-b-2 border-rule px-[5px];
+  }
+}
+
+@keyframes g-fade {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+}
+@keyframes g-slide {
+  from {
+    opacity: 0;
+    transform: translateX(10px);
+  }
+}
+@keyframes g-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes g-pulse {
+  50% {
+    opacity: 0.4;
+  }
+}
+@keyframes g-ping {
+  from {
+    opacity: 1;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.08);
+  }
+}
+@keyframes pulse-soft {
+  50% {
+    opacity: 0.15;
+  }
+}
+@keyframes pop {
+  from {
+    transform: scale(0.6);
+  }
+}
