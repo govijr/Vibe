@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "gx-site",
+  "name": "gx",
   "main": "worker/index.ts",
   "compatibility_date": "2026-11-01",
   // dist/ is git-ignored, so build it before every deploy or dev run. This is

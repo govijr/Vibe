@@ -21,7 +21,7 @@ const COL = 'mx-auto max-w-[672px] px-4'
 const H2 = 'mb-[18px] font-normal text-muted'
 
 // The words the hero cycles through. The last one stays put as the punchline.
-const WORDS = ['editing code.', 'running terminals.', 'reviewing changes.', 'directing agents.', 'testing in a browser.', 'iOS and Android.', 'everything you build.']
+const WORDS = ['editing code.', 'running terminals.', 'reviewing changes.', 'directing agents.', 'testing in a browser.', 'iOS and Android.', 'servers over SSH.', 'everything you build.']
 
 function wordClass(n: number, i: number) {
   if (n === i) return 'text-accent opacity-100'
@@ -105,11 +105,15 @@ const BUILDING: { title: string; body: React.ReactNode }[] = [
     body: 'Run your app on a device next to your code, and let the agent check its work with screenshots.',
   },
   {
+    title: 'Remote over SSH.',
+    body: 'Work on any machine you can reach over SSH as if it were local. Save profiles, and your Tailscale devices show up on their own.',
+  },
+  {
     title: 'Extensions.',
     body: (
       <>
-        Every extension is an MCP server, and every agent gets its tools. Install one from the catalog, paste in a config you already have, or ask the agent to{' '}
-        <a href={`${REPO}/blob/master/docs/extensions.md`}>build you a new one</a> in minutes.
+        Make gx your own, like you would VS Code. Install extensions from the catalog, write your own in a few lines, or ask the agent to{' '}
+        <a href={`${REPO}/blob/master/docs/extensions.md`}>build one for you</a>. Every extension works with every agent.
       </>
     ),
   },
@@ -224,9 +228,9 @@ export default function App() {
             Building software means a dozen windows: an editor, a few terminals, a git client, a browser, a simulator or two, and now an agent that needs to reach all of them.
           </p>
           <p>
-            gx puts them in one quiet window. Write code, run it, review the changes and try it in a browser or on a phone, with your agent working right alongside you.
+            gx puts them in one quiet window. Write code, run it, review the changes and try it in a browser or on a phone, on your laptop or a server over SSH, with your agent working right alongside you.
           </p>
-          <p>It doesn’t ship a model: bring the agent you already use. Everything runs on your machine, with no account.</p>
+          <p>It doesn’t ship a model: bring the agent you already use. No account, and nothing passes through our servers.</p>
         </section>
 
         <section className="mt-20">
@@ -248,7 +252,7 @@ export default function App() {
           <p>
             It’s early: things will change, and some will break. We’re inviting people from the waitlist in small groups so we can listen properly.
           </p>
-          <p>No account needed. Your code stays on your machine and goes only to the agent you pick.</p>
+          <p>No account needed. Your code stays on your own machines and goes only to the agent you pick.</p>
         </section>
       </div>
 
