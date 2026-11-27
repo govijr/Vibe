@@ -55,13 +55,50 @@ pub struct Browser {
     queued: Vec<Call>,
     /// Tool calls waiting for the page to finish loading.
     load_waiters: Vec<(mpsc::Sender<Result<String, String>>, Instant)>,
-    /// Clicks and submits whose script has run; they wait a moment for any
-    /// page load they set off, so the agent's next read sees the new page.
-    settle_in: Arc<Mutex<Vec<(mpsc::Sender<Result<String, String>>, String)>>>,
+    /// Clicks, submits and key presses that are done; they wait a moment for
+    /// any page load they set off, so the agent's next read sees the new page.
     settling: Vec<Settling>,
     /// The next unused browser_find ref. Pages count on from here, so a ref
     /// from an earlier page never names an element on this one.
     next_ref: Arc<AtomicU64>,
+    /// Clicks, typing and key presses under way; see `Job`.
+    jobs: Vec<Job>,
+    next_job: u64,
+    /// Page script answers for jobs, by job id; filled from wry's callbacks.
+    answers: Arc<Mutex<Vec<(u64, String)>>>,
+    /// Until then, the page taking focus is the agent's doing, not the
+    /// user's, so gx keeps the keyboard.
+    agent_input_until: Option<Instant>,
+    /// macOS text substitutions switched off while the agent types.
+    text_switches: Option<TextSwitches>,
+}
+
+#[cfg(target_os = "macos")]
+type TextSwitches = crate::native_input::Substitutions;
+#[cfg(not(target_os = "macos"))]
+struct TextSwitches;
+
+/// A click, typing or key press. Each takes turns between page script (to
+/// find the element and check the result) and real AppKit input (so the page
+/// sees trusted events), so it runs as a small state machine `service` steps.
+struct Job {
+    id: u64,
+    kind: JobKind,
+    args: serde_json::Value,
+    reply: Reply,
+    /// 0: aiming or focusing; 1: input sent, checking it landed.
+    stage: u8,
+    /// Waiting for a page script's answer (None) or until this moment.
+    wait: Option<Instant>,
+    desc: String,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum JobKind {
+    Click,
+    Type,
+    Press,
 }
 
 struct Settling {
@@ -97,6 +134,8 @@ impl Browser {
                 }
                 Event::Title(t) => self.title = t,
                 Event::NewWindow(url) => self.go(&url),
+                // Focus the agent's input moved doesn't take the keyboard from the user.
+                Event::Focused if self.agent_input_until.is_some_and(|t| Instant::now() < t) => {}
                 Event::Focused => {
                     self.page_focused = true;
                     self.editing_address = false;
@@ -131,14 +170,7 @@ impl Browser {
             let _ = reply.send(Ok(format!("Still loading {url}; call browser_read in a moment")));
             false
         });
-        for (reply, text) in self.settle_in.lock().unwrap().drain(..) {
-            self.settling.push(Settling {
-                reply,
-                text,
-                earliest: now + Duration::from_millis(700),
-                latest: now + Duration::from_secs(15),
-            });
-        }
+        self.step_jobs(now);
         let (loading, url) = (self.loading, self.url.clone());
         self.settling.retain(|s| {
             let done = (now >= s.earliest && !loading) || now >= s.latest;
@@ -182,6 +214,25 @@ impl Browser {
                     self.load_waiters.push((reply, now + Duration::from_secs(20)));
                     changed = true;
                 }
+                "browser_click" | "browser_type" | "browser_press" => {
+                    let kind = match tool.as_str() {
+                        "browser_click" => JobKind::Click,
+                        "browser_type" => JobKind::Type,
+                        _ => JobKind::Press,
+                    };
+                    self.next_job += 1;
+                    let job = Job {
+                        id: self.next_job,
+                        kind,
+                        args: if args.is_object() { args } else { serde_json::Value::Object(Default::default()) },
+                        reply,
+                        stage: 0,
+                        wait: None,
+                        desc: String::new(),
+                        deadline: now + Duration::from_secs(30),
+                    };
+                    self.start_job(job, now);
+                }
                 "browser_navigate" => {
                     match args["action"].as_str() {
                         Some("back") => self.back(),
@@ -197,16 +248,17 @@ impl Browser {
                 _ => {
                     let mut args = args;
                     let finds = tool == "browser_find";
-                    if finds {
-                        args["base"] = self.next_ref.load(Ordering::Relaxed).max(1).into();
+                    // Every page script learns the next free ref, so a page
+                    // the agent never listed still knows older refs are stale.
+                    if !args.is_object() {
+                        args = serde_json::Value::Object(Default::default());
                     }
+                    args["base"] = self.next_ref.load(Ordering::Relaxed).max(1).into();
                     let (Some(js), Some(w)) = (browser_mcp::script(&tool, &args), &self.webview) else {
                         let _ = reply.send(Err(format!("Unknown tool {tool}")));
                         continue;
                     };
                     let sent: Reply = reply.clone();
-                    let settles = tool == "browser_click" || (tool == "browser_type" && args["submit"].as_bool() == Some(true));
-                    let settle_in = self.settle_in.clone();
                     let next_ref = self.next_ref.clone();
                     let ran = w.evaluate_script_with_callback(&js, move |raw| {
                         let text = if finds {
@@ -218,13 +270,7 @@ impl Browser {
                         } else {
                             browser_mcp::decode(&raw)
                         };
-                        if text.starts_with("Error:") {
-                            let _ = sent.send(Err(text));
-                        } else if settles {
-                            settle_in.lock().unwrap().push((sent.clone(), text));
-                        } else {
-                            let _ = sent.send(Ok(text));
-                        }
+                        let _ = sent.send(if text.starts_with("Error:") { Err(text) } else { Ok(text) });
                     });
                     if let Err(e) = ran {
                         let _ = reply.send(Err(format!("Couldn't run in the page: {e}")));
@@ -233,6 +279,191 @@ impl Browser {
             }
         }
         changed
+    }
+
+    /// Run a page tool for a job; its answer comes back through `answers`.
+    fn ask(&self, id: u64, page_tool: &str, args: &serde_json::Value) -> Result<(), String> {
+        let w = self.webview.as_ref().ok_or("The browser isn't ready")?;
+        let mut args = args.clone();
+        args["base"] = self.next_ref.load(Ordering::Relaxed).max(1).into();
+        let answers = self.answers.clone();
+        w.evaluate_script_with_callback(&browser_mcp::page_script(page_tool, &args), move |raw| {
+            answers.lock().unwrap().push((id, raw));
+        })
+        .map_err(|e| format!("Couldn't run in the page: {e}"))
+    }
+
+    fn start_job(&mut self, mut job: Job, now: Instant) {
+        let first = match job.kind {
+            JobKind::Click => Some("aim"),
+            JobKind::Type => Some("focus"),
+            JobKind::Press if job.args.get("ref").is_some_and(|r| !r.is_null()) => {
+                job.args["keep"] = true.into();
+                Some("focus")
+            }
+            JobKind::Press => None,
+        };
+        match first {
+            Some(tool) => match self.ask(job.id, tool, &job.args) {
+                Ok(()) => self.jobs.push(job),
+                Err(e) => {
+                    let _ = job.reply.send(Err(e));
+                }
+            },
+            None => self.advance(job, None, now),
+        }
+    }
+
+    /// Feed jobs their script answers and wake the ones whose wait is over.
+    fn step_jobs(&mut self, now: Instant) {
+        let answers: Vec<(u64, String)> = self.answers.lock().unwrap().drain(..).collect();
+        for (id, raw) in answers {
+            if let Some(i) = self.jobs.iter().position(|j| j.id == id && j.wait.is_none()) {
+                let job = self.jobs.remove(i);
+                self.advance(job, Some(raw), now);
+            }
+        }
+        let mut i = 0;
+        while i < self.jobs.len() {
+            let j = &self.jobs[i];
+            if now >= j.deadline {
+                let job = self.jobs.remove(i);
+                let _ = job.reply.send(Err("The page didn't answer in time".into()));
+            } else if j.wait.is_some_and(|t| now >= t) {
+                let job = self.jobs.remove(i);
+                self.advance(job, None, now);
+            } else {
+                i += 1;
+            }
+        }
+        // Typing is checked: smart quotes and the rest can come back.
+        if !self.jobs.iter().any(|j| j.kind == JobKind::Type && j.stage == 1) {
+            if let (Some(saved), Some(w)) = (self.text_switches.take(), &self.webview) {
+                restore_switches(w, saved);
+            }
+        }
+    }
+
+    /// Move a job on, given a page script's answer or (None) the end of its wait.
+    fn advance(&mut self, mut job: Job, answer: Option<String>, now: Instant) {
+        use serde_json::Value;
+        let answer = answer.map(|raw| match serde_json::from_str::<Value>(&raw) {
+            Ok(v) => v,
+            Err(_) => Value::String(raw),
+        });
+        if let Some(Value::String(s)) = &answer {
+            if s.starts_with("Error:") {
+                let _ = job.reply.send(Err(s.clone()));
+                return;
+            }
+        }
+        let a = answer.clone().unwrap_or(Value::Null);
+        let reply = job.reply.clone();
+        match (job.kind, job.stage, answer.is_some()) {
+            // The element is checked and in view: click it for real.
+            (JobKind::Click, 0, _) => {
+                let (Some(x), Some(y)) = (a["x"].as_f64(), a["y"].as_f64()) else {
+                    let _ = reply.send(Err("The page changed before the click. Call browser_find again.".into()));
+                    return;
+                };
+                job.desc = a["desc"].as_str().unwrap_or("element").to_string();
+                if !a["offscreen"].as_bool().unwrap_or(false) {
+                    self.agent_input(now);
+                    let _ = self.native(|v| native_click(v, x, y));
+                }
+                // Either way, `verify` tells whether it landed and clicks by script if not.
+                job.stage = 1;
+                job.wait = Some(now + Duration::from_millis(150));
+                self.jobs.push(job);
+            }
+            (JobKind::Click, 1, false) => self.ask_next(job, "verify"),
+            (JobKind::Click, 1, true) => {
+                let mut text = format!("Clicked {}", job.desc);
+                if a.as_str() == Some("fallback") {
+                    text.push_str(" (the page didn't take a real click, so gx sent script events instead)");
+                }
+                self.settle(reply, text, now);
+            }
+            // The field has focus and is empty: type for real.
+            (JobKind::Type, 0, _) => {
+                if let Some(done) = a["done"].as_str() {
+                    let _ = reply.send(Ok(done.to_string()));
+                    return;
+                }
+                job.desc = a["desc"].as_str().unwrap_or("the field").to_string();
+                let text = job.args["text"].as_str().unwrap_or_default().to_string();
+                self.agent_input(now);
+                if self.text_switches.is_none() {
+                    self.text_switches = self.webview.as_ref().map(suspend_switches);
+                }
+                let _ = self.native(|v| native_type(v, &text));
+                job.stage = 1;
+                job.wait = Some(now + Duration::from_millis(250 + 4 * text.chars().count().min(500) as u64));
+                self.jobs.push(job);
+            }
+            (JobKind::Type, 1, false) => self.ask_next(job, "typed"),
+            (JobKind::Type, 1, true) => {
+                let mut text = format!("Typed into {}", job.desc);
+                match a.as_str() {
+                    Some("ok") | None => {}
+                    Some("fallback") => text.push_str(" (real key presses didn't reach it, so gx set the text by script)"),
+                    Some(note) => text = format!("{text}. {note}"),
+                }
+                if job.args["submit"].as_bool() == Some(true) {
+                    self.agent_input(now);
+                    if self.native(|v| native_press(v, "Enter")).is_err() {
+                        let _ = self.ask(0, "enter", &job.args);
+                    }
+                    self.settle(reply, format!("{text} and pressed Enter"), now);
+                } else {
+                    let _ = reply.send(Ok(text));
+                }
+            }
+            (JobKind::Press, _, _) => {
+                let key = job.args["key"].as_str().unwrap_or_default().to_string();
+                self.agent_input(now);
+                match self.native(|v| native_press(v, &key)) {
+                    Ok(()) => {
+                        let at = a["desc"].as_str().map(|d| format!(" in {d}")).unwrap_or_default();
+                        self.settle(reply, format!("Pressed {key}{at}"), now);
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            _ => {
+                let _ = reply.send(Err("Lost track of this action; try again".into()));
+            }
+        }
+    }
+
+    fn ask_next(&mut self, mut job: Job, page_tool: &str) {
+        job.wait = None;
+        match self.ask(job.id, page_tool, &job.args) {
+            Ok(()) => self.jobs.push(job),
+            Err(e) => {
+                let _ = job.reply.send(Err(e));
+            }
+        }
+    }
+
+    /// Answer after a moment, once any page load the action set off is done.
+    fn settle(&mut self, reply: Reply, text: String, now: Instant) {
+        self.settling.push(Settling {
+            reply,
+            text,
+            earliest: now + Duration::from_millis(700),
+            latest: now + Duration::from_secs(15),
+        });
+    }
+
+    fn agent_input(&mut self, now: Instant) {
+        self.agent_input_until = Some(now + Duration::from_millis(1500));
+    }
+
+    fn native(&self, f: impl FnOnce(&WebView) -> Result<(), String>) -> Result<(), String> {
+        f(self.webview.as_ref().ok_or("The browser isn't ready")?)
     }
 
     fn set_url(&mut self, url: String) {
@@ -382,6 +613,56 @@ impl Browser {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn native_click(w: &WebView, x: f64, y: f64) -> Result<(), String> {
+    crate::native_input::click(&crate::native_input::view_of(w), x, y)
+}
+
+#[cfg(target_os = "macos")]
+fn native_type(w: &WebView, text: &str) -> Result<(), String> {
+    crate::native_input::type_text(&crate::native_input::view_of(w), text)
+}
+
+#[cfg(target_os = "macos")]
+fn suspend_switches(w: &WebView) -> TextSwitches {
+    crate::native_input::suspend_substitutions(&crate::native_input::view_of(w))
+}
+
+#[cfg(target_os = "macos")]
+fn restore_switches(w: &WebView, saved: TextSwitches) {
+    crate::native_input::restore_substitutions(&crate::native_input::view_of(w), saved)
+}
+
+#[cfg(target_os = "macos")]
+fn native_press(w: &WebView, key: &str) -> Result<(), String> {
+    crate::native_input::press(&crate::native_input::view_of(w), key)
+}
+
+// Elsewhere there's no real input yet: clicks and typing fall back to
+// script events, and browser_press says it can't.
+#[cfg(not(target_os = "macos"))]
+fn native_click(_: &WebView, _: f64, _: f64) -> Result<(), String> {
+    Err("Real input isn't available here".into())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn native_type(_: &WebView, _: &str) -> Result<(), String> {
+    Err("Real input isn't available here".into())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn suspend_switches(_: &WebView) -> TextSwitches {
+    TextSwitches
+}
+
+#[cfg(not(target_os = "macos"))]
+fn restore_switches(_: &WebView, _: TextSwitches) {}
+
+#[cfg(not(target_os = "macos"))]
+fn native_press(_: &WebView, _: &str) -> Result<(), String> {
+    Err("Pressing keys isn't available here".into())
+}
+
 /// "example.com" → https, "localhost:3000" → http, anything with spaces or
 /// no dot → a web search.
 pub fn normalize(input: &str) -> String {
@@ -496,8 +777,7 @@ impl Gx {
                 cx.listener(|this, _, window, cx| {
                     window.focus(&this.focus);
                     this.browser.release_focus();
-                    this.bench.editing_message = false;
-                    this.bench.editing_code = false;
+                    this.bench.blur();
                     if !this.browser.editing_address {
                         this.browser.editing_address = true;
                         this.browser.address.select_all();
@@ -572,7 +852,7 @@ impl Gx {
             .border_l_1()
             .border_color(rgba(0x00000012))
             .bg(rgb(0xffffff))
-            .pt(px(30.))
+            .pt(px(38.))
             .child(toolbar)
             .child(content)
             .into_any_element()

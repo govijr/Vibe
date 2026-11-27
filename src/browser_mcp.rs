@@ -51,6 +51,10 @@ impl Server {
                 });
             }
         });
+        // For driving gx's browser by hand while working on these tools.
+        if std::env::var_os("GX_PRINT_BROWSER_MCP").is_some() {
+            eprintln!("gx-browser MCP: http://127.0.0.1:{port}/mcp token {token}");
+        }
         Ok(Server { port, token, inbox })
     }
 
@@ -176,6 +180,8 @@ pub fn handle(msg: &Value, inbox: &Mutex<VecDeque<Call>>) -> Option<Value> {
                 with those refs. A ref stays valid while its element is on the page, so you don't \
                 need browser_find before every action; after navigating, call it again. After a click \
                 opens a menu or dialog, browser_find with only_new=true lists just what appeared. \
+                Clicks and typing are real input; use browser_press for keys like Escape, Tab or \
+                ArrowDown (menus, autocompletes). \
                 The terminal_* tools use the terminal drawer under the conversation, which the user \
                 also types in. Use terminal_run for commands the user should see (builds, tests, dev \
                 servers): each runs in its own tab and its output comes back. When the user asks about \
@@ -240,7 +246,7 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "browser_click",
-            "description": "Click an element by the ref number browser_find gave it, then wait for any page load it starts. Fails if the element is disabled or covered by something else (say a popup); close that first.",
+            "description": "Click an element by the ref number browser_find gave it, with a real mouse click, then wait for any page load it starts. Fails if the element is disabled or covered by something else (say a popup); close that first.",
             "inputSchema": obj(
                 json!({
                     "ref": {"type": "integer"},
@@ -251,10 +257,21 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "browser_type",
-            "description": "Type into a form field or text editor by ref, replacing what's there; for a dropdown (<select>), picks the option with this text. Set submit to press Enter afterwards.",
+            "description": "Type into a form field or text editor by ref with real key presses, replacing what's there; for a dropdown (<select>), picks the option with this text. Set submit to press Enter afterwards. Says so if the field ends up showing something else (input masks, length limits).",
             "inputSchema": obj(
                 json!({"ref": {"type": "integer"}, "text": {"type": "string"}, "submit": {"type": "boolean"}}),
                 &["ref", "text"],
+            ),
+        }),
+        json!({
+            "name": "browser_press",
+            "description": "Press a key as a real key press: Enter, Escape, Tab, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space or a single character, with optional modifiers like Shift+Tab or Meta+a. With a ref, focuses that element first; otherwise the key goes to whatever has focus. Use it for menus, autocompletes and keyboard shortcuts.",
+            "inputSchema": obj(
+                json!({
+                    "key": {"type": "string", "description": "e.g. Enter, Escape, ArrowDown, Shift+Tab"},
+                    "ref": {"type": "integer", "description": "Element to focus first (optional)"}
+                }),
+                &["key"],
             ),
         }),
         json!({
@@ -331,18 +348,22 @@ pub fn tools() -> Vec<Value> {
 /// The page-side code for the browser tools; see the file's header.
 const PAGE_JS: &str = include_str!("browser_tools.js");
 
-/// The script for a tool that runs in the page. Arguments travel as JSON,
-/// never spliced into code.
+/// The script for a read-only tool that runs in the page: read, find, eval.
+/// Clicks, typing and key presses go through `page_script` step by step.
 pub fn script(tool: &str, args: &Value) -> Option<String> {
     let name = match tool {
         "browser_read" => "read",
         "browser_find" => "find",
-        "browser_click" => "click",
-        "browser_type" => "type",
         "browser_eval" => "eval",
         _ => return None,
     };
-    Some(format!("(function(tool,args){{{PAGE_JS}\nreturn run(tool,args);}})(\"{name}\",{args})"))
+    Some(page_script(name, args))
+}
+
+/// Run one of browser_tools.js's tools. Arguments travel as JSON, never
+/// spliced into code.
+pub fn page_script(name: &str, args: &Value) -> String {
+    format!("(function(tool,args){{{PAGE_JS}\nreturn run(tool,args);}})({},{args})", Value::from(name))
 }
 
 /// browser_find answers {text, next}: the listing, and the next free ref
@@ -375,14 +396,14 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
         assert!(handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), &inbox).is_none());
         let list = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), &inbox).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
         let bad = handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "nope"}}), &inbox).unwrap();
         assert!(bad["error"].is_object());
     }
 
     #[test]
     fn scripts_take_args_as_json() {
-        let s = script("browser_type", &json!({"ref": 2, "text": "a'); alert(1); ('"})).unwrap();
+        let s = page_script("type", &json!({"ref": 2, "text": "a'); alert(1); ('"}));
         assert!(s.ends_with(r#"("type",{"ref":2,"text":"a'); alert(1); ('"})"#));
         assert_eq!(find_result(r#"{"text":"[7] button \"Go\"","next":8}"#), ("[7] button \"Go\"".to_string(), Some(8)));
         assert_eq!(find_result("\"Error: x\""), ("Error: x".to_string(), None));

@@ -190,7 +190,10 @@ function register(el, role, name) {
 
 function describe(el) {
   const role = roleOf(el) || el.localName;
-  return role + ' "' + cut(nameOf(el), 60) + '"';
+  const name = cut(nameOf(el), 60);
+  if (name) return role + ' "' + name + '"';
+  const hint = hintOf(el);
+  return hint ? role + ' (' + hint + ')' : role;
 }
 
 /** The element behind a ref; if it was re-rendered, the one control with the same role and name. */
@@ -205,6 +208,7 @@ function resolve(raw) {
   const same = collect().found.filter((c) => c.role === e.role && nameOf(c.el) === e.name);
   if (same.length === 1) {
     R.ids.set(same[0].el, ref);
+    R.seen.add(same[0].el);
     e.ref = new WeakRef(same[0].el);
     return same[0].el;
   }
@@ -215,6 +219,85 @@ function resolve(raw) {
 function within(n, el) {
   for (; n; n = n.parentNode || n.host) if (n === el) return true;
   return false;
+}
+
+/** The element for a ref, checked and scrolled into view, ready to click. */
+function actionable(ref, force) {
+  const el = resolve(ref);
+  if (disabled(el)) throw describe(el) + ' is disabled';
+  el.scrollIntoView({ block: 'center', inline: 'center' });
+  if (!force) {
+    const { local } = centre(el);
+    const root = el.getRootNode();
+    const hit = (root.elementFromPoint ? root : el.ownerDocument).elementFromPoint(local.x, local.y);
+    const ok = !hit || within(hit, el) || within(el, hit) || (el.labels && [...el.labels].some((l) => within(hit, l)));
+    if (!ok) throw describe(el) + ' is covered by ' + describe(hit) + '. Close or dismiss that first, or pass force: true.';
+  }
+  return el;
+}
+
+/**
+ * Where to click: near the element's left middle (long links wrap), in its
+ * own frame's coordinates and in the top page's, which is what gx needs.
+ */
+function centre(el) {
+  const r = el.getBoundingClientRect();
+  const local = { x: r.left + Math.min(r.width / 2, 20), y: r.top + r.height / 2 };
+  const top = { ...local };
+  let w = el.ownerDocument.defaultView;
+  for (; w && w.frameElement; w = w.parent) {
+    const f = w.frameElement;
+    const fr = f.getBoundingClientRect();
+    top.x += fr.left + f.clientLeft;
+    top.y += fr.top + f.clientTop;
+  }
+  const offscreen = top.x < 0 || top.y < 0 || top.x > window.innerWidth || top.y > window.innerHeight;
+  return { local, top, offscreen };
+}
+
+/** Watch for real pointer events reaching `el`, so `verify` can tell if gx's click landed. */
+function arm(el) {
+  R.probe = { el, hit: false };
+  const doc = el.ownerDocument;
+  R.armed = R.armed || new WeakSet();
+  if (R.armed.has(doc)) return;
+  R.armed.add(doc);
+  const note = (e) => {
+    const p = R.probe;
+    if (p && e.isTrusted && within(e.composedPath()[0] || e.target, p.el)) p.hit = true;
+  };
+  for (const type of ['pointerdown', 'mousedown', 'click']) doc.addEventListener(type, note, true);
+}
+
+/** A click made of script events, for when real input can't reach the page. */
+function scriptClick(el, x, y) {
+  const win = el.ownerDocument.defaultView;
+  const at = { bubbles: true, cancelable: true, composed: true, view: win, clientX: x, clientY: y, button: 0 };
+  const ptr = { ...at, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+  const P = win.PointerEvent || win.MouseEvent;
+  el.dispatchEvent(new P('pointerover', ptr));
+  el.dispatchEvent(new win.MouseEvent('mouseover', at));
+  const down = el.dispatchEvent(new P('pointerdown', { ...ptr, buttons: 1 }));
+  if (down && el.dispatchEvent(new win.MouseEvent('mousedown', { ...at, buttons: 1, detail: 1 })) && el.focus) {
+    el.focus({ preventScroll: true });
+  }
+  el.dispatchEvent(new P('pointerup', ptr));
+  el.dispatchEvent(new win.MouseEvent('mouseup', { ...at, detail: 1 }));
+  el.dispatchEvent(new win.MouseEvent('click', { ...at, detail: 1 }));
+}
+
+function fire(el) {
+  el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+}
+
+/** Set a field's value through the native setter, so frameworks like React see it. */
+function setValue(el, text) {
+  const win = el.ownerDocument.defaultView;
+  const proto = el.localName === 'textarea' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+  const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+  if (desc && desc.set) desc.set.call(el, text); else el.value = text;
+  fire(el);
 }
 
 const tools = {
@@ -266,84 +349,127 @@ const tools = {
     return { text, next: R.next };
   },
 
+  // Clicking happens in two steps. `aim` checks the element, scrolls it into
+  // view and returns where it is; gx then clicks there with real (trusted)
+  // mouse events, and `verify` checks the element got them, falling back to
+  // script events if it didn't. `click` is the script-only path.
+  aim(args) {
+    const el = actionable(args.ref, args.force);
+    const p = centre(el);
+    arm(el);
+    return { x: p.top.x, y: p.top.y, offscreen: p.offscreen, desc: describe(el) };
+  },
+
+  verify() {
+    const p = R.probe;
+    R.probe = null;
+    // No probe: the page changed (a navigation), so the click went through.
+    if (!p || p.hit || !p.el.isConnected) return 'ok';
+    const c = centre(p.el).local;
+    scriptClick(p.el, c.x, c.y);
+    return 'fallback';
+  },
+
   click(args) {
-    const el = resolve(args.ref);
-    if (disabled(el)) throw describe(el) + ' is disabled';
-    el.scrollIntoView({ block: 'center', inline: 'center' });
-    const r = el.getBoundingClientRect();
-    const x = r.left + Math.min(r.width / 2, 20), y = r.top + r.height / 2;
-    const root = el.getRootNode();
-    const hit = (root.elementFromPoint ? root : el.ownerDocument).elementFromPoint(x, y);
-    const ok = !hit || within(hit, el) || within(el, hit) || (el.labels && [...el.labels].some((l) => within(hit, l)));
-    if (!ok && !args.force) {
-      throw describe(el) + ' is covered by ' + describe(hit) + '. Close or dismiss that first, or pass force: true.';
-    }
-    const win = el.ownerDocument.defaultView;
-    const at = { bubbles: true, cancelable: true, composed: true, view: win, clientX: x, clientY: y, button: 0 };
-    const ptr = { ...at, pointerId: 1, pointerType: 'mouse', isPrimary: true };
-    const P = win.PointerEvent || win.MouseEvent;
-    el.dispatchEvent(new P('pointerover', ptr));
-    el.dispatchEvent(new win.MouseEvent('mouseover', at));
-    const down = el.dispatchEvent(new P('pointerdown', { ...ptr, buttons: 1 }));
-    if (down && el.dispatchEvent(new win.MouseEvent('mousedown', { ...at, buttons: 1, detail: 1 })) && el.focus) {
-      el.focus({ preventScroll: true });
-    }
-    el.dispatchEvent(new P('pointerup', ptr));
-    el.dispatchEvent(new win.MouseEvent('mouseup', { ...at, detail: 1 }));
-    el.dispatchEvent(new win.MouseEvent('click', { ...at, detail: 1 }));
+    const el = actionable(args.ref, args.force);
+    const c = centre(el).local;
+    scriptClick(el, c.x, c.y);
     return 'Clicked ' + describe(el);
   },
 
-  type(args) {
+  // Typing: `focus` readies the field (a <select> is picked right here), gx
+  // types with real key events, and `typed` checks that the text arrived.
+  focus(args) {
     const el = resolve(args.ref);
     if (disabled(el)) throw describe(el) + ' is disabled';
     const text = String(args.text ?? '');
-    el.scrollIntoView({ block: 'center' });
-    el.focus();
-    const fire = () => {
-      el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-    };
     if (el.localName === 'select') {
       const want = text.toLowerCase();
       const opts = [...el.options];
       const o = opts.find((o) => clean(o.text).toLowerCase() === want || o.value.toLowerCase() === want)
         || opts.find((o) => clean(o.text).toLowerCase().includes(want));
       if (!o) throw 'no option "' + text + '"; options are: ' + opts.map((o) => '"' + clean(o.text) + '"').join(', ');
+      el.focus();
       o.selected = true;
-      fire();
-      return 'Picked "' + clean(o.text) + '" in ' + describe(el);
+      fire(el);
+      return { done: 'Picked "' + clean(o.text) + '" in ' + describe(el) };
     }
     if (el.localName === 'input' && ['checkbox', 'radio'].includes((el.type || '').toLowerCase())) {
       throw describe(el) + ' is a ' + el.type + '; use browser_click to toggle it';
     }
-    if (el.isContentEditable) {
-      // Rich editors only notice text that arrives through editing commands.
-      const sel = el.ownerDocument.getSelection();
-      const range = el.ownerDocument.createRange();
+    const t = (el.type || '').toLowerCase();
+    const textual = el.isContentEditable || el.localName === 'textarea'
+      || (el.localName === 'input' && !['button', 'submit', 'reset', 'image', 'file', 'range', 'color', 'hidden'].includes(t));
+    if (!textual && !args.keep) throw describe(el) + " doesn't take text" + (t === 'file' ? '; file uploads aren\'t supported yet' : '; type into a text field or editor');
+    el.scrollIntoView({ block: 'center' });
+    el.focus();
+    if (args.keep) {
+      // browser_press: focus only, leave what's there alone.
+    } else if (el.isContentEditable) {
+      // Select what's there so the typed text replaces it.
+      const doc = el.ownerDocument;
+      const range = doc.createRange();
       range.selectNodeContents(el);
-      sel.removeAllRanges();
-      sel.addRange(range);
-      if (!el.ownerDocument.execCommand('insertText', false, text)) {
-        el.textContent = text;
-        fire();
+      doc.getSelection().removeAllRanges();
+      doc.getSelection().addRange(range);
+    } else if ('value' in el && el.value) {
+      // Select what's there so the typed text replaces it; fields without a
+      // selection (email, number) are cleared instead.
+      let selected = false;
+      try {
+        el.select();
+        selected = el.selectionStart === 0 && el.selectionEnd === el.value.length;
+      } catch (_) {}
+      if (!selected) setValue(el, '');
+    }
+    return { desc: describe(el) };
+  },
+
+  typed(args) {
+    const el = resolve(args.ref);
+    const want = String(args.text ?? '');
+    const got = el.isContentEditable ? el.innerText.replace(/\n$/, '') : String(el.value ?? '');
+    if (got === want) return 'ok';
+    if (want && !got.trim()) {
+      // Nothing arrived: put the text in from script instead.
+      if (el.isContentEditable) {
+        const doc = el.ownerDocument;
+        const range = doc.createRange();
+        range.selectNodeContents(el);
+        doc.getSelection().removeAllRanges();
+        doc.getSelection().addRange(range);
+        if (!doc.execCommand('insertText', false, want)) { el.textContent = want; fire(el); }
+      } else {
+        setValue(el, want);
       }
+      return 'fallback';
+    }
+    // Input masks, max lengths and autocompletes can change what was typed.
+    return 'The field now shows "' + cut(el.type === 'password' ? '•••' : got, 200) + '"';
+  },
+
+  /** Script-only Enter, for when real key events can't be sent. */
+  enter(args) {
+    const el = resolve(args.ref);
+    const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
+    const go = el.dispatchEvent(new KeyboardEvent('keydown', opts));
+    el.dispatchEvent(new KeyboardEvent('keypress', opts));
+    el.dispatchEvent(new KeyboardEvent('keyup', opts));
+    if (go && el.form) el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit();
+    return 'ok';
+  },
+
+  /** Script-only typing, for when real key events can't be sent. */
+  type(args) {
+    const r = tools.focus(args);
+    if (r.done) return r.done;
+    const el = resolve(args.ref);
+    if (el.isContentEditable) {
+      if (!el.ownerDocument.execCommand('insertText', false, String(args.text ?? ''))) { el.textContent = args.text; fire(el); }
     } else {
-      // Go through the native setter so frameworks like React see the change.
-      const win = el.ownerDocument.defaultView;
-      const proto = el.localName === 'textarea' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
-      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-      if (desc && desc.set) desc.set.call(el, text); else el.value = text;
-      fire();
+      setValue(el, String(args.text ?? ''));
     }
-    if (args.submit) {
-      const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
-      const go = el.dispatchEvent(new KeyboardEvent('keydown', opts));
-      el.dispatchEvent(new KeyboardEvent('keypress', opts));
-      el.dispatchEvent(new KeyboardEvent('keyup', opts));
-      if (go && el.form) el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit();
-    }
-    return 'Typed into ' + describe(el) + (args.submit ? ' and submitted' : '');
+    return 'Typed into ' + describe(el);
   },
 
   eval(args) {
