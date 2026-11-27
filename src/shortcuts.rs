@@ -51,7 +51,7 @@ impl Gx {
             self.shortcut_note = Some(format!("{} has no shortcut now", c.label));
             self.set_keys(id, Some(Vec::new()), cx);
         } else if !keymap::recordable(ks) {
-            self.shortcut_note = Some("Use ⌘, ⌃ or ⌥ with a key (or an F-key), so it doesn't get in the way of typing".into());
+            self.shortcut_note = Some(if cfg!(target_os = "macos") { "Use ⌘, ⌃ or ⌥ with a key (or an F-key), so it doesn't get in the way of typing" } else { "Use Ctrl or Alt with a key (or an F-key), so it doesn't get in the way of typing" }.into());
         } else {
             let keys = ks.unparse();
             let clash = keymap::conflicts(&keymap::load(), c, &keys);
@@ -234,7 +234,7 @@ fn chip(active: bool) -> gpui::Div {
         .border_1()
         .border_color(if active { rgb(ACCENT) } else { rgba(0x00000014) })
         .bg(rgb(0xf7f7f8))
-        .font_family("Menlo")
+        .font_family(crate::platform::MONO_FONT)
         .text_size(px(11.))
         .text_color(rgb(BODY))
 }

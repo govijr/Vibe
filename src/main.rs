@@ -1,8 +1,9 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod acp;
 mod browser;
 mod browser_mcp;
-#[cfg(target_os = "macos")]
-mod native_input;
+mod cdp;
 mod code_keys;
 mod compose;
 mod editor;
@@ -11,6 +12,7 @@ mod mcp;
 mod keymap;
 mod md;
 mod panels;
+mod platform;
 mod shortcuts;
 mod run;
 mod shell;
@@ -282,6 +284,8 @@ struct Gx {
     files: Option<Vec<String>>,
     /// Saved conversations for `@` mentions, read when the menu opens.
     chats: Vec<compose::ChatRef>,
+    /// Skills on disk for the `/` menu, read when it opens.
+    skills: Vec<compose::Command>,
     /// Files, folders and chats picked from the `@` menu, shown as chips in
     /// the prompt. Each is a token in the text, like `@theme.rs`.
     mentions: Vec<Mention>,
@@ -409,6 +413,7 @@ impl Gx {
             commands: Vec::new(),
             files: None,
             chats: Vec::new(),
+            skills: Vec::new(),
             mentions: Vec::new(),
             completion: None,
             completion_scroll: ScrollHandle::new(),
@@ -490,6 +495,7 @@ impl Gx {
     // ---------- fx connection ----------
 
     fn connect(&mut self) {
+        self.reset_browser_session();
         self.acp = None;
         self.pending.clear();
         if !self.workspace.is_dir() || self.workspace == PathBuf::from("/") {
@@ -708,6 +714,7 @@ impl Gx {
     }
 
     fn new_session(&mut self) {
+        self.reset_browser_session();
         let servers = self.session_mcp_servers();
         self.request(
             "session/new",
@@ -748,6 +755,7 @@ impl Gx {
         self.active = 0;
         self.quote = None;
         self.replaying = true;
+        self.reset_browser_session();
         self.last_user_msg = None;
         self.session_id = Some(id.clone());
         if !cwd.is_empty() {
@@ -855,6 +863,8 @@ impl Gx {
     }
 
     fn cancel(&mut self) {
+        if let Some(server) = &self.browser_mcp { server.cancel_browser_calls(); }
+        self.browser.cancel_calls("The agent turn was stopped");
         if let (Some(acp), Some(session)) = (self.acp.as_mut(), self.session_id.clone()) {
             if self.turns.last().is_some_and(|t| t.running) {
                 acp.notify("session/cancel", json!({"sessionId": session}));
@@ -991,6 +1001,12 @@ impl Gx {
             }
         }
         if let Some(calls) = self.browser_mcp.as_ref().map(browser_mcp::Server::take_calls).filter(|c| !c.is_empty()) {
+            let calls = calls.into_iter().filter(|call| {
+                if call.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = call.reply.send(Err("This tool call was cancelled".into()));
+                    false
+                } else { true }
+            });
             let (run_calls, calls): (Vec<_>, Vec<_>) = calls.into_iter().partition(|c| c.tool.starts_with("run_"));
             for call in run_calls {
                 self.handle_run_call(call);
@@ -1006,6 +1022,7 @@ impl Gx {
             }
         }
         let mut redraw = changed | self.browser.drain() | self.browser.service();
+        browser::deliver_copied(self, cx);
         let blink = (self.caret_since.elapsed().as_millis() / 530) % 2 == 0;
         if blink != self.caret_on {
             self.caret_on = blink;
@@ -1417,6 +1434,8 @@ impl Gx {
                             name: c["name"].as_str()?.to_string(),
                             description: c["description"].as_str().unwrap_or_default().to_string(),
                             hint: c["input"]["hint"].as_str().map(str::to_string),
+                            kind: Kind::Command,
+                            path: None,
                         })
                     })
                     .collect();
@@ -1513,6 +1532,8 @@ impl Gx {
     fn ed(&mut self) -> &mut Editor {
         if self.palette.is_some() {
             &mut self.query
+        } else if self.browser.has_prompt_dialog() {
+            self.browser.dialog_prompt_mut()
         } else if self.settings && self.picker.editing_hex {
             &mut self.picker.hex
         } else if self.browser.editing_address {
@@ -1530,7 +1551,7 @@ impl Gx {
 
     /// Whether typing goes to a one-line field in a side panel rather than the prompt.
     fn side_input(&self) -> bool {
-        self.browser.editing_address || self.bench.editing_message || self.bench.editing_code || self.bench.field_ref().is_some() || (self.settings && self.picker.editing_hex)
+        self.browser.has_prompt_dialog() || self.browser.editing_address || self.bench.editing_message || self.bench.editing_code || self.bench.field_ref().is_some() || (self.settings && self.picker.editing_hex)
     }
 
     /// Show `/command` or `@file` suggestions for the token under the cursor.
@@ -1544,7 +1565,16 @@ impl Gx {
         let query = query.as_str();
         let fresh = !self.completion.as_ref().is_some_and(|c| c.trigger == trigger && c.range.start == range.start);
         let choices = match trigger {
-            Trigger::Slash => compose::slash_choices(&self.commands, query),
+            Trigger::Slash => {
+                if fresh {
+                    self.skills = compose::list_skills(&self.workspace);
+                }
+                // The agent's own commands win over a skill of the same name.
+                let mut all: Vec<compose::Command> = self.commands.iter().map(|c| compose::Command { kind: Kind::Command, path: None, ..c.clone() }).collect();
+                all.extend(self.skills.iter().filter(|s| !self.commands.iter().any(|c| c.name == s.name)).cloned());
+                all.extend(compose::app_actions());
+                compose::slash_choices(&all, query)
+            }
             Trigger::File => {
                 if self.files.is_none() && matches!(self.status, Status::Ready | Status::Starting) {
                     self.files = Some(compose::list_files(&self.workspace));
@@ -1571,7 +1601,7 @@ impl Gx {
 
     /// Put the chosen suggestion in place of the token. Returns false when
     /// there was nothing to accept.
-    fn accept_completion(&mut self, ix: Option<usize>) -> bool {
+    fn accept_completion(&mut self, ix: Option<usize>, cx: &mut Context<Self>) -> bool {
         let Some(c) = self.completion.take() else { return false };
         let Some(choice) = c.choices.get(ix.unwrap_or(c.selected)).cloned() else { return false };
         let range = c.range.start..c.range.end.min(self.editor.text.len());
@@ -1589,11 +1619,27 @@ impl Gx {
                 let end = self.editor.text.len();
                 self.editor.move_to(end);
             }
+            // A skill becomes a chip; its instructions go along when sent.
+            Kind::Skill => {
+                let name = choice.label.clone();
+                match std::fs::read_to_string(&choice.insert) {
+                    Ok(body) => {
+                        let text = format!("Instructions from {} (files it mentions are relative to that folder):\n\n{body}", choice.insert);
+                        self.insert_mention(range, &name, &name, Kind::Skill, name.trim_start_matches('/').to_string(), Some(text));
+                    }
+                    Err(e) => self.flash = Some(format!("Couldn't read that skill: {e}")),
+                }
+            }
+            // gx's own commands run now and leave the text as it was.
+            Kind::Action => {
+                self.remove_token(range);
+                self.run_app_command(&choice.insert, cx);
+            }
             // Files, folders and chats become chips in the text.
             Kind::File | Kind::Folder => {
                 let path = self.workspace.join(&choice.insert);
-                let name = choice.label.clone() + if choice.kind == Kind::Folder { "/" } else { "" };
-                let rel = choice.insert.clone() + if choice.kind == Kind::Folder { "/" } else { "" };
+                let name = format!("@{}{}", choice.label, if choice.kind == Kind::Folder { "/" } else { "" });
+                let rel = format!("@{}{}", choice.insert, if choice.kind == Kind::Folder { "/" } else { "" });
                 let target = path.to_string_lossy().into_owned();
                 self.insert_mention(range, &name, &rel, choice.kind, target, None);
             }
@@ -1607,7 +1653,7 @@ impl Gx {
                 if text.is_none() {
                     self.flash = Some("gx hasn't seen this chat's messages yet. Open it from history once to make them available.".into());
                 }
-                let name: String = chat.title.chars().take(40).collect::<String>().trim().replace(' ', "\u{a0}");
+                let name = format!("@{}", chat.title.chars().take(40).collect::<String>().trim().replace(' ', "\u{a0}"));
                 self.insert_mention(range, &name, &name, Kind::Chat, chat.title.clone(), text);
             }
         }
@@ -1615,6 +1661,31 @@ impl Gx {
         self.caret_since = Instant::now();
         self.caret_on = true;
         true
+    }
+
+    /// A `/` command gx handles itself.
+    fn run_app_command(&mut self, name: &str, cx: &mut Context<Self>) {
+        match name {
+            "new" => {
+                if self.busy() {
+                    self.flash = Some(self.wait_message());
+                } else {
+                    self.start_new_conversation();
+                }
+            }
+            "history" => self.toggle_sidebar(),
+            "changes" => self.open_workbench(workbench::Tab::Changes, cx),
+            "files" => self.open_workbench(workbench::Tab::Files, cx),
+            "terminal" => self.open_terminal(),
+            "browser" => {
+                if !self.browser.open {
+                    self.toggle_browser();
+                }
+            }
+            "export" => self.export(cx),
+            "settings" => self.open_settings(),
+            _ => {}
+        }
     }
 
     /// Delete a typed `@…` or `/…` token, and one of the spaces around it.
@@ -1628,14 +1699,15 @@ impl Gx {
         self.editor.insert("");
     }
 
-    /// Put a chip's token where the typed `@…` was. A second mention with
-    /// the same name uses its path, so tokens stay distinct.
+    /// Put a chip's token (`name`, like `@theme.rs`) where the typed `@…`
+    /// was. A second mention with the same name uses `path` instead, so
+    /// tokens stay distinct.
     fn insert_mention(&mut self, range: std::ops::Range<usize>, name: &str, path: &str, kind: Kind, target: String, text: Option<String>) {
         let existing = self.mentions.iter().find(|m| m.target == target).map(|m| m.token.clone());
         let token = existing.clone().unwrap_or_else(|| {
-            let short = format!("@{name}");
+            let short = name.to_string();
             if self.mentions.iter().any(|m| m.token == short) {
-                format!("@{path}")
+                path.to_string()
             } else {
                 short
             }
@@ -1660,6 +1732,10 @@ impl Gx {
                 let before_ok = start == 0 || text[..start].ends_with([' ', '\n']);
                 let after_ok = end == text.len() || text[end..].starts_with([' ', '\n']);
                 if !before_ok || !after_ok || out.iter().any(|c| c.range.start < end && start < c.range.end) {
+                    continue;
+                }
+                if m.kind == Kind::Skill {
+                    out.push(editor::Chip { range: start..end, icon: None, bg, text: rgb(ACCENT).into() });
                     continue;
                 }
                 let name = m.token.trim_start_matches('@');
@@ -1702,6 +1778,12 @@ impl Gx {
                 continue;
             }
             match m.kind {
+                Kind::Skill => {
+                    out = out.replace(m.token.as_str(), &format!("(use the \"{}\" skill)", m.target));
+                    if let Some(t) = m.text {
+                        extra.push(Attachment::Text { name: format!("Skill \"{}\"", m.target), text: t });
+                    }
+                }
                 Kind::Chat => {
                     out = out.replace(m.token.as_str(), &format!("the earlier chat \"{}\"", m.target));
                     if let Some(t) = m.text {
@@ -1817,7 +1899,7 @@ impl Gx {
                         self.editor.insert(" ");
                     }
                     let at = self.editor.cursor();
-                    self.insert_mention(at..at, &name, &rel, Kind::File, path.to_string_lossy().into_owned(), None);
+                    self.insert_mention(at..at, &format!("@{name}"), &format!("@{rel}"), Kind::File, path.to_string_lossy().into_owned(), None);
                 }
                 Some(a) => self.attachments.push(a),
                 None => {}
@@ -1838,7 +1920,7 @@ impl Gx {
         for entry in item.entries() {
             if let gpui::ClipboardEntry::Image(image) = entry {
                 let n = self.attachments.len() + 1;
-                let ext = image.format.mime_type().rsplit('/').next().unwrap_or("png").replace("svg+xml", "svg");
+                let ext = image.format.mime_type().rsplit(['/', '\\']).next().unwrap_or("png").replace("svg+xml", "svg");
                 self.attachments.push(Attachment::Image {
                     name: format!("Pasted image {n}.{ext}"),
                     image: std::sync::Arc::new(image.clone()),
@@ -2105,6 +2187,11 @@ impl Gx {
                 cx.notify();
                 return;
             }
+            if this.browser.has_dialog() {
+                this.browser.confirm_dialog();
+                cx.notify();
+                return;
+            }
             if this.browser.editing_address {
                 let text = this.browser.address.text.clone();
                 this.browser.go(&text);
@@ -2118,7 +2205,7 @@ impl Gx {
             if typed_out {
                 this.completion = None;
             }
-            if !this.accept_completion(None) {
+            if !this.accept_completion(None, cx) {
                 this.submit();
                 this.touch_caret();
             }
@@ -2129,7 +2216,7 @@ impl Gx {
                 this.code_indent();
                 this.edited();
             } else {
-                this.accept_completion(None);
+                this.accept_completion(None, cx);
             }
             cx.notify();
         }))
@@ -2229,9 +2316,11 @@ impl Gx {
                 } else {
                     this.bench.editing_code = false;
                 }
+            } else if this.browser.has_dialog() {
+                this.browser.dismiss_dialog();
             } else if this.browser.editing_address {
                 this.browser.editing_address = false;
-                let url = this.browser.url.clone();
+                let url = this.browser.tab.url.clone();
                 this.browser.address.set_text(&url);
             } else if this.completion.take().is_none() {
                 this.escape();
@@ -2525,11 +2614,11 @@ impl Gx {
         .on_click(click_ranges, move |ix, window, cx| {
             if ix < n_links {
                 let url = links[ix].1.clone();
-                let external = window.modifiers().platform;
+                let external = window.modifiers().secondary();
                 view.update(cx, |this, cx| {
                     this.link_clicked = Some(Instant::now());
                     if external || !url.starts_with("http") {
-                        let _ = std::process::Command::new("/usr/bin/open").arg(&url).spawn();
+                        cx.open_url(&url);
                     } else {
                         this.open_browser(Some(&url));
                     }
@@ -2591,7 +2680,7 @@ impl Gx {
             let hl: Vec<_> = md::highlight(&shown, lang).into_iter().map(|(r, t)| (r, token_style(t))).collect();
             lines = lines.child(
                 div()
-                    .font_family("Menlo")
+                    .font_family(crate::platform::MONO_FONT)
                     .text_size(px(11.5))
                     .line_height(relative(1.7))
                     .text_color(rgb(BODY))
@@ -2726,7 +2815,7 @@ impl Gx {
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .text_color(rgb(INK))
-                .when(commands, |d| d.font_family("Menlo").text_size(px(12.)))
+                .when(commands, |d| d.font_family(crate::platform::MONO_FONT).text_size(px(12.)))
                 .child(ch.label.clone());
             let detail = div()
                 .min_w_0()
@@ -2737,7 +2826,7 @@ impl Gx {
                 .text_color(rgb(MUTED))
                 .child(ch.detail.clone());
             let row = menu_row(ElementId::NamedInteger("complete".into(), i as u64), selected).flex_none().on_click(cx.listener(move |this, _, _, cx| {
-                this.accept_completion(Some(i));
+                this.accept_completion(Some(i), cx);
                 cx.notify();
             }));
             // Commands read as name over description; files as icon, name, folder.
@@ -2925,7 +3014,7 @@ impl Gx {
         if open && !details.is_empty() {
             let mut box_ = div().ml_4().flex().flex_col().py_1p5().px_2p5().rounded_md().bg(rgb(0xf7f7f8));
             for d in details {
-                box_ = box_.child(div().font_family("Menlo").text_size(px(11.)).text_color(rgb(0x6b6b70)).child(d));
+                box_ = box_.child(div().font_family(crate::platform::MONO_FONT).text_size(px(11.)).text_color(rgb(0x6b6b70)).child(d));
             }
             col = col.child(box_);
         }
@@ -2950,7 +3039,7 @@ impl Gx {
             None => {
                 let mut el = base
                     .child(format!("{} wants to", self.agent.label()))
-                    .child(div().font_family("Menlo").text_size(px(12.5)).px_1p5().rounded_sm().bg(rgb(HOVER_BG)).child(title.to_string()));
+                    .child(div().font_family(crate::platform::MONO_FONT).text_size(px(12.5)).px_1p5().rounded_sm().bg(rgb(HOVER_BG)).child(title.to_string()));
                 for o in options {
                     let id = o.id.clone();
                     let c = if o.kind.starts_with("allow") { INK } else { MUTED };
@@ -3030,7 +3119,7 @@ impl Gx {
             .hover(|s| s.text_color(rgb(INK)))
             .cursor_pointer()
             .child(folder)
-            .child(div().text_color(rgb(FAINT)).child("⌘O"))
+            .child(div().text_color(rgb(FAINT)).child(keymap::hint("OpenFolder")))
             .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx)));
         let mut col = div().flex().flex_col().gap_3().child(row(picker, None));
         if !needs_folder {
@@ -3380,7 +3469,7 @@ impl Gx {
         }
         for (i, s) in self.sessions.iter().enumerate().filter(|(_, s)| mine(s)) {
             let selected = current.as_deref() == Some(s.id.as_str());
-            let folder = s.cwd.rsplit('/').next().unwrap_or_default().to_string();
+            let folder = s.cwd.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
             let when = s.updated.as_deref().map(relative_time).unwrap_or_default();
             let meta = [folder, when].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("  ·  ");
             let (id, cwd) = (s.id.clone(), s.cwd.clone());
@@ -3483,7 +3572,7 @@ impl Gx {
                     .text_color(rgb(MUTED))
                     .hover(|s| s.text_color(rgb(INK)).bg(rgb(HOVER_BG)))
                     .cursor_pointer()
-                    .child("Search  ⌘K")
+                    .child(format!("Search  {}", keymap::hint("TogglePalette")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sidebar = false;
                         this.open_palette(panels::PaletteMode::Search, "");
@@ -3500,7 +3589,7 @@ impl Gx {
                     .text_color(rgb(MUTED))
                     .hover(|s| s.text_color(rgb(INK)).bg(rgb(HOVER_BG)))
                     .cursor_pointer()
-                    .child("New  ⌘N")
+                    .child(format!("New  {}", keymap::hint("NewConversation")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.start_new_conversation();
                         cx.notify();
@@ -3760,11 +3849,13 @@ impl EntityInputHandler for Gx {
         Some(self.ed().ime_selection())
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        if self.terminal_has_focus() {
+        if self.terminal_has_focus() || self.browser_has_focus() {
             return None;
         }
         if self.palette.is_some() {
             self.query.ime_marked()
+        } else if self.browser.has_prompt_dialog() {
+            self.browser.dialog_prompt().ime_marked()
         } else if self.browser.editing_address {
             self.browser.address.ime_marked()
         } else if self.bench.editing_message {
@@ -3781,7 +3872,7 @@ impl EntityInputHandler for Gx {
         self.ed().ime_unmark();
     }
     fn replace_text_in_range(&mut self, r: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal_insert_text(text) {
+        if self.terminal_insert_text(text) || self.browser_insert_text(text) {
             cx.notify();
             return;
         }
@@ -3805,7 +3896,7 @@ impl EntityInputHandler for Gx {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.terminal_has_focus() {
+        if self.terminal_has_focus() || self.browser_has_focus() {
             return;
         }
         self.ed().ime_replace_and_mark(r, text, sel);
@@ -3926,7 +4017,7 @@ impl Render for Gx {
             .font_family(".SystemUIFont")
             // While a web page has focus, gx's editing keys step aside so
             // typing, Backspace and ⌘C reach the page. App shortcuts stay.
-            .key_context(if self.browser.page_focused && self.browser.open {
+            .key_context(if self.browser_has_focus() {
                 "GxPage"
             } else if self.term.open && self.term.focused {
                 // Keys go to the shell; only app shortcuts stay.
@@ -3938,6 +4029,7 @@ impl Render for Gx {
                 "Gx"
             })
             .on_key_down(cx.listener(Self::terminal_key_down))
+            .on_key_down(cx.listener(Self::browser_key_down))
             .track_focus(&self.focus)
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -3957,10 +4049,8 @@ impl Render for Gx {
             }))
             .child(main)
             .when(self.browser.open || self.bench.open, |d| {
-                // The browser's page is a native view that can't move with
-                // gpui, so only the workbench swings in.
                 let panel = if self.browser.open {
-                    self.render_browser(panel_w, cx)
+                    swing_x(div().h_full().flex_none().child(self.render_browser(panel_w, cx)), "browser-in".into(), 36.).into_any_element()
                 } else {
                     swing_x(div().h_full().flex_none().child(self.render_workbench(panel_w, cx)), "workbench-in".into(), 36.).into_any_element()
                 };
@@ -4129,7 +4219,7 @@ fn mention_icon(kind: Kind, name: &str) -> AnyElement {
         Kind::File => file_icons::icon(name).into_any_element(),
         Kind::Folder => div().w(px(16.)).flex().justify_center().child(line_icon("icons/files.svg", MUTED)).into_any_element(),
         Kind::Chat => div().w(px(16.)).flex().justify_center().child(line_icon("icons/chat.svg", MUTED)).into_any_element(),
-        Kind::Command => div().w(px(16.)).flex().justify_center().child(line_icon("icons/slash.svg", MUTED)).into_any_element(),
+        Kind::Command | Kind::Skill | Kind::Action => div().w(px(16.)).flex().justify_center().child(line_icon("icons/slash.svg", MUTED)).into_any_element(),
     }
 }
 
@@ -4269,7 +4359,7 @@ fn render_diff(workspace: &std::path::Path, path: &str, old: &str, new: &str, op
     let hidden = if open { total.saturating_sub(MAX_OPEN) } else { 0 };
     lines.truncate(max);
 
-    let mut code = div().flex().flex_col().py_2().font_family("Menlo").text_size(px(11.5)).line_height(relative(1.7));
+    let mut code = div().flex().flex_col().py_2().font_family(crate::platform::MONO_FONT).text_size(px(11.5)).line_height(relative(1.7));
     for (sign, line) in &lines {
         let (bg, fg) = if *sign == '+' { (rgba(0x34c75914), rgb(0x2d6a3e)) } else { (rgba(0xff3b3012), rgb(0x9b2c2c)) };
         code = code.child(div().px_3().bg(bg).text_color(fg).whitespace_nowrap().child(format!("{sign} {line}")));
@@ -4508,6 +4598,10 @@ const MAXIMIZE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 const RESTORE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M19 11h-6V5"/><path d="M13 11l7-7"/><path d="M5 13h6v6"/><path d="M11 13l-7 7"/></svg>"#;
 const CLOSE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12"/><path d="M18 6L6 18"/></svg>"#;
 
+const BACK_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>"#;
+const RELOAD_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5v4h-4"/></svg>"#;
+const GLOBE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.5 2.6 3.7 5.6 3.7 9s-1.2 6.4-3.7 9c-2.5-2.6-3.7-5.6-3.7-9S9.5 5.6 12 3z"/></svg>"#;
+
 const CHEVRON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg>"#;
 
 struct Assets;
@@ -4527,6 +4621,9 @@ impl AssetSource for Assets {
             "icons/maximize.svg" => Some(Cow::Borrowed(MAXIMIZE_SVG.as_bytes())),
             "icons/restore.svg" => Some(Cow::Borrowed(RESTORE_SVG.as_bytes())),
             "icons/close.svg" => Some(Cow::Borrowed(CLOSE_SVG.as_bytes())),
+            "icons/back.svg" => Some(Cow::Borrowed(BACK_SVG.as_bytes())),
+            "icons/reload.svg" => Some(Cow::Borrowed(RELOAD_SVG.as_bytes())),
+            "icons/globe.svg" => Some(Cow::Borrowed(GLOBE_SVG.as_bytes())),
             _ => None,
         })
     }
@@ -4538,7 +4635,7 @@ impl AssetSource for Assets {
 
 /// Small settings files under ~/.gx: "workspace", "agent".
 fn state_file(name: &str) -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gx").join(name))
+    platform::gx_dir().map(|d| d.join(name))
 }
 
 fn save_state(name: &str, value: &str) {
@@ -4559,17 +4656,20 @@ fn save_workspace(path: &std::path::Path) {
 }
 
 fn main() {
-    // A folder passed on the command line wins; a Dock launch (cwd "/")
-    // reopens the last folder, or asks for one.
-    let launched_from_dock = std::env::current_dir().map(|d| d == PathBuf::from("/")).unwrap_or(true);
+    // Desktop launchers commonly use the user's home or the filesystem root.
+    // Reopen the last project there; explicit command-line folders still win.
+    let launched_from_desktop = std::env::current_dir().map(|dir| {
+        dir.parent().is_none() || platform::home_dir().as_ref() == Some(&dir)
+    }).unwrap_or(true);
     let saved = load_state("workspace").map(PathBuf::from).filter(|p| p.is_dir());
     let workspace = std::env::args()
         .nth(1)
         .map(PathBuf::from)
-        .or(if launched_from_dock { saved } else { std::env::current_dir().ok() })
-        .unwrap_or_else(|| PathBuf::from("/"));
+        .or(if launched_from_desktop { saved } else { std::env::current_dir().ok() })
+        .unwrap_or_else(|| platform::home_dir().unwrap_or_else(|| PathBuf::from(std::path::MAIN_SEPARATOR_STR)));
     let workspace = workspace.canonicalize().unwrap_or(workspace);
-    if launched_from_dock {
+    if launched_from_desktop {
+        #[cfg(target_os = "macos")]
         mcp::adopt_login_path();
     }
 
@@ -4579,6 +4679,12 @@ fn main() {
             eprintln!("gx: couldn't load the file icon font: {e}");
         }
         cx.on_action(|_: &Quit, cx| cx.quit());
+        // Headless Chromium goes when gx does.
+        cx.on_app_quit(|_| {
+            cdp::shutdown();
+            async {}
+        })
+        .detach();
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -4597,10 +4703,11 @@ pub fn open_main_window(workspace: PathBuf, cx: &mut App) {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                app_id: Some("dev.gx.app".into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("gx".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(12.), px(12.))),
+                    appears_transparent: cfg!(target_os = "macos"),
+                    traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.), px(12.))),
                 }),
                 ..Default::default()
             },
@@ -4618,7 +4725,8 @@ mod key_tests {
     fn editor_keys_take_precedence() {
         let keymap = gpui::Keymap::new(keymap::bindings(&Default::default()));
         let action = |keys: &str, ctx: &str| {
-            let ks = [gpui::Keystroke::parse(keys).unwrap()];
+            let keys = if cfg!(target_os = "macos") { keys.to_string() } else { keys.replace("cmd-", "ctrl-") };
+            let ks = [gpui::Keystroke::parse(&keys).unwrap()];
             let (found, _) = keymap.bindings_for_input(&ks, &[gpui::KeyContext::parse(ctx).unwrap()]);
             found.first().map(|b| b.action().name().to_string()).unwrap_or_default()
         };
@@ -4629,8 +4737,8 @@ mod key_tests {
         assert_eq!(action("shift-tab", "Gx"), "gx::CycleMode");
         assert_eq!(action("alt-up", "Gx Code"), "gx::MoveLineUp");
         assert_eq!(action("cmd-d", "Gx Code"), "gx::SelectNextOccurrence");
-        assert_eq!(action("cmd-\\", "GxTerm"), "gx::SplitRight");
-        assert_eq!(action("cmd-r", "Gx"), "gx::RunApp");
+        assert_eq!(action(if cfg!(target_os = "macos") { "cmd-\\" } else { "ctrl-alt-\\" }, "GxTerm"), "gx::SplitRight");
+        assert_eq!(action(if cfg!(target_os = "macos") { "cmd-r" } else { "f5" }, "Gx"), "gx::RunApp");
     }
 
     /// A changed shortcut replaces the default one.

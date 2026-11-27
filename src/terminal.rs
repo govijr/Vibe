@@ -42,7 +42,7 @@ use crate::{
     Gx, ACCENT, FAINT, HOVER_BG, INK, MUTED,
 };
 
-const FONT: &str = "Menlo";
+const FONT: &str = crate::platform::MONO_FONT;
 const FONT_SIZE: f32 = 12.;
 const LINE_HEIGHT: f32 = 1.35;
 const PAD_X: f32 = 14.;
@@ -97,24 +97,22 @@ pub struct Session {
 impl Session {
     /// A login shell, or with `command`, that one command run by the shell.
     fn spawn(id: u64, dir: &Path, cols: usize, rows: usize, command: Option<&str>) -> Result<Self, String> {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-        let args = match command {
-            // Interactive too, so PATH setup in .zshrc (nvm, pyenv…) applies.
-            Some(c) => vec!["-l".into(), "-i".into(), "-c".into(), c.to_string()],
-            None => vec!["-l".into()],
-        };
+        let shell = crate::platform::Shell::detect();
+        let args = shell.args(command);
         let mut env = std::collections::HashMap::new();
         env.insert("TERM".into(), "xterm-256color".into());
         env.insert("COLORTERM".into(), "truecolor".into());
         env.insert("TERM_PROGRAM".into(), "gx".into());
         let opts = tty::Options {
-            shell: Some(tty::Shell::new(shell.clone(), args)),
+            shell: Some(tty::Shell::new(shell.tty_program(), args)),
             working_directory: Some(dir.to_path_buf()),
             drain_on_exit: command.is_some(),
             env,
+            #[cfg(windows)]
+            escape_args: shell.escape_args(),
         };
         let ws = WindowSize { num_lines: rows as u16, num_cols: cols as u16, cell_width: 8, cell_height: 16 };
-        let pty = tty::new(&opts, ws, id).map_err(|e| format!("Couldn't start {shell}: {e}"))?;
+        let pty = tty::new(&opts, ws, id).map_err(|e| format!("Couldn't start {}: {e}", shell.program.display()))?;
         let (etx, erx) = mpsc::channel();
         let listener = Listener(etx);
         let config = Config { scrolling_history: 10_000, ..Default::default() };
@@ -124,7 +122,7 @@ impl Session {
         ev.spawn();
         let title = match command {
             Some(c) => c.to_string(),
-            None => Path::new(&shell).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or(shell),
+            None => shell.program.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         };
         Ok(Self {
             id,
@@ -385,9 +383,10 @@ impl Gx {
         }
         let ks = &ev.keystroke;
         let m = ks.modifiers;
-        if m.platform {
+        let macos = cfg!(target_os = "macos");
+        if (macos && m.platform) || (!macos && m.control && m.shift && !m.alt) {
             match ks.key.as_str() {
-                "c" if !m.shift => {
+                "c" if !macos || !m.shift => {
                     let text = self.term.current().and_then(|s| s.term.lock().selection_to_string());
                     if let Some(text) = text.filter(|t| !t.is_empty()) {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -412,7 +411,7 @@ impl Gx {
                     cx.stop_propagation();
                     cx.notify();
                 }
-                "left" | "right" | "backspace" => {
+                "left" | "right" | "backspace" if macos => {
                     let bytes: &'static [u8] = match ks.key.as_str() {
                         "left" => b"\x01",
                         "right" => b"\x05",
@@ -425,6 +424,7 @@ impl Gx {
             }
             return;
         }
+        if m.platform { return; }
         let app_cursor = self.term.current().is_some_and(|s| s.term.lock().mode().contains(TermMode::APP_CURSOR));
         if let Some(bytes) = key_bytes(ks, app_cursor) {
             self.send_to_terminal(bytes);
@@ -810,7 +810,7 @@ impl Gx {
                 .cursor_pointer()
                 .hover(|d| d.bg(rgb(HOVER_BG)))
                 .child("Add to Chat")
-                .child(div().px_1().rounded_sm().bg(rgb(HOVER_BG)).text_size(px(10.5)).text_color(rgb(MUTED)).child("⌘L"))
+                .child(div().px_1().rounded_sm().bg(rgb(HOVER_BG)).text_size(px(10.5)).text_color(rgb(MUTED)).child(if cfg!(target_os = "macos") { "⌘L" } else { "Ctrl+Shift+L" }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -1247,7 +1247,7 @@ mod tests {
     #[test]
     fn command_tab_captures_output_and_exit_code() {
         let dir = std::env::temp_dir();
-        let mut s = Session::spawn(1, &dir, 80, 10, Some("printf 'one\\ntwo\\n'; exit 3")).unwrap();
+        let mut s = Session::spawn(1, &dir, 80, 10, Some(if cfg!(windows) { "Write-Output one; Write-Output two; exit 3" } else { "printf 'one\\ntwo\\n'; exit 3" })).unwrap();
         let end = Instant::now() + Duration::from_secs(15);
         while !s.exited && Instant::now() < end {
             s.drain();

@@ -16,7 +16,7 @@ pub enum Comment {
 }
 
 pub fn comment_style(path: &str) -> Comment {
-    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
     let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     match (name.as_str(), ext) {
         ("dockerfile" | "makefile" | "gemfile" | "rakefile" | ".gitignore" | ".env", _) => Comment::Line("#"),

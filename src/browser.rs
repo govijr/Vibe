@@ -1,60 +1,109 @@
-//! The browser side panel: a native web view (WKWebView, through wry)
-//! placed over a gpui area the panel reserves for it.
+//! The browser side panel: a page in headless Chromium (see `cdp`), drawn
+//! from the frames it streams, with gx's clicks, keys and scrolling passed
+//! through to it. The same on macOS, Linux and Windows.
 
 use std::{
-    cell::RefCell,
-    rc::Rc,
+    path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 
-use gpui::{canvas, div, prelude::*, relative, AnyElement, Bounds, Context, Pixels, Window};
-use wry::{dpi, NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
+use gpui::{
+    canvas, div, img, prelude::*, relative, AnyElement, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, ImageSource, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, RenderImage, ScrollWheelEvent, StyledImage,
+    Window,
+};
+use serde_json::{json, Value};
 
 use crate::{
     browser_mcp::{self, Call},
+    cdp::{self, Page, StartError},
     editor::{Editor, PromptElement},
     theme::{px, rgb, rgba},
     Gx, ACCENT, BODY, FAINT, HOVER_BG, INK, MUTED,
 };
 
-/// What the web view reports; its callbacks run outside gpui, so they
-/// queue here and `tick` applies them.
+/// What the page reported, in the terms the panel cares about.
 enum Event {
     Loading(String),
-    Loaded(String),
+    Started,
+    Navigated(String, bool),
+    Loaded,
     Title(String),
-    NewWindow(String),
-    /// The page took keyboard focus (a click or tab into it).
-    Focused,
+    DialogChanged,
     /// An uncaught error, rejected promise or console.error on the page.
     PageError(String),
+    Closed,
+}
+
+#[derive(Default)]
+pub struct Tab {
+    page: Option<Page>,
+    pub url: String,
+    pub title: String,
+    pub loading: bool,
+    frame: Option<Arc<RenderImage>>,
+    metrics: Option<(i64, i64, f32)>,
+    casting: bool,
+    pub page_errors: Vec<String>,
+    main_frame: String,
+    loader: String,
+    navigation_epoch: u64,
+    dialog: Option<Dialog>,
+    closed: bool,
+}
+
+struct Dialog {
+    kind: String,
+    message: String,
+    prompt: Editor,
 }
 
 #[derive(Default)]
 pub struct Browser {
+    pub tab: Tab,
+    tabs: Vec<Tab>,
+    popups: Vec<mpsc::Receiver<Result<Page, StartError>>>,
+    active_call: Option<ActiveCall>,
+    navigation: Option<Navigation>,
+    navigation_answers: Arc<Mutex<Vec<(u64, Result<Value, String>)>>>,
+    next_navigation: u64,
     pub open: bool,
-    webview: Option<WebView>,
-    pub url: String,
-    pub title: String,
-    pub loading: bool,
+    pub agent_paused: bool,
+    /// The page being opened in Chromium (which may be starting too).
+    starting: Option<mpsc::Receiver<Result<Page, StartError>>>,
+    /// Chromium being downloaded, when the machine has none.
+    downloading: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    /// A one-line status note over the page.
+    notice: Option<String>,
+    /// The display's scale, for starting Chromium.
+    scale: f32,
+    /// The last start failed; wait for the user (reload, download) before trying again.
+    failed: bool,
+    /// No Chromium-based browser was found.
+    no_browser: bool,
     pub address: Editor,
     pub editing_address: bool,
-    events: Rc<RefCell<Vec<Event>>>,
-    placed: Option<Bounds<Pixels>>,
-    visible: bool,
     error: Option<String>,
+    /// Replaced pictures whose GPU textures are freed on the next paint.
+    retired: Vec<Arc<RenderImage>>,
+    /// Where the page is drawn, in window pixels, and the size and scale
+    /// the page was last told.
+    surface: Bounds<Pixels>,
+    /// The CSS cursor under the mouse, sampled from the page now and then.
+    hover_cursor: Arc<Mutex<String>>,
+    last_hover: Option<Instant>,
+    /// A mouse button held on the page, for drags.
+    held: Option<MouseButton>,
+    /// Text the page copied, for gx to put on the clipboard.
+    copied: Arc<Mutex<Option<String>>>,
     /// Whether keys should go to the page rather than gx.
     pub page_focused: bool,
-    /// Errors the current page reported, newest last; cleared when a new page loads.
-    pub page_errors: Vec<String>,
-    /// Agent tool calls waiting for the web view to exist.
+    /// Agent tool calls waiting for the page to exist.
     queued: Vec<Call>,
-    /// Tool calls waiting for the page to finish loading.
-    load_waiters: Vec<(mpsc::Sender<Result<String, String>>, Instant)>,
     /// Clicks, submits and key presses that are done; they wait a moment for
     /// any page load they set off, so the agent's next read sees the new page.
     settling: Vec<Settling>,
@@ -64,27 +113,179 @@ pub struct Browser {
     /// Clicks, typing and key presses under way; see `Job`.
     jobs: Vec<Job>,
     next_job: u64,
-    /// Page script answers for jobs, by job id; filled from wry's callbacks.
+    /// Page script answers for jobs, by job id; filled from CDP's callbacks.
     answers: Arc<Mutex<Vec<(u64, String)>>>,
-    /// Until then, the page taking focus is the agent's doing, not the
-    /// user's, so gx keeps the keyboard.
-    agent_input_until: Option<Instant>,
-    /// macOS text substitutions switched off while the agent types.
-    text_switches: Option<TextSwitches>,
+    /// The right-click menu, when one is showing.
+    menu: Option<Menu>,
+    /// What a right-click found under the mouse, once the page answers.
+    pending_menu: Arc<Mutex<Option<Menu>>>,
+    /// An image the menu copied, for gx to put on the clipboard.
+    copied_image: Arc<Mutex<Option<gpui::Image>>>,
+    devtools: Devtools,
+    /// Keys go to DevTools rather than the page (it was clicked last).
+    keys_to_devtools: bool,
 }
 
-#[cfg(target_os = "macos")]
-type TextSwitches = crate::native_input::Substitutions;
-#[cfg(not(target_os = "macos"))]
-struct TextSwitches;
+/// Chromium's DevTools, docked under the page: another page in the same
+/// Chromium, attached to this one, streamed and driven like it.
+#[derive(Default)]
+struct Devtools {
+    open: bool,
+    starting: Option<mpsc::Receiver<Result<Page, StartError>>>,
+    page: Option<Page>,
+    error: Option<String>,
+    frame: Option<Arc<RenderImage>>,
+    retired: Vec<Arc<RenderImage>>,
+    surface: Bounds<Pixels>,
+    metrics: Option<(i64, i64, f32)>,
+    casting: bool,
+    held: Option<MouseButton>,
+    /// The element to select in Elements (a backend node id), once DevTools is up.
+    reveal: Arc<Mutex<Option<i64>>>,
+    revealing: Arc<AtomicBool>,
+    reveal_tries: u8,
+    next_reveal: Option<Instant>,
+}
+
+/// What was under the mouse at a right-click.
+#[derive(Clone, Default)]
+struct Menu {
+    /// Where the click was, in window pixels.
+    at: gpui::Point<Pixels>,
+    link: String,
+    image: String,
+    /// The image's box in the viewport (CSS pixels), for copying what's on screen.
+    image_rect: Option<[f64; 4]>,
+    editable: bool,
+    selection: String,
+}
+
+#[derive(Clone)]
+enum MenuAct {
+    Open(String),
+    OpenOutside(String),
+    CopyText(String),
+    CopyImage(String, Option<[f64; 4]>),
+    Cut,
+    Paste,
+    SelectAll,
+    Search(String),
+    Back,
+    Forward,
+    Reload,
+    Inspect,
+}
+
+/// Remembers each contextmenu event, so gx can tell whether the page showed
+/// its own menu (and cancelled the browser's).
+const CONTEXT_HOOK: &str = "if (!window.__gxContextHook) { window.__gxContextHook = true;\
+    addEventListener('contextmenu', e => { window.__gxContextEvent = e; }, true); }";
+
+/// What's under a right-click at (x, y): null when the page handles the
+/// click itself. Leaves the element in `__gxContextElement` for Inspect.
+fn menu_script(x: f64, y: f64) -> String {
+    format!(
+        "(() => {{ const ev = window.__gxContextEvent; window.__gxContextEvent = null;\
+           if (ev && ev.defaultPrevented) return null;\
+           const el = ev && ev.target && ev.target.nodeType === 1 ? ev.target : document.elementFromPoint({x}, {y});\
+           window.__gxContextElement = el;\
+           if (!el) return {{}};\
+           const a = el.closest('a[href]');\
+           let img = el.closest('img'); if (!img) {{ const pic = el.closest('picture'); if (pic) img = pic.querySelector('img'); }}\
+           const ed = el.isContentEditable || el.tagName === 'TEXTAREA' ||\
+             (el.tagName === 'INPUT' && !/^(button|submit|reset|checkbox|radio|file|image|range|color|hidden)$/i.test(el.type));\
+           const f = document.activeElement; let sel = '';\
+           try {{ sel = f && (f.tagName === 'INPUT' || f.tagName === 'TEXTAREA') && f.selectionStart != null ? f.value.slice(f.selectionStart, f.selectionEnd) : String(getSelection()); }} catch (_) {{}}\
+           const r = img && img.getBoundingClientRect();\
+           return {{ link: a ? a.href : '', image: img ? (img.currentSrc || img.src) : '', rect: r ? [r.x, r.y, r.width, r.height] : null, editable: ed, selection: sel.slice(0, 5000) }}; }})()"
+    )
+}
+
+/// Selects the right-clicked element in DevTools' Elements panel, from
+/// inside the DevTools frontend. Fails until the frontend has connected.
+fn reveal_script(node: i64) -> String {
+    format!(
+        "(async () => {{ const SDK = await import('devtools://devtools/bundled/core/sdk/sdk.js');\
+           const Common = await import('devtools://devtools/bundled/core/common/common.js');\
+           const t = SDK.TargetManager.TargetManager.instance().primaryPageTarget(); if (!t) throw new Error('not connected');\
+           const m = await t.model(SDK.DOMModel.DOMModel).pushNodesByBackendIdsToFrontend(new Set([{node}]));\
+           const n = m && m.get({node}); if (!n) throw new Error('no node'); await Common.Revealer.reveal(n); return 'ok'; }})()"
+    )
+}
+
+/// An image's bytes as something the clipboard can carry, if it's a format other apps paste.
+fn clipboard_image(bytes: Vec<u8>) -> Option<gpui::Image> {
+    let format = if bytes.starts_with(b"\x89PNG") {
+        gpui::ImageFormat::Png
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        gpui::ImageFormat::Jpeg
+    } else if bytes.starts_with(b"GIF8") {
+        gpui::ImageFormat::Gif
+    } else {
+        return None;
+    };
+    Some(gpui::Image::from_bytes(format, bytes))
+}
+
+fn base64_bytes(b64: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()
+}
+
+/// Send a mouse event to a page drawn at `origin`.
+fn send_mouse(page: &Page, origin: gpui::Point<Pixels>, held: Option<MouseButton>, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) {
+    let (x, y) = (f64::from(pos.x - origin.x), f64::from(pos.y - origin.y));
+    let name = |b: Option<MouseButton>| match b {
+        Some(MouseButton::Left) => "left",
+        Some(MouseButton::Right) => "right",
+        Some(MouseButton::Middle) => "middle",
+        _ => "none",
+    };
+    let buttons = match held {
+        Some(MouseButton::Left) => 1,
+        Some(MouseButton::Right) => 2,
+        Some(MouseButton::Middle) => 4,
+        _ => 0,
+    };
+    page.send(
+        "Input.dispatchMouseEvent",
+        json!({"type": kind, "x": x, "y": y, "button": name(button), "buttons": buttons, "clickCount": clicks, "modifiers": cdp::modifier_bits(m)}),
+    );
+}
+
+fn send_wheel(page: &Page, origin: gpui::Point<Pixels>, ev: &ScrollWheelEvent) {
+    let d = ev.delta.pixel_delta(px(40.));
+    let (x, y) = (f64::from(ev.position.x - origin.x), f64::from(ev.position.y - origin.y));
+    page.send(
+        "Input.dispatchMouseEvent",
+        json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": -f64::from(d.x), "deltaY": -f64::from(d.y), "modifiers": cdp::modifier_bits(&ev.modifiers)}),
+    );
+}
+
+/// Keep a streamed page's viewport matched to where it's drawn, and its frames coming.
+fn fit(page: &Page, bounds: Bounds<Pixels>, scale: f32, metrics: &mut Option<(i64, i64, f32)>, casting: &mut bool) {
+    let (w, h) = (f32::from(bounds.size.width).round() as i64, f32::from(bounds.size.height).round() as i64);
+    if w < 2 || h < 2 {
+        return;
+    }
+    if *metrics != Some((w, h, scale)) {
+        page.send("Emulation.setDeviceMetricsOverride", json!({"width": w, "height": h, "deviceScaleFactor": scale, "mobile": false}));
+        *metrics = Some((w, h, scale));
+    }
+    if !*casting {
+        page.send("Page.startScreencast", json!({"format": "jpeg", "quality": 85, "maxWidth": 8192, "maxHeight": 8192, "everyNthFrame": 1}));
+        *casting = true;
+    }
+}
 
 /// A click, typing or key press. Each takes turns between page script (to
-/// find the element and check the result) and real AppKit input (so the page
-/// sees trusted events), so it runs as a small state machine `service` steps.
+/// find the element and check the result) and real input sent over CDP (so
+/// the page sees trusted events), so it runs as a small state machine
+/// `service` steps.
 struct Job {
     id: u64,
     kind: JobKind,
-    args: serde_json::Value,
+    args: Value,
     reply: Reply,
     /// 0: aiming or focusing; 1: input sent, checking it landed.
     stage: u8,
@@ -111,48 +312,240 @@ struct Settling {
 
 type Reply = mpsc::Sender<Result<String, String>>;
 
+struct ActiveCall {
+    reply: Reply,
+    result: mpsc::Receiver<Result<String, String>>,
+    cancelled: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+struct Navigation {
+    id: u64,
+    reply: Option<Reply>,
+    deadline: Instant,
+    response: Option<Value>,
+    previous_loader: String,
+    destination: String,
+}
+
+/// Selected text in the page: a field's selection, or the document's.
+/// With `cut`, an editable selection is deleted too.
+fn selection_script(cut: bool) -> String {
+    format!(
+        "(() => {{ const a = document.activeElement; let t = '';\
+           if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') && a.selectionStart != null) t = a.value.slice(a.selectionStart, a.selectionEnd);\
+           else t = String(getSelection());\
+           if ({cut} && t && (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable))) document.execCommand('delete');\
+           return t; }})()"
+    )
+}
+
+fn configure_page(page: &Page) {
+    page.send("Runtime.enable", json!({}));
+    page.send("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
+    page.send("Page.addScriptToEvaluateOnNewDocument", json!({"source": CONTEXT_HOOK}));
+    page.send("Runtime.evaluate", json!({"expression": CONTEXT_HOOK}));
+    if !page.user_agent().is_empty() {
+        page.send("Emulation.setUserAgentOverride", json!({"userAgent": page.user_agent()}));
+    }
+}
+
+fn tab_events(tab: &mut Tab, popups: &mut Vec<mpsc::Receiver<Result<Page, StartError>>>) -> Vec<Event> {
+    let Some(page) = &tab.page else { return Vec::new() };
+    let target = page.target.clone();
+    let mut events = Vec::new();
+    for (method, p) in page.events() {
+        let main = p["frameId"].as_str() == Some(&tab.main_frame);
+        match method.as_str() {
+            "Page.frameStartedNavigating" if main => tab.navigation_epoch += 1,
+            "gx.frameState" | "gx.loaded" if p["epoch"].as_u64() != Some(tab.navigation_epoch) => {}
+            "Page.frameRequestedNavigation" if main => events.push(Event::Loading(p["url"].as_str().unwrap_or_default().into())),
+            "Page.frameStartedLoading" if main => events.push(Event::Started),
+            "Page.frameNavigated" | "gx.frameState" if p["frame"]["parentId"].is_null() => {
+                let f = &p["frame"];
+                tab.main_frame = f["id"].as_str().unwrap_or_default().to_string();
+                let loader = f["loaderId"].as_str().unwrap_or_default().to_string();
+                let new_document = tab.loader != loader;
+                tab.loader = loader;
+                let url = f["unreachableUrl"].as_str().unwrap_or_else(|| f["url"].as_str().unwrap_or_default());
+                events.push(Event::Navigated(format!("{}{}", url, f["urlFragment"].as_str().unwrap_or_default()), new_document));
+            }
+            "Page.navigatedWithinDocument" if main => events.push(Event::Navigated(p["url"].as_str().unwrap_or_default().into(), false)),
+            "Page.frameStoppedLoading" if main => {
+                events.push(Event::Loaded);
+                // Reconcile the committed document even if its navigation event was missed.
+                let handle = page.handle();
+                let epoch = tab.navigation_epoch;
+                page.call("Page.getFrameTree", json!({}), move |result| {
+                    if let Ok(tree) = result {
+                        handle.emit("gx.frameState", json!({"frame": tree["frameTree"]["frame"], "epoch": epoch}));
+                    }
+                });
+            }
+            "gx.loaded" => events.push(Event::Loaded),
+            "Page.javascriptDialogOpening" => {
+                let mut prompt = Editor::default();
+                prompt.set_text(p["defaultPrompt"].as_str().unwrap_or_default());
+                tab.dialog = Some(Dialog {
+                    kind: p["type"].as_str().unwrap_or("alert").to_string(),
+                    message: p["message"].as_str().unwrap_or_default().to_string(),
+                    prompt,
+                });
+                events.push(Event::DialogChanged);
+            }
+            "Page.javascriptDialogClosed" => {
+                tab.dialog = None;
+                events.push(Event::DialogChanged);
+            }
+            "Runtime.exceptionThrown" => {
+                let d = &p["exceptionDetails"];
+                let text = d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("Uncaught error");
+                events.push(Event::PageError(text.to_string()));
+            }
+            "Runtime.consoleAPICalled" if p["type"] == "error" || p["type"] == "assert" => {
+                let parts: Vec<String> = p["args"]
+                    .as_array()
+                    .map(|a| a.iter().map(remote_text).collect())
+                    .unwrap_or_default();
+                events.push(Event::PageError(parts.join(" ")));
+            }
+            "Target.targetInfoChanged" | "Target.targetCreated" => {
+                let info = &p["targetInfo"];
+                let id = info["targetId"].as_str().unwrap_or_default();
+                if id == target {
+                    events.push(Event::Title(info["title"].as_str().unwrap_or_default().into()));
+                } else if info["type"] == "page" && info["openerId"].as_str() == Some(&target) && method == "Target.targetCreated" {
+                    popups.push(page.popup(id.to_string()));
+                }
+            }
+            "Target.targetDestroyed" if p["targetId"].as_str() == Some(&target) => events.push(Event::Closed),
+            "Inspector.targetCrashed" => events.push(Event::PageError("The page crashed".into())),
+            "gx.closed" | "Inspector.detached" => events.push(Event::Closed),
+            _ => {}
+        }
+    }
+    events
+}
+
 impl Browser {
     /// Apply what the page reported. Returns true when something changed.
     pub fn drain(&mut self) -> bool {
-        let events: Vec<Event> = self.events.borrow_mut().drain(..).collect();
-        let changed = !events.is_empty();
+        let mut changed = self.poll_start();
+        changed |= self.drain_devtools();
+        if let Some(m) = self.pending_menu.lock().unwrap().take() {
+            self.menu = Some(m);
+            changed = true;
+        }
+        changed |= self.drain_tabs();
+        let Some(page) = &self.tab.page else { return changed };
+        if let Some(f) = page.take_frame() {
+            if let Some(old) = self.tab.frame.replace(f.image) {
+                self.retired.push(old);
+            }
+            changed = true;
+        }
+        let events = tab_events(&mut self.tab, &mut self.popups);
+        changed |= !events.is_empty();
         for e in events {
             match e {
-                // The empty start page isn't a load anyone asked for.
-                Event::Loading(url) | Event::Loaded(url) if url == "about:blank" && self.url != "about:blank" => {}
                 Event::Loading(url) => {
-                    self.page_errors.clear();
-                    self.loading = true;
+                    self.tab.loading = true;
                     self.set_url(url);
                 }
-                Event::Loaded(url) => {
-                    self.loading = false;
+                Event::Started => self.tab.loading = true,
+                Event::Navigated(url, new_document) => {
+                    if new_document { self.tab.page_errors.clear(); }
                     self.set_url(url);
-                    for (reply, _) in self.load_waiters.drain(..) {
-                        let _ = reply.send(Ok(format!("Loaded {}", self.url)));
-                    }
                 }
-                Event::Title(t) => self.title = t,
-                Event::NewWindow(url) => self.go(&url),
-                // Focus the agent's input moved doesn't take the keyboard from the user.
-                Event::Focused if self.agent_input_until.is_some_and(|t| Instant::now() < t) => {}
-                Event::Focused => {
-                    self.page_focused = true;
-                    self.editing_address = false;
-                }
+                Event::Loaded => self.tab.loading = false,
+                Event::Title(t) => self.tab.title = t,
+                Event::DialogChanged => {}
                 Event::PageError(text) => {
-                    if self.page_errors.last() != Some(&text) {
-                        self.page_errors.push(text);
+                    if self.tab.page_errors.last() != Some(&text) {
+                        self.tab.page_errors.push(text);
                     }
-                    let extra = self.page_errors.len().saturating_sub(20);
-                    self.page_errors.drain(..extra);
+                    let extra = self.tab.page_errors.len().saturating_sub(20);
+                    self.tab.page_errors.drain(..extra);
+                }
+                Event::Closed => {
+                    self.devtools = Devtools::default();
+                    self.keys_to_devtools = false;
+                    self.menu = None;
+                    self.cancel_calls("The browser tab closed");
+                    self.tab.closed = true;
+                    self.tab.page = None;
+                    self.tab.casting = false;
+                    self.tab.metrics = None;
+                    self.failed = true;
+                    self.tab.loading = false;
+                    self.error = Some("The browser stopped. Press ↻ to start it again.".into());
+                    break;
                 }
             }
         }
         changed
     }
 
-    /// Take tool calls from the agent. They run once the web view exists.
+    /// Pick up a page that finished starting, or a finished download.
+    fn poll_start(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.downloading {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.downloading = None;
+                    changed = true;
+                    match result {
+                        Ok(_) => {
+                            self.no_browser = false;
+                            self.failed = false;
+                            self.error = None;
+                        }
+                        Err(e) => self.error = Some(format!("Couldn't download Chromium: {e}")),
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.downloading = None,
+            }
+        }
+        let Some(rx) = &self.starting else { return changed };
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return changed,
+            Err(mpsc::TryRecvError::Disconnected) => Err(StartError::Failed("Chromium didn't start".into())),
+        };
+        self.starting = None;
+        match result {
+            Ok(page) => {
+                configure_page(&page);
+                self.tab.main_frame = page.frame_id.clone();
+                self.tab.page = Some(page);
+                self.error = None;
+                self.failed = false;
+                self.tab.metrics = None;
+                self.tab.casting = false;
+                if !self.tab.url.is_empty() {
+                    let url = self.tab.url.clone();
+                    self.navigate("open", &url, None);
+                }
+            }
+            Err(StartError::NoBrowser) => {
+                self.failed = true;
+                self.no_browser = true;
+                self.error = Some(if cdp::can_download() {
+                    "The browser panel runs on Chromium, and none was found (Chrome, Edge, Brave or Chromium). gx can download a copy just for itself.".into()
+                } else {
+                    "The browser panel runs on Chromium, and none was found. Install Chromium or Chrome, or set GX_CHROME to one.".into()
+                });
+            }
+            Err(StartError::Failed(e)) => {
+                self.failed = true;
+                self.error = Some(format!("Couldn't start the browser: {e}"));
+            }
+        }
+        true
+    }
+
+    /// Take tool calls from the agent. They run once the page exists.
     pub fn enqueue(&mut self, calls: Vec<Call>) {
         self.queued.extend(calls);
     }
@@ -162,16 +555,20 @@ impl Browser {
     pub fn service(&mut self) -> bool {
         let now = Instant::now();
         let mut changed = false;
-        let url = self.url.clone();
-        self.load_waiters.retain(|(reply, deadline)| {
-            if now < *deadline {
-                return true;
-            }
-            let _ = reply.send(Ok(format!("Still loading {url}; call browser_read in a moment")));
-            false
-        });
+        self.poll_navigation(now);
+        if self.agent_paused {
+            self.cancel_calls("Browser control is with the user");
+            return false;
+        }
+        if self.active_call.as_ref().is_some_and(|call| call.cancelled.load(Ordering::Acquire) || now >= call.deadline) {
+            self.cancel_calls("Browser action was cancelled or timed out");
+        }
+        if self.tab.dialog.is_some() {
+            self.cancel_calls("The page is waiting for the user to answer a dialog");
+            return false;
+        }
         self.step_jobs(now);
-        let (loading, url) = (self.loading, self.url.clone());
+        let (loading, url) = (self.tab.loading, self.tab.url.clone());
         self.settling.retain(|s| {
             let done = (now >= s.earliest && !loading) || now >= s.latest;
             if done {
@@ -180,38 +577,49 @@ impl Browser {
             }
             !done
         });
-        if self.queued.is_empty() {
+        if let Some(active) = self.active_call.take() {
+            match active.result.try_recv() {
+                Ok(result) => { let _ = active.reply.send(result); }
+                Err(mpsc::TryRecvError::Empty) => self.active_call = Some(active),
+                Err(mpsc::TryRecvError::Disconnected) => { let _ = active.reply.send(Err("Browser action ended without a result".into())); }
+            }
+        }
+        if self.active_call.is_some() || self.queued.is_empty() {
             return false;
         }
-        // The agent is using the browser: show it, which also creates the view.
+        // The agent is using the browser: show it, which also starts the page.
         if !self.open {
             self.open = true;
             changed = true;
         }
-        if self.webview.is_none() {
-            // Start the new view on the page the agent asked for; loading
-            // anything first would race with it.
-            if let Some(first) = self.queued.iter().find(|c| c.tool == "browser_open") {
-                let target = normalize(first.args["url"].as_str().unwrap_or_default());
-                if !target.is_empty() {
-                    self.url = target.clone();
-                    self.address.set_text(&target);
-                    self.editing_address = false;
+        if self.tab.page.is_none() {
+            // A browser that can't start fails the calls rather than leaving them hanging.
+            if self.failed && self.starting.is_none() && self.downloading.is_none() {
+                let why = self.error.clone().unwrap_or_else(|| "The browser isn't available".into());
+                for call in self.queued.drain(..) {
+                    let _ = call.reply.send(Err(why.clone()));
                 }
+                return true;
             }
             return true;
         }
-        for call in std::mem::take(&mut self.queued) {
-            let Call { tool, args, reply } = call;
+        while !self.queued.is_empty() {
+            let Call { tool, args, reply, cancelled } = self.queued.remove(0);
+            if cancelled.load(Ordering::Acquire) {
+                let _ = reply.send(Err("Browser action was cancelled".into()));
+                continue;
+            }
+            let (proxy, result) = mpsc::channel();
+            self.active_call = Some(ActiveCall { reply, result, cancelled, deadline: now + Duration::from_secs(55) });
+            let reply = proxy;
             match tool.as_str() {
                 "browser_open" => {
                     let target = args["url"].as_str().unwrap_or_default().to_string();
                     if normalize(&target).is_empty() {
                         let _ = reply.send(Err("No URL given".into()));
-                        continue;
+                        return changed;
                     }
-                    self.go(&target);
-                    self.load_waiters.push((reply, now + Duration::from_secs(20)));
+                    self.navigate("open", &normalize(&target), Some(reply));
                     changed = true;
                 }
                 "browser_click" | "browser_type" | "browser_press" => {
@@ -224,7 +632,7 @@ impl Browser {
                     let job = Job {
                         id: self.next_job,
                         kind,
-                        args: if args.is_object() { args } else { serde_json::Value::Object(Default::default()) },
+                        args: if args.is_object() { args } else { Value::Object(Default::default()) },
                         reply,
                         stage: 0,
                         wait: None,
@@ -235,15 +643,9 @@ impl Browser {
                 }
                 "browser_navigate" => {
                     match args["action"].as_str() {
-                        Some("back") => self.back(),
-                        Some("forward") => self.forward(),
-                        Some("reload") => self.reload(),
-                        _ => {
-                            let _ = reply.send(Err("action must be back, forward or reload".into()));
-                            continue;
-                        }
+                        Some(action @ ("back" | "forward" | "reload")) => self.navigate(action, "", Some(reply)),
+                        _ => { let _ = reply.send(Err("action must be back, forward or reload".into())); }
                     }
-                    self.load_waiters.push((reply, now + Duration::from_secs(8)));
                 }
                 _ => {
                     let mut args = args;
@@ -251,16 +653,15 @@ impl Browser {
                     // Every page script learns the next free ref, so a page
                     // the agent never listed still knows older refs are stale.
                     if !args.is_object() {
-                        args = serde_json::Value::Object(Default::default());
+                        args = Value::Object(Default::default());
                     }
                     args["base"] = self.next_ref.load(Ordering::Relaxed).max(1).into();
-                    let (Some(js), Some(w)) = (browser_mcp::script(&tool, &args), &self.webview) else {
+                    let (Some(js), Some(page)) = (browser_mcp::script(&tool, &args), &self.tab.page) else {
                         let _ = reply.send(Err(format!("Unknown tool {tool}")));
-                        continue;
+                        break;
                     };
-                    let sent: Reply = reply.clone();
                     let next_ref = self.next_ref.clone();
-                    let ran = w.evaluate_script_with_callback(&js, move |raw| {
+                    page.eval(&js, move |raw| {
                         let text = if finds {
                             let (text, next) = browser_mcp::find_result(&raw);
                             if let Some(n) = next {
@@ -270,27 +671,265 @@ impl Browser {
                         } else {
                             browser_mcp::decode(&raw)
                         };
-                        let _ = sent.send(if text.starts_with("Error:") { Err(text) } else { Ok(text) });
+                        let _ = reply.send(if text.starts_with("Error:") { Err(text) } else { Ok(text) });
                     });
-                    if let Err(e) = ran {
-                        let _ = reply.send(Err(format!("Couldn't run in the page: {e}")));
-                    }
                 }
             }
+            break;
         }
         changed
     }
 
+
+    pub fn show_sign_in(&mut self) {
+        self.notice = Some("Sign in here, then choose Resume agent. This sign-in is shared by this conversation's tabs.".into());
+        if self.tab.url.is_empty() { self.editing_address = true; }
+    }
+
+    pub fn has_dialog(&self) -> bool { self.open && self.tab.dialog.is_some() }
+
+    pub fn has_prompt_dialog(&self) -> bool {
+        self.open && self.tab.dialog.as_ref().is_some_and(|dialog| dialog.kind == "prompt")
+    }
+
+    pub fn dialog_prompt(&self) -> &Editor {
+        &self.tab.dialog.as_ref().unwrap().prompt
+    }
+
+    pub fn dialog_prompt_mut(&mut self) -> &mut Editor {
+        &mut self.tab.dialog.as_mut().unwrap().prompt
+    }
+
+    pub fn confirm_dialog(&mut self) { self.answer_dialog(true); }
+
+    pub fn dismiss_dialog(&mut self) { self.answer_dialog(false); }
+
+    pub fn cancel_calls(&mut self, reason: &str) {
+        if let Some(active) = self.active_call.take() {
+            active.cancelled.store(true, Ordering::Release);
+            let _ = active.reply.send(Err(reason.into()));
+        }
+        for call in self.queued.drain(..) {
+            call.cancelled.store(true, Ordering::Release);
+            let _ = call.reply.send(Err(reason.into()));
+        }
+        self.jobs.clear();
+        self.settling.clear();
+        if self.navigation.as_ref().is_some_and(|navigation| navigation.reply.is_some()) {
+            if let Some(page) = &self.tab.page { page.send("Page.stopLoading", json!({})); }
+            self.navigation = None;
+        }
+        self.answers.lock().unwrap().clear();
+    }
+
+    fn navigate(&mut self, action: &str, url: &str, reply: Option<Reply>) {
+        let Some(page) = &self.tab.page else {
+            if let Some(reply) = reply { let _ = reply.send(Err("The browser isn't ready".into())); }
+            return;
+        };
+        self.next_navigation += 1;
+        let id = self.next_navigation;
+        self.navigation = Some(Navigation {
+            id, reply, deadline: Instant::now() + Duration::from_secs(20),
+            response: None, previous_loader: self.tab.loader.clone(), destination: url.to_string(),
+        });
+        let answers = self.navigation_answers.clone();
+        let done = move |result| answers.lock().unwrap().push((id, result));
+        match action {
+            "open" => {
+                self.tab.loading = true;
+                self.error = None;
+                page.call("Page.navigate", json!({"url": url}), done);
+            }
+            "reload" => {
+                self.tab.loading = true;
+                page.call("Page.reload", json!({}), done);
+            }
+            "back" | "forward" => {
+                let offset = if action == "back" { -1 } else { 1 };
+                let handle = page.handle();
+                let cancelled = self.active_call.as_ref().map(|call| call.cancelled.clone());
+                page.call("Page.getNavigationHistory", json!({}), move |result| {
+                    if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) { return; }
+                    let history = match result {
+                        Ok(history) => history,
+                        Err(error) => { done(Err(error)); return; }
+                    };
+                    let index = history["currentIndex"].as_i64().unwrap_or(0) + offset;
+                    let entry = history["entries"].as_array().and_then(|entries| usize::try_from(index).ok().and_then(|i| entries.get(i)));
+                    let Some(entry) = entry else {
+                        done(Ok(json!({"noNavigation": true})));
+                        return;
+                    };
+                    let url = entry["url"].clone();
+                    handle.call("Page.navigateToHistoryEntry", json!({"entryId": entry["id"]}), move |result| {
+                        done(result.map(|_| json!({"historyUrl": url})));
+                    });
+                });
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn poll_navigation(&mut self, now: Instant) {
+        for (id, answer) in self.navigation_answers.lock().unwrap().drain(..) {
+            let Some(navigation) = self.navigation.as_mut().filter(|n| n.id == id) else { continue };
+            navigation.response = Some(match answer {
+                Ok(value) => value,
+                Err(error) => json!({"errorText": error}),
+            });
+        }
+        let Some(navigation) = &self.navigation else { return };
+        let outcome = match &navigation.response {
+            Some(response) if response["errorText"].as_str().is_some_and(|error| !error.is_empty()) => {
+                Some(Err(response["errorText"].as_str().unwrap().to_string()))
+            }
+            Some(response) if response["noNavigation"] == true => Some(Ok("No history entry in that direction".into())),
+            Some(response) if response["isDownload"] == true => Some(Ok("The URL started a download".into())),
+            Some(response) => {
+                let committed = if let Some(loader) = response["loaderId"].as_str() {
+                    self.tab.loader == loader && !self.tab.loading
+                } else if let Some(url) = response["historyUrl"].as_str() {
+                    (self.tab.url == url || self.tab.loader != navigation.previous_loader) && !self.tab.loading
+                } else {
+                    // Page.navigate omits loaderId for a same-document navigation.
+                    self.tab.loader != navigation.previous_loader && !self.tab.loading
+                        || (response.get("frameId").is_some() && self.tab.url == navigation.destination)
+                };
+                committed.then(|| Ok(format!("Loaded {}", self.tab.url)))
+            }
+            None => None,
+        };
+        let outcome = outcome.or_else(|| (now >= navigation.deadline).then(|| Err(format!("Timed out waiting for navigation at {}", if self.tab.url.is_empty() { &navigation.destination } else { &self.tab.url }))));
+        if let Some(outcome) = outcome {
+            let navigation = self.navigation.take().unwrap();
+            if outcome.is_err() || navigation.response.as_ref().is_some_and(|response| response["noNavigation"] == true) {
+                self.tab.loading = false;
+            }
+            if let Err(error) = &outcome { self.error = Some(error.clone()); }
+            if let Some(reply) = navigation.reply { let _ = reply.send(outcome); }
+        }
+    }
+
+    fn drain_tabs(&mut self) -> bool {
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            for event in tab_events(tab, &mut self.popups) {
+                changed = true;
+                match event {
+                    Event::Loading(_) | Event::Started => tab.loading = true,
+                    Event::Navigated(url, _) => tab.url = url,
+                    Event::Loaded => tab.loading = false,
+                    Event::Title(title) => tab.title = title,
+                    Event::Closed => { tab.closed = true; tab.page = None; }
+                    Event::PageError(_) | Event::DialogChanged => {}
+                }
+            }
+        }
+        self.tabs.retain(|tab| !tab.closed);
+        let mut i = 0;
+        while i < self.popups.len() {
+            match self.popups[i].try_recv() {
+                Ok(Ok(page)) => {
+                    self.popups.remove(i);
+                    configure_page(&page);
+                    let target = page.frame_id.clone();
+                    // Ask for state that may have changed before attachment.
+                    let new_tab = Tab { page: Some(page), main_frame: target, loading: true, ..Tab::default() };
+                    if let Some(active) = self.active_call.take() {
+                        let _ = active.reply.send(Ok("Opened a new browser tab. Call browser_find again.".into()));
+                    }
+                    self.jobs.clear();
+                    self.settling.clear();
+                    self.navigation = None;
+                    self.hide();
+                    self.tabs.push(std::mem::replace(&mut self.tab, new_tab));
+                    self.reset_tab_ui();
+                    self.refresh_tab_state();
+                    changed = true;
+                }
+                Ok(Err(error)) => {
+                    self.popups.remove(i);
+                    self.notice = Some(match error {
+                        StartError::NoBrowser => "The popup needs Chromium".into(),
+                        StartError::Failed(error) => format!("Couldn't open the popup: {error}"),
+                    });
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => { self.popups.remove(i); }
+                Err(mpsc::TryRecvError::Empty) => i += 1,
+            }
+        }
+        if self.tab.closed && !self.tabs.is_empty() {
+            self.switch_tab(self.tabs.len() - 1);
+            self.tabs.retain(|tab| !tab.closed);
+            changed = true;
+        }
+        changed
+    }
+
+    fn refresh_tab_state(&self) {
+        let Some(page) = &self.tab.page else { return };
+        let events = page.handle();
+        let epoch = self.tab.navigation_epoch;
+        // Frame-tree state is delivered through the same event queue as navigation.
+        page.call("Page.getFrameTree", json!({}), move |result| {
+            if let Ok(tree) = result {
+                events.emit("gx.frameState", json!({"frame": tree["frameTree"]["frame"], "epoch": epoch}));
+            }
+        });
+        let events = page.handle();
+        page.call("Runtime.evaluate", json!({"expression": "document.readyState", "returnByValue": true}), move |result| {
+            if result.is_ok_and(|value| value["result"]["value"] == "complete") {
+                events.emit("gx.loaded", json!({"epoch": epoch}));
+            }
+        });
+    }
+
+    fn reset_tab_ui(&mut self) {
+        self.address.set_text(&self.tab.url);
+        self.editing_address = false;
+        self.release_focus();
+        self.error = None;
+        self.failed = false;
+        self.menu = None;
+        self.devtools = Devtools::default();
+        self.keys_to_devtools = false;
+    }
+
+    fn switch_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() { return; }
+        self.cancel_calls("The user switched browser tabs");
+        self.hide();
+        std::mem::swap(&mut self.tab, &mut self.tabs[index]);
+        self.reset_tab_ui();
+    }
+
+    fn close_tab(&mut self) {
+        self.cancel_calls("The user closed the browser tab");
+        self.hide();
+        self.tab = self.tabs.pop().unwrap_or_default();
+        self.reset_tab_ui();
+    }
+
+    fn answer_dialog(&mut self, accept: bool) {
+        let Some(dialog) = self.tab.dialog.take() else { return };
+        if let Some(page) = &self.tab.page {
+            page.send("Page.handleJavaScriptDialog", json!({"accept": accept, "promptText": dialog.prompt.text}));
+        }
+        self.release_focus();
+    }
+
     /// Run a page tool for a job; its answer comes back through `answers`.
-    fn ask(&self, id: u64, page_tool: &str, args: &serde_json::Value) -> Result<(), String> {
-        let w = self.webview.as_ref().ok_or("The browser isn't ready")?;
+    fn ask(&self, id: u64, page_tool: &str, args: &Value) -> Result<(), String> {
+        let page = self.tab.page.as_ref().ok_or("The browser isn't ready")?;
         let mut args = args.clone();
         args["base"] = self.next_ref.load(Ordering::Relaxed).max(1).into();
         let answers = self.answers.clone();
-        w.evaluate_script_with_callback(&browser_mcp::page_script(page_tool, &args), move |raw| {
+        page.eval(&browser_mcp::page_script(page_tool, &args), move |raw| {
             answers.lock().unwrap().push((id, raw));
-        })
-        .map_err(|e| format!("Couldn't run in the page: {e}"))
+        });
+        Ok(())
     }
 
     fn start_job(&mut self, mut job: Job, now: Instant) {
@@ -336,17 +975,10 @@ impl Browser {
                 i += 1;
             }
         }
-        // Typing is checked: smart quotes and the rest can come back.
-        if !self.jobs.iter().any(|j| j.kind == JobKind::Type && j.stage == 1) {
-            if let (Some(saved), Some(w)) = (self.text_switches.take(), &self.webview) {
-                restore_switches(w, saved);
-            }
-        }
     }
 
     /// Move a job on, given a page script's answer or (None) the end of its wait.
     fn advance(&mut self, mut job: Job, answer: Option<String>, now: Instant) {
-        use serde_json::Value;
         let answer = answer.map(|raw| match serde_json::from_str::<Value>(&raw) {
             Ok(v) => v,
             Err(_) => Value::String(raw),
@@ -368,8 +1000,7 @@ impl Browser {
                 };
                 job.desc = a["desc"].as_str().unwrap_or("element").to_string();
                 if !a["offscreen"].as_bool().unwrap_or(false) {
-                    self.agent_input(now);
-                    let _ = self.native(|v| native_click(v, x, y));
+                    self.click_at(x, y);
                 }
                 // Either way, `verify` tells whether it landed and clicks by script if not.
                 job.stage = 1;
@@ -392,13 +1023,9 @@ impl Browser {
                 }
                 job.desc = a["desc"].as_str().unwrap_or("the field").to_string();
                 let text = job.args["text"].as_str().unwrap_or_default().to_string();
-                self.agent_input(now);
-                if self.text_switches.is_none() {
-                    self.text_switches = self.webview.as_ref().map(suspend_switches);
-                }
-                let _ = self.native(|v| native_type(v, &text));
+                self.type_keys(&text);
                 job.stage = 1;
-                job.wait = Some(now + Duration::from_millis(250 + 4 * text.chars().count().min(500) as u64));
+                job.wait = Some(now + Duration::from_millis(200 + 2 * text.chars().count().min(500) as u64));
                 self.jobs.push(job);
             }
             (JobKind::Type, 1, false) => self.ask_next(job, "typed"),
@@ -410,9 +1037,8 @@ impl Browser {
                     Some(note) => text = format!("{text}. {note}"),
                 }
                 if job.args["submit"].as_bool() == Some(true) {
-                    self.agent_input(now);
-                    if self.native(|v| native_press(v, "Enter")).is_err() {
-                        let _ = self.ask(0, "enter", &job.args);
+                    if let Some(page) = &self.tab.page {
+                        cdp::press(page, 0, &cdp::key_def("Enter", false).unwrap());
                     }
                     self.settle(reply, format!("{text} and pressed Enter"), now);
                 } else {
@@ -421,14 +1047,17 @@ impl Browser {
             }
             (JobKind::Press, _, _) => {
                 let key = job.args["key"].as_str().unwrap_or_default().to_string();
-                self.agent_input(now);
-                match self.native(|v| native_press(v, &key)) {
-                    Ok(()) => {
+                match (cdp::parse_combo(&key), &self.tab.page) {
+                    (Ok((bits, def)), Some(page)) => {
+                        cdp::press(page, bits, &def);
                         let at = a["desc"].as_str().map(|d| format!(" in {d}")).unwrap_or_default();
                         self.settle(reply, format!("Pressed {key}{at}"), now);
                     }
-                    Err(e) => {
+                    (Err(e), _) => {
                         let _ = reply.send(Err(e));
+                    }
+                    (_, None) => {
+                        let _ = reply.send(Err("The browser isn't ready".into()));
                     }
                 }
             }
@@ -458,21 +1087,39 @@ impl Browser {
         });
     }
 
-    fn agent_input(&mut self, now: Instant) {
-        self.agent_input_until = Some(now + Duration::from_millis(1500));
+    /// A real left click at a point in the page's CSS pixels.
+    fn click_at(&self, x: f64, y: f64) {
+        let Some(page) = &self.tab.page else { return };
+        page.send("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y}));
+        for kind in ["mousePressed", "mouseReleased"] {
+            page.send("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": if kind == "mousePressed" { 1 } else { 0 }, "clickCount": 1}));
+        }
     }
 
-    fn native(&self, f: impl FnOnce(&WebView) -> Result<(), String>) -> Result<(), String> {
-        f(self.webview.as_ref().ok_or("The browser isn't ready")?)
+    /// Type text as key presses into whatever has focus.
+    fn type_keys(&self, text: &str) {
+        let Some(page) = &self.tab.page else { return };
+        if text.chars().count() > 256 {
+            page.send("Input.insertText", json!({"text": text}));
+            return;
+        }
+        for c in text.chars() {
+            match c {
+                '\n' | '\r' => cdp::press(page, 0, &cdp::key_def("Enter", false).unwrap()),
+                '\t' => cdp::press(page, 0, &cdp::key_def("Tab", false).unwrap()),
+                c => cdp::press(page, 0, &cdp::char_def(c, false)),
+            }
+        }
     }
 
     fn set_url(&mut self, url: String) {
         // The empty page the view starts on isn't somewhere you went.
-        if url == "about:blank" && self.url.is_empty() {
+        if url == "about:blank" && self.tab.url.is_empty() {
             return;
         }
-        if url != self.url {
-            self.url = url.clone();
+        if url != self.tab.url {
+            self.menu = None;
+            self.tab.url = url.clone();
             if !self.editing_address {
                 self.address.set_text(&url);
             }
@@ -482,185 +1129,398 @@ impl Browser {
     /// Load an address, a URL without a scheme, or search words.
     pub fn go(&mut self, input: &str) {
         let url = normalize(input);
-        if url.is_empty() {
-            return;
-        }
-        self.url = url.clone();
+        if url.is_empty() { return; }
+        self.cancel_calls("The user navigated the browser");
+        self.tab.url = url.clone();
         self.address.set_text(&url);
         self.editing_address = false;
-        self.loading = true;
-        if let Some(w) = &self.webview {
-            let _ = w.load_url(&url);
+        self.notice = None;
+        if self.tab.page.is_some() {
+            self.navigate("open", &url, None);
+        } else if self.failed && !self.no_browser {
+            self.failed = false;
+            self.error = None;
         }
     }
 
-    pub fn back(&self) {
-        self.run("history.back()");
+    pub fn back(&mut self) {
+        self.cancel_calls("The user navigated the browser");
+        self.navigate("back", "", None);
     }
 
-    pub fn forward(&self) {
-        self.run("history.forward()");
+    pub fn forward(&mut self) {
+        self.cancel_calls("The user navigated the browser");
+        self.navigate("forward", "", None);
     }
 
-    pub fn reload(&self) {
-        if let Some(w) = &self.webview {
-            let _ = w.reload();
+    pub fn reload(&mut self) {
+        self.cancel_calls("The user reloaded the browser");
+        if self.tab.page.is_some() {
+            self.navigate("reload", "", None);
+        } else if !self.no_browser {
+            self.failed = false;
+            self.error = None;
         }
+    }
+
+    fn stop(&mut self) {
+        self.cancel_calls("The user stopped the page");
+        if let Some(p) = &self.tab.page {
+            p.send("Page.stopLoading", json!({}));
+        }
+        self.tab.loading = false;
     }
 
     fn run(&self, js: &str) {
-        if let Some(w) = &self.webview {
-            let _ = w.evaluate_script(js);
+        if let Some(p) = &self.tab.page {
+            p.send("Runtime.evaluate", json!({"expression": js, "userGesture": true}));
         }
     }
 
     /// Give keyboard focus back to gx after the page had it.
     pub fn release_focus(&mut self) {
         self.page_focused = false;
-        if let Some(w) = &self.webview {
-            let _ = w.focus_parent();
-        }
     }
 
-    /// Create the web view the first time the panel shows. It needs the
-    /// native window, which only a render pass has.
+    /// Start the page the first time the panel shows.
     pub fn ensure(&mut self, window: &Window) {
-        if self.webview.is_some() || !self.open {
+        self.ensure_at(window.scale_factor());
+    }
+
+    fn ensure_at(&mut self, scale: f32) {
+        self.scale = scale;
+        if !self.open || self.tab.page.is_some() || self.starting.is_some() || self.downloading.is_some() || self.failed {
             return;
         }
-        let events = self.events.clone();
-        let (e1, e2, e3, e4) = (events.clone(), events.clone(), events.clone(), events);
-        let start = if self.url.is_empty() { "about:blank".to_string() } else { self.url.clone() };
-        let built = WebViewBuilder::new()
-            .with_url(start)
-            .with_bounds(Rect { position: dpi::LogicalPosition::new(0, 0).into(), size: dpi::LogicalSize::new(1, 1).into() })
-            .with_accept_first_mouse(true)
-            .with_focused(false)
-            .with_on_page_load_handler(move |event, url| {
-                e1.borrow_mut().push(match event {
-                    PageLoadEvent::Started => Event::Loading(url),
-                    PageLoadEvent::Finished => Event::Loaded(url),
-                });
+        let (tx, rx) = mpsc::channel();
+        self.starting = Some(rx);
+        std::thread::Builder::new()
+            .name("gx-browser-start".into())
+            .spawn(move || {
+                let _ = tx.send(cdp::open_page("about:blank", scale));
             })
-            .with_document_title_changed_handler(move |title| e2.borrow_mut().push(Event::Title(title)))
-            // Links that open a new window load here instead.
-            .with_new_window_req_handler(move |url, _| {
-                e3.borrow_mut().push(Event::NewWindow(url));
-                NewWindowResponse::Deny
-            })
-            // gx can't see clicks that land on the page, so the page says when
-            // it takes focus; gx then lets typing keys through to it.
-            .with_initialization_script(
-                "addEventListener('mousedown', () => window.ipc.postMessage('focus'), true);\
-                 addEventListener('focusin', () => window.ipc.postMessage('focus'), true);\
-                 (() => {\
-                   const send = (t) => { try { window.ipc.postMessage('error:' + String(t).slice(0, 2000)); } catch (_) {} };\
-                   addEventListener('error', (e) => { if (e.error || e.message) send((e.error && e.error.stack) || e.message); });\
-                   addEventListener('unhandledrejection', (e) => send('Unhandled rejection: ' + ((e.reason && e.reason.stack) || e.reason)));\
-                   const ce = console.error;\
-                   console.error = function (...a) {\
-                     send(a.map((x) => (x && x.stack) || (typeof x === 'object' ? (() => { try { return JSON.stringify(x); } catch (_) { return String(x); } })() : String(x))).join(' '));\
-                     return ce.apply(this, a);\
-                   };\
-                 })();",
-            )
-            .with_ipc_handler(move |req| {
-                let body = req.body();
-                if body == "focus" {
-                    e4.borrow_mut().push(Event::Focused);
-                } else if let Some(err) = body.strip_prefix("error:") {
-                    e4.borrow_mut().push(Event::PageError(err.to_string()));
-                }
-            })
-            .build_as_child(window);
-        match built {
-            Ok(w) => {
-                self.webview = Some(w);
-                // A new web view starts out showing.
-                self.visible = true;
-                self.error = None;
-            }
-            Err(e) => self.error = Some(format!("Couldn't start the browser: {e}")),
-        }
-        self.placed = None;
+            .ok();
     }
 
-    /// Move the web view onto the area the panel reserved, and hide it while
-    /// something gx draws (a menu, the palette) needs to sit on top.
-    pub fn place(&mut self, bounds: Bounds<Pixels>, show: bool) {
-        let Some(w) = &self.webview else { return };
-        if self.placed != Some(bounds) {
-            let rect = Rect {
-                position: dpi::LogicalPosition::new(f64::from(bounds.origin.x), f64::from(bounds.origin.y)).into(),
-                size: dpi::LogicalSize::new(f64::from(bounds.size.width), f64::from(bounds.size.height)).into(),
-            };
-            let _ = w.set_bounds(rect);
-            self.placed = Some(bounds);
+    /// Download Chromium for gx's own use.
+    fn download(&mut self) {
+        if self.downloading.is_some() {
+            return;
         }
-        if self.visible != show {
-            let _ = w.set_visible(show);
-            self.visible = show;
-        }
+        let (tx, rx) = mpsc::channel();
+        self.downloading = Some(rx);
+        self.error = None;
+        std::thread::Builder::new()
+            .name("gx-chromium-download".into())
+            .spawn(move || {
+                let _ = tx.send(cdp::download());
+            })
+            .ok();
     }
 
+    /// The area the page is drawn in, from a paint pass: keep the page's
+    /// viewport matched to it, and free textures of replaced frames.
+    fn place(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
+        for old in self.retired.drain(..) {
+            let _ = window.drop_image(old);
+        }
+        self.surface = bounds;
+        let Some(page) = &self.tab.page else { return };
+        fit(page, bounds, window.scale_factor(), &mut self.tab.metrics, &mut self.tab.casting);
+    }
+
+    /// Like `place`, for DevTools' area.
+    fn place_devtools(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
+        let d = &mut self.devtools;
+        for old in d.retired.drain(..) {
+            let _ = window.drop_image(old);
+        }
+        d.surface = bounds;
+        let Some(page) = &d.page else { return };
+        fit(page, bounds, window.scale_factor(), &mut d.metrics, &mut d.casting);
+    }
+
+    /// Stop streaming frames while the panel isn't showing.
     pub fn hide(&mut self) {
-        if let Some(w) = &self.webview {
-            if self.visible {
-                let _ = w.set_visible(false);
-                self.visible = false;
+        if self.tab.casting {
+            if let Some(p) = &self.tab.page {
+                p.send("Page.stopScreencast", json!({}));
+            }
+            self.tab.casting = false;
+        }
+        if self.devtools.casting {
+            if let Some(p) = &self.devtools.page {
+                p.send("Page.stopScreencast", json!({}));
+            }
+            self.devtools.casting = false;
+        }
+        self.menu = None;
+    }
+
+    pub fn take_copied(&mut self) -> Option<String> {
+        self.copied.lock().unwrap().take()
+    }
+
+    /// A point in the window → the page's CSS pixels.
+    fn page_point(&self, p: gpui::Point<Pixels>) -> (f64, f64) {
+        (f64::from(p.x - self.surface.origin.x), f64::from(p.y - self.surface.origin.y))
+    }
+
+    fn mouse(&mut self, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) {
+        if let Some(page) = &self.tab.page {
+            send_mouse(page, self.surface.origin, self.held, kind, pos, button, clicks, m);
+        }
+    }
+
+    fn devtools_mouse(&mut self, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) {
+        let d = &self.devtools;
+        if let Some(page) = &d.page {
+            send_mouse(page, d.surface.origin, d.held, kind, pos, button, clicks, m);
+        }
+    }
+
+    /// The page keys and clipboard shortcuts go to: DevTools if it was clicked last.
+    fn key_target(&self) -> Option<&Page> {
+        if self.keys_to_devtools {
+            self.devtools.page.as_ref()
+        } else {
+            self.tab.page.as_ref()
+        }
+    }
+
+    /// Ask the page what's under a right-click; the menu shows when it answers.
+    fn request_menu(&mut self, pos: gpui::Point<Pixels>) {
+        self.menu = None;
+        let Some(page) = &self.tab.page else { return };
+        if self.tab.url.is_empty() {
+            return;
+        }
+        let (x, y) = self.page_point(pos);
+        let slot = self.pending_menu.clone();
+        page.eval(&menu_script(x, y), move |raw| {
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else { return };
+            if !v.is_object() {
+                return;
+            }
+            let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+            let rect = v["rect"].as_array().filter(|r| r.len() == 4).map(|r| {
+                let n = |i: usize| r[i].as_f64().unwrap_or_default();
+                [n(0), n(1), n(2), n(3)]
+            });
+            *slot.lock().unwrap() = Some(Menu {
+                at: pos,
+                link: text("link"),
+                image: text("image"),
+                image_rect: rect,
+                editable: v["editable"].as_bool().unwrap_or_default(),
+                selection: text("selection"),
+            });
+        });
+    }
+
+    /// Copy an image: the file itself when the page has it and it's PNG,
+    /// JPEG or GIF, otherwise what's on screen.
+    fn copy_image(&self, src: String, rect: Option<[f64; 4]>) {
+        let Some(page) = &self.tab.page else { return };
+        let slot = self.copied_image.clone();
+        if let Some(data) = src.strip_prefix("data:").and_then(|d| d.split_once(";base64,")).map(|(_, b)| b) {
+            if let Some(img) = base64_bytes(data).and_then(clipboard_image) {
+                *slot.lock().unwrap() = Some(img);
+                return;
             }
         }
+        let handle = page.handle();
+        page.call("Page.getResourceContent", json!({"frameId": page.target, "url": src}), move |r| {
+            let bytes = r.ok().and_then(|v| {
+                let c = v["content"].as_str()?;
+                if v["base64Encoded"].as_bool() == Some(true) { base64_bytes(c) } else { Some(c.as_bytes().to_vec()) }
+            });
+            if let Some(img) = bytes.and_then(clipboard_image) {
+                *slot.lock().unwrap() = Some(img);
+                return;
+            }
+            let Some([x, y, w, h]) = rect.filter(|r| r[2] >= 1. && r[3] >= 1.) else { return };
+            handle.call(
+                "Page.captureScreenshot",
+                json!({"format": "png", "clip": {"x": x, "y": y, "width": w, "height": h, "scale": 1}}),
+                move |r| {
+                    if let Some(b) = r.ok().and_then(|v| v["data"].as_str().and_then(base64_bytes)) {
+                        *slot.lock().unwrap() = Some(gpui::Image::from_bytes(gpui::ImageFormat::Png, b));
+                    }
+                },
+            );
+        });
+    }
+
+    /// Open DevTools under the page; with `reveal`, select the element last right-clicked.
+    fn inspect(&mut self, reveal: bool) {
+        let Some(page) = &self.tab.page else { return };
+        if reveal {
+            let slot = self.devtools.reveal.clone();
+            let handle = page.handle();
+            page.call("Runtime.evaluate", json!({"expression": "window.__gxContextElement"}), move |r| {
+                let Some(id) = r.ok().and_then(|v| v["result"]["objectId"].as_str().map(str::to_string)) else { return };
+                handle.call("DOM.describeNode", json!({"objectId": id}), move |r| {
+                    if let Some(node) = r.ok().and_then(|v| v["node"]["backendNodeId"].as_i64()) {
+                        *slot.lock().unwrap() = Some(node);
+                    }
+                });
+            });
+            self.devtools.reveal_tries = 0;
+            self.devtools.next_reveal = None;
+        }
+        self.devtools.open = true;
+        if self.devtools.page.is_some() || self.devtools.starting.is_some() {
+            return;
+        }
+        self.devtools.error = None;
+        let url = page.devtools_url();
+        let scale = if self.scale > 0. { self.scale } else { 2. };
+        let (tx, rx) = mpsc::channel();
+        self.devtools.starting = Some(rx);
+        std::thread::Builder::new()
+            .name("gx-devtools-start".into())
+            .spawn(move || {
+                let _ = tx.send(cdp::open_page(&url, scale));
+            })
+            .ok();
+    }
+
+    pub fn close_devtools(&mut self) {
+        // Dropping the page closes it; DevTools loads afresh next time.
+        self.devtools = Devtools::default();
+        self.keys_to_devtools = false;
+    }
+
+    /// DevTools' frames, its start, and selecting an element in it.
+    fn drain_devtools(&mut self) -> bool {
+        let mut changed = false;
+        let d = &mut self.devtools;
+        if let Some(rx) = &d.starting {
+            match rx.try_recv() {
+                Ok(Ok(page)) => {
+                    page.send("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
+                    // Match gx's light panel.
+                    page.send("Emulation.setEmulatedMedia", json!({"features": [{"name": "prefers-color-scheme", "value": "light"}]}));
+                    d.starting = None;
+                    d.page = Some(page);
+                    d.metrics = None;
+                    d.casting = false;
+                    changed = true;
+                }
+                Ok(Err(e)) => {
+                    d.starting = None;
+                    d.error = Some(match e {
+                        StartError::NoBrowser => "DevTools needs Chromium.".into(),
+                        StartError::Failed(e) => format!("Couldn't open DevTools: {e}"),
+                    });
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => d.starting = None,
+            }
+        }
+        let Some(page) = &d.page else { return changed };
+        for (method, _) in page.events() {
+            if method == "gx.closed" {
+                d.page = None;
+                d.error = Some("DevTools closed.".into());
+                return true;
+            }
+        }
+        if let Some(f) = page.take_frame() {
+            if let Some(old) = d.frame.replace(f.image) {
+                d.retired.push(old);
+            }
+            changed = true;
+        }
+        let node = *d.reveal.lock().unwrap();
+        let now = Instant::now();
+        if let Some(node) = node {
+            if !d.revealing.load(Ordering::Relaxed) && d.next_reveal.is_none_or(|t| now >= t) {
+                if d.reveal_tries >= 40 {
+                    *d.reveal.lock().unwrap() = None;
+                } else {
+                    d.reveal_tries += 1;
+                    d.next_reveal = Some(now + Duration::from_millis(250));
+                    d.revealing.store(true, Ordering::Relaxed);
+                    let (slot, busy) = (d.reveal.clone(), d.revealing.clone());
+                    page.call(
+                        "Runtime.evaluate",
+                        json!({"expression": reveal_script(node), "awaitPromise": true, "returnByValue": true}),
+                        move |r| {
+                            if r.is_ok_and(|v| v["result"]["value"] == "ok") {
+                                let mut s = slot.lock().unwrap();
+                                if *s == Some(node) {
+                                    *s = None;
+                                }
+                            }
+                            busy.store(false, Ordering::Relaxed);
+                        },
+                    );
+                }
+            }
+        }
+        changed
+    }
+
+    /// Ask the page what cursor belongs under the mouse, at most every 80ms.
+    fn sample_cursor(&mut self, pos: gpui::Point<Pixels>) {
+        let now = Instant::now();
+        if self.last_hover.is_some_and(|t| now - t < Duration::from_millis(80)) {
+            return;
+        }
+        self.last_hover = Some(now);
+        let Some(page) = &self.tab.page else { return };
+        let (x, y) = self.page_point(pos);
+        let slot = self.hover_cursor.clone();
+        page.eval(
+            &format!(
+                "(() => {{ const e = document.elementFromPoint({x}, {y}); if (!e) return ''; const c = getComputedStyle(e).cursor;\
+                   if (c !== 'auto') return c; return (e.isContentEditable || e.tagName === 'INPUT' || e.tagName === 'TEXTAREA') ? 'text' : ''; }})()"
+            ),
+            move |raw| *slot.lock().unwrap() = browser_mcp::decode(&raw),
+        );
+    }
+
+    fn cursor(&self) -> CursorStyle {
+        match self.hover_cursor.lock().unwrap().as_str() {
+            "pointer" => CursorStyle::PointingHand,
+            "text" | "vertical-text" => CursorStyle::IBeam,
+            "crosshair" => CursorStyle::Crosshair,
+            "grab" => CursorStyle::OpenHand,
+            "grabbing" => CursorStyle::ClosedHand,
+            "not-allowed" | "no-drop" => CursorStyle::OperationNotAllowed,
+            "ew-resize" | "col-resize" | "e-resize" | "w-resize" => CursorStyle::ResizeLeftRight,
+            "ns-resize" | "row-resize" | "n-resize" | "s-resize" => CursorStyle::ResizeUpDown,
+            _ => CursorStyle::Arrow,
+        }
+    }
+
+    /// Copy (or cut) the page's selection to gx's clipboard.
+    fn copy_selection(&self, cut: bool) {
+        let Some(page) = self.key_target() else { return };
+        let slot = self.copied.clone();
+        page.eval(&selection_script(cut), move |raw| {
+            let text = browser_mcp::decode(&raw);
+            if !text.is_empty() && !text.starts_with("Error:") {
+                *slot.lock().unwrap() = Some(text);
+            }
+        });
+    }
+
+    fn page_ready(&self) -> bool {
+        self.open && self.page_focused && self.tab.page.is_some()
     }
 }
 
-#[cfg(target_os = "macos")]
-fn native_click(w: &WebView, x: f64, y: f64) -> Result<(), String> {
-    crate::native_input::click(&crate::native_input::view_of(w), x, y)
-}
-
-#[cfg(target_os = "macos")]
-fn native_type(w: &WebView, text: &str) -> Result<(), String> {
-    crate::native_input::type_text(&crate::native_input::view_of(w), text)
-}
-
-#[cfg(target_os = "macos")]
-fn suspend_switches(w: &WebView) -> TextSwitches {
-    crate::native_input::suspend_substitutions(&crate::native_input::view_of(w))
-}
-
-#[cfg(target_os = "macos")]
-fn restore_switches(w: &WebView, saved: TextSwitches) {
-    crate::native_input::restore_substitutions(&crate::native_input::view_of(w), saved)
-}
-
-#[cfg(target_os = "macos")]
-fn native_press(w: &WebView, key: &str) -> Result<(), String> {
-    crate::native_input::press(&crate::native_input::view_of(w), key)
-}
-
-// Elsewhere there's no real input yet: clicks and typing fall back to
-// script events, and browser_press says it can't.
-#[cfg(not(target_os = "macos"))]
-fn native_click(_: &WebView, _: f64, _: f64) -> Result<(), String> {
-    Err("Real input isn't available here".into())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn native_type(_: &WebView, _: &str) -> Result<(), String> {
-    Err("Real input isn't available here".into())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn suspend_switches(_: &WebView) -> TextSwitches {
-    TextSwitches
-}
-
-#[cfg(not(target_os = "macos"))]
-fn restore_switches(_: &WebView, _: TextSwitches) {}
-
-#[cfg(not(target_os = "macos"))]
-fn native_press(_: &WebView, _: &str) -> Result<(), String> {
-    Err("Pressing keys isn't available here".into())
+/// A console argument as text.
+fn remote_text(o: &Value) -> String {
+    match &o["value"] {
+        Value::String(s) => s.clone(),
+        Value::Null => o["description"].as_str().unwrap_or(o["type"].as_str().unwrap_or_default()).to_string(),
+        v => v.to_string(),
+    }
 }
 
 /// "example.com" → https, "localhost:3000" → http, anything with spaces or
@@ -681,7 +1541,12 @@ pub fn normalize(input: &str) -> String {
     if !s.contains(' ') && host.contains('.') && !host.ends_with('.') {
         return format!("https://{s}");
     }
-    let q: String = s
+    search_url(s)
+}
+
+/// A web search for `q`.
+fn search_url(q: &str) -> String {
+    let q: String = q
         .bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
@@ -698,6 +1563,20 @@ pub fn panel_width(window_w: f32) -> f32 {
 }
 
 impl Gx {
+    pub fn set_agent_browser_paused(&mut self, paused: bool) {
+        self.browser.agent_paused = paused;
+        if let Some(server) = &self.browser_mcp { server.pause_browser(paused); }
+        if paused { self.browser.cancel_calls("Browser control is with the user"); }
+    }
+
+    pub fn reset_browser_session(&mut self) {
+        self.browser.cancel_calls("The conversation has changed");
+        let scale = self.browser.scale;
+        self.browser.hide();
+        self.browser = Browser { scale, ..Browser::default() };
+        if let Some(server) = &self.browser_mcp { server.new_session(self.builtin_browser_on()); }
+    }
+
     pub fn toggle_browser(&mut self) {
         if self.browser.open {
             self.close_browser();
@@ -711,7 +1590,7 @@ impl Gx {
         self.browser.open = true;
         match url {
             Some(u) => self.browser.go(u),
-            None if self.browser.url.is_empty() => {
+            None if self.browser.tab.url.is_empty() => {
                 self.browser.editing_address = true;
                 self.browser.address.set_text("");
             }
@@ -726,26 +1605,350 @@ impl Gx {
         self.browser.release_focus();
     }
 
+    /// Keys while the page has focus. Named keys and shortcuts go to the page
+    /// here; typed text arrives through the input handler
+    /// (`browser_insert_text`), so dead keys and IMEs compose first.
+    pub fn browser_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() || self.settings || self.browser.tab.dialog.is_some() || !self.browser.page_ready() {
+            return;
+        }
+        let ks = &ev.keystroke;
+        let m = ks.modifiers;
+        let key = ks.key.as_str();
+        if self.browser.menu.is_some() && key == "escape" {
+            self.browser.menu = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        // ⌥⌘I (Ctrl+Shift+I elsewhere) toggles DevTools, as in Chrome.
+        let devtools_keys = if cfg!(target_os = "macos") { m.platform && m.alt } else { m.control && m.shift };
+        if devtools_keys && key == "i" {
+            if self.browser.devtools.open {
+                self.browser.close_devtools();
+            } else {
+                self.browser.inspect(false);
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let clip = if cfg!(target_os = "macos") { m.platform } else { m.control };
+        if clip && !m.alt {
+            match key {
+                "c" if !m.shift => {
+                    self.browser.copy_selection(false);
+                    cx.stop_propagation();
+                    return;
+                }
+                "x" => {
+                    self.browser.copy_selection(true);
+                    cx.stop_propagation();
+                    return;
+                }
+                "v" => {
+                    self.browser_paste(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let Some(page) = self.browser.key_target() else { return };
+        let bits = cdp::modifier_bits(&m);
+        if m.platform {
+            // ⌘ editing keys; other ⌘ shortcuts stay gx's.
+            if let Some(def) = cdp::key_def(key, m.shift).filter(|d| cdp::mac_command(bits, &d.key).is_some()) {
+                cdp::press(page, bits, &shortcut(def));
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let named = key.chars().count() > 1 && key != "space";
+        if named {
+            if let Some(def) = cdp::key_def(key, m.shift) {
+                let def = if m.control || m.alt { shortcut(def) } else { def };
+                cdp::press(page, bits, &def);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        // Control (and Alt without a character of its own) make a shortcut, not typing.
+        if m.control || (m.alt && ks.key_char.is_none()) {
+            if let Some(c) = key.chars().next() {
+                cdp::press(page, bits, &shortcut(cdp::char_def(c, m.shift)));
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    /// Text from the platform input handler (typing, IME commits). True if
+    /// the page took it.
+    pub fn browser_insert_text(&mut self, text: &str) -> bool {
+        if self.palette.is_some() || self.settings || self.browser.tab.dialog.is_some() || !self.browser.page_ready() {
+            return false;
+        }
+        let Some(page) = self.browser.key_target() else { return false };
+        let mut chars = text.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => cdp::press(page, 0, &cdp::char_def(c, false)),
+            (Some(_), Some(_)) => page.send("Input.insertText", json!({"text": text})),
+            _ => {}
+        }
+        true
+    }
+
+    fn browser_paste(&mut self, cx: &mut Context<Self>) {
+        if let (Some(text), Some(page)) = (cx.read_from_clipboard().and_then(|c| c.text()), self.browser.key_target()) {
+            page.send("Input.insertText", json!({"text": text}));
+        }
+    }
+
+    fn browser_menu_act(&mut self, act: MenuAct, cx: &mut Context<Self>) {
+        self.browser.menu = None;
+        self.browser.keys_to_devtools = false;
+        match act {
+            MenuAct::Open(url) => self.browser.go(&url),
+            MenuAct::OpenOutside(url) => cx.open_url(&url),
+            MenuAct::CopyText(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            MenuAct::CopyImage(src, rect) => self.browser.copy_image(src, rect),
+            MenuAct::Cut => self.browser.copy_selection(true),
+            MenuAct::Paste => self.browser_paste(cx),
+            MenuAct::SelectAll => self.browser.run("document.execCommand('selectAll')"),
+            MenuAct::Search(q) => self.browser.go(&search_url(&q)),
+            MenuAct::Back => self.browser.back(),
+            MenuAct::Forward => self.browser.forward(),
+            MenuAct::Reload => self.browser.reload(),
+            MenuAct::Inspect => self.browser.inspect(true),
+        }
+        cx.notify();
+    }
+
+    /// The right-click menu, placed at the click inside the page area.
+    fn render_page_menu(&self, menu: &Menu, cx: &mut Context<Self>) -> AnyElement {
+        let mut groups: Vec<Vec<(&'static str, MenuAct)>> = Vec::new();
+        if !menu.link.is_empty() {
+            groups.push(vec![
+                ("Open Link", MenuAct::Open(menu.link.clone())),
+                ("Open Link in Default Browser", MenuAct::OpenOutside(menu.link.clone())),
+                ("Copy Link Address", MenuAct::CopyText(menu.link.clone())),
+            ]);
+        }
+        if !menu.image.is_empty() {
+            groups.push(vec![
+                ("Open Image", MenuAct::Open(menu.image.clone())),
+                ("Open Image in Default Browser", MenuAct::OpenOutside(menu.image.clone())),
+                ("Copy Image", MenuAct::CopyImage(menu.image.clone(), menu.image_rect)),
+                ("Copy Image Address", MenuAct::CopyText(menu.image.clone())),
+            ]);
+        }
+        let selected = !menu.selection.trim().is_empty();
+        if menu.editable {
+            let mut g = Vec::new();
+            if selected {
+                g.push(("Cut", MenuAct::Cut));
+                g.push(("Copy", MenuAct::CopyText(menu.selection.clone())));
+            }
+            g.push(("Paste", MenuAct::Paste));
+            g.push(("Select All", MenuAct::SelectAll));
+            groups.push(g);
+        } else if selected {
+            groups.push(vec![("Copy", MenuAct::CopyText(menu.selection.clone())), ("Search the Web", MenuAct::Search(menu.selection.trim().to_string()))]);
+        }
+        if groups.is_empty() {
+            groups.push(vec![
+                ("Back", MenuAct::Back),
+                ("Forward", MenuAct::Forward),
+                ("Reload", MenuAct::Reload),
+                ("Copy Page Address", MenuAct::CopyText(self.browser.tab.url.clone())),
+            ]);
+        }
+        groups.push(vec![("Inspect", MenuAct::Inspect)]);
+
+        let rows: usize = groups.iter().map(Vec::len).sum();
+        let (w, h) = (236., rows as f32 * 29. + (groups.len() - 1) as f32 * 9. + 14.);
+        let area = self.browser.surface;
+        let (aw, ah) = (f32::from(area.size.width), f32::from(area.size.height));
+        let (mut x, mut y) = (f32::from(menu.at.x - area.origin.x), f32::from(menu.at.y - area.origin.y));
+        if x + w > aw - 4. {
+            x = (x - w).max(4.);
+        }
+        if y + h > ah - 4. {
+            y = (y - h).max(4.);
+        }
+        let mut panel = crate::menu_panel()
+            .id("browser-menu")
+            .w(px(w))
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.browser.menu = None;
+                cx.notify();
+            }));
+        let mut n = 0u64;
+        for (i, group) in groups.into_iter().enumerate() {
+            if i > 0 {
+                panel = panel.child(div().h(px(1.)).mx_1().my_1().bg(rgba(0x0000000f)));
+            }
+            for (label, act) in group {
+                n += 1;
+                panel = panel.child(
+                    crate::menu_row(gpui::ElementId::NamedInteger("browser-menu".into(), n), false)
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| this.browser_menu_act(act.clone(), cx))),
+                );
+            }
+        }
+        div().absolute().left(px(x)).top(px(y)).child(panel).into_any_element()
+    }
+
+    /// DevTools docked under the page.
+    fn render_devtools(&self, cx: &mut Context<Self>) -> AnyElement {
+        let d = &self.browser.devtools;
+        let view = cx.entity();
+        let surface = canvas(
+            move |bounds, _, _| bounds,
+            move |_, bounds, window, cx| {
+                view.update(cx, |this, _| this.browser.place_devtools(bounds, window));
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+        let mut area = div().id("devtools-page").relative().flex_1().min_h_0().bg(rgb(0xffffff)).child(surface);
+        if let Some(frame) = &d.frame {
+            area = area.child(img(ImageSource::Render(frame.clone())).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));
+        }
+        let note = d.error.clone().or_else(|| (d.frame.is_none()).then(|| "Opening DevTools…".to_string()));
+        if let Some(note) = note {
+            area = area.child(div().absolute().top(px(14.)).left(px(14.)).text_size(px(12.5)).text_color(rgb(FAINT)).child(note));
+        }
+        if d.page.is_some() {
+            area = area
+                .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.set_agent_browser_paused(true);
+                    window.focus(&this.focus);
+                    this.browser.page_focused = true;
+                    this.browser.keys_to_devtools = true;
+                    this.browser.editing_address = false;
+                    this.browser.menu = None;
+                    this.bench.blur();
+                    this.browser.devtools.held = Some(ev.button);
+                    this.browser.devtools_mouse("mousePressed", ev.position, Some(ev.button), ev.click_count, &ev.modifiers);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
+                    this.browser.devtools_mouse("mouseMoved", ev.position, ev.pressed_button, 0, &ev.modifiers);
+                }))
+                .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, _| {
+                    let d = &this.browser.devtools;
+                    if let Some(page) = &d.page {
+                        send_wheel(page, d.surface.origin, ev);
+                    }
+                }));
+            for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+                let up = move |this: &mut Gx, ev: &MouseUpEvent, _: &mut Window, _: &mut Context<Gx>| {
+                    if this.browser.devtools.held.take().is_some() {
+                        this.browser.devtools_mouse("mouseReleased", ev.position, Some(ev.button), ev.click_count, &ev.modifiers);
+                    }
+                };
+                area = area.on_mouse_up(button, cx.listener(up)).on_mouse_up_out(button, cx.listener(up));
+            }
+        }
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(28.))
+            .pl_3()
+            .pr_1()
+            .flex_none()
+            .border_b_1()
+            .border_color(rgba(0x0000000f))
+            .text_size(px(12.))
+            .text_color(rgb(MUTED))
+            .child("DevTools")
+            .child(
+                div()
+                    .id("devtools-close")
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .hover(|s| s.bg(rgb(HOVER_BG)))
+                    .cursor_pointer()
+                    .child(gpui::svg().path("icons/close.svg").size(px(12.)).text_color(rgb(MUTED)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.browser.close_devtools();
+                        cx.notify();
+                    })),
+            );
+        div()
+            .id("devtools")
+            .flex_none()
+            .h(relative(0.45))
+            .mx_3()
+            .mb_3()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgba(0x0000000f))
+            .child(header)
+            .child(area)
+            .into_any_element()
+    }
+
+    pub fn browser_has_focus(&self) -> bool {
+        self.palette.is_none() && !self.settings && self.browser.tab.dialog.is_none() && self.browser.page_ready()
+    }
+
+    fn render_browser_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.browser.tabs.is_empty() { return None; }
+        let b = &self.browser;
+        let title = |tab: &Tab| if !tab.title.is_empty() { tab.title.clone() } else if !tab.url.is_empty() { tab.url.clone() } else { "New tab".into() };
+        let mut row = div().flex().gap_1().px_3().pb_2().text_size(px(11.)).overflow_hidden();
+        for (index, tab) in b.tabs.iter().enumerate() {
+            row = row.child(div().id(("browser-tab", index)).px_2().py_1().max_w(px(140.)).overflow_hidden()
+                .whitespace_nowrap().text_ellipsis().rounded_md().cursor_pointer().text_color(rgb(MUTED))
+                .hover(|style| style.bg(rgb(HOVER_BG))).child(title(tab))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_agent_browser_paused(true);
+                    this.browser.switch_tab(index); cx.notify();
+                })));
+        }
+        row = row.child(div().px_2().py_1().rounded_md().bg(rgb(HOVER_BG)).flex().gap_2().min_w_0()
+            .child(div().max_w(px(140.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title(&b.tab)))
+            .child(div().id("close-browser-tab").cursor_pointer().child("×")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_agent_browser_paused(true);
+                    this.browser.close_tab(); cx.notify();
+                }))));
+        Some(row.into_any_element())
+    }
+
     pub fn render_browser(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let b = &self.browser;
-        let icon = |id: &'static str, label: &'static str| {
+        let icon = |id: &'static str, path: &'static str| {
             div()
                 .id(id)
-                .size(px(26.))
+                .size(px(28.))
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded_md()
-                .text_size(px(14.))
                 .text_color(rgb(MUTED))
                 .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(INK)))
                 .cursor_pointer()
-                .child(label)
+                .child(gpui::svg().path(path).size(px(15.)).text_color(rgb(MUTED)))
         };
         let address = PromptElement {
             view: cx.entity(),
             placeholder: "Search or enter an address".into(),
-            width: px(width - 170.),
+            width: px((width - 260.).max(60.)),
             caret_on: self.caret_on && b.editing_address,
             caret: rgb(ACCENT).into(),
             selection: rgba(0x4a6cf733).into(),
@@ -759,24 +1962,27 @@ impl Gx {
             .id("address")
             .flex_1()
             .min_w_0()
-            .h(px(28.))
+            .h(px(32.))
             .px_2p5()
             .flex()
             .items_center()
-            .rounded_md()
+            .gap_2()
+            .rounded_lg()
             .bg(rgb(if b.editing_address { 0xffffff } else { 0xf5f5f7 }))
             .border_1()
-            .border_color(rgb(if b.editing_address { 0xcfcfd4 } else { 0xf5f5f7 }))
+            .border_color(rgb(if b.editing_address { 0xcfcfd4 } else { 0xebebef }))
             .overflow_hidden()
             .cursor(gpui::CursorStyle::IBeam)
-            .text_size(px(12.5))
+            .text_size(px(13.))
             .line_height(relative(1.4))
             .text_color(rgb(if b.editing_address { INK } else { BODY }))
+            .child(gpui::svg().path("icons/globe.svg").size(px(14.)).flex_none().text_color(rgb(FAINT)))
             .child(address)
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     window.focus(&this.focus);
+                    this.set_agent_browser_paused(true);
                     this.browser.release_focus();
                     this.bench.blur();
                     if !this.browser.editing_address {
@@ -792,44 +1998,173 @@ impl Gx {
             .flex()
             .items_center()
             .gap_1()
-            .h(px(44.))
-            .px_2()
+            .h(px(48.))
+            .px_3()
             .flex_none()
-            .border_b_1()
-            .border_color(rgba(0x0000000d))
-            .child(icon("browser-back", "‹").on_click(cx.listener(|this, _, _, _| this.browser.back())))
-            .child(icon("browser-forward", "›").on_click(cx.listener(|this, _, _, _| this.browser.forward())))
+            .child(icon("browser-back", "icons/back.svg").on_click(cx.listener(|this, _, _, _| this.browser.back())))
             .child(
-                icon("browser-reload", if b.loading { "×" } else { "↻" }).on_click(cx.listener(|this, _, _, _| {
-                    if this.browser.loading {
-                        this.browser.run("window.stop()");
+                icon("browser-reload", if b.tab.loading { "icons/close.svg" } else { "icons/reload.svg" }).on_click(cx.listener(|this, _, _, cx| {
+                    if this.browser.tab.loading {
+                        this.browser.stop();
                     } else {
                         this.browser.reload()
                     }
+                    cx.notify();
                 })),
             )
             .child(field)
-            .child(icon("browser-close", "✕").on_click(cx.listener(|this, _, _, cx| {
+            .child(
+                div().id("browser-control").px_2().py_1().rounded_md().text_size(px(11.))
+                    .text_color(rgb(BODY)).hover(|style| style.bg(rgb(HOVER_BG))).cursor_pointer()
+                    .child(if b.agent_paused { "Resume agent" } else { "Take over" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_agent_browser_paused(!this.browser.agent_paused);
+                        cx.notify();
+                    })),
+            )
+            .child(icon("browser-close", "icons/close.svg").on_click(cx.listener(|this, _, _, cx| {
                 this.close_browser();
                 cx.notify();
             })));
 
-        // The web view is a native view on top of this area. gx's own menus
-        // and the palette would be hidden under it, so it steps aside then.
+        // The page is a picture Chromium streams; gx's own menus simply draw on top.
         // A blank page would be a white slab in dark mode; show the hint instead.
-        let show = !(self.palette.is_some() || self.settings || self.sidebar || self.model_menu || self.mode_menu || b.url.is_empty());
+        let showing = b.tab.frame.is_some() && !b.tab.url.is_empty();
         let view = cx.entity();
         let surface = canvas(
             move |bounds, _, _| bounds,
-            move |_, bounds, _, cx| {
-                view.update(cx, |this, _| this.browser.place(bounds, show));
+            move |_, bounds, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.browser.place(bounds, window);
+                    if this.browser_has_focus() {
+                        window.handle_input(&this.focus, ElementInputHandler::new(bounds, view.clone()), cx);
+                    }
+                });
             },
         )
+        .absolute()
+        .inset_0()
         .size_full();
-        let mut content = div().relative().flex_1().min_h_0().child(surface);
+        let mut content = div()
+            .id("browser-page")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .mx_3()
+            .mb_3()
+            .rounded_lg()
+            .overflow_hidden()
+            .when(showing, |d| d.bg(gpui::rgb(0xffffff)))
+            .border_1()
+            .border_color(rgba(0x0000000f))
+            .cursor(if b.tab.page.is_some() && !b.tab.url.is_empty() { b.cursor() } else { CursorStyle::Arrow })
+            .child(surface);
+        if let (Some(frame), true) = (&b.tab.frame, showing) {
+            content = content.child(img(ImageSource::Render(frame.clone())).absolute().top_0().left_0().size_full().rounded_lg().object_fit(ObjectFit::Fill));
+        }
+        if b.tab.page.is_some() {
+            content = content
+                .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.set_agent_browser_paused(true);
+                    window.focus(&this.focus);
+                    this.browser.page_focused = true;
+                    this.browser.keys_to_devtools = false;
+                    this.browser.editing_address = false;
+                    this.browser.menu = None;
+                    this.bench.blur();
+                    this.browser.held = Some(ev.button);
+                    this.browser.mouse("mousePressed", ev.position, Some(ev.button), ev.click_count, &ev.modifiers);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                    this.browser.mouse("mouseMoved", ev.position, ev.pressed_button, 0, &ev.modifiers);
+                    this.browser.sample_cursor(ev.position);
+                    cx.notify();
+                }))
+                .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                    this.set_agent_browser_paused(true);
+                    if this.browser.menu.take().is_some() {
+                        cx.notify();
+                    }
+                    if let Some(page) = &this.browser.tab.page {
+                        send_wheel(page, this.browser.surface.origin, ev);
+                    }
+                }));
+            for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+                let up = move |this: &mut Gx, ev: &MouseUpEvent, _: &mut Window, _: &mut Context<Gx>| {
+                    if this.browser.held.is_some() {
+                        this.browser.held = None;
+                        this.browser.mouse("mouseReleased", ev.position, Some(ev.button), ev.click_count, &ev.modifiers);
+                        // Headless Chromium has no menu of its own; gx shows one
+                        // unless the page put up its own.
+                        if ev.button == MouseButton::Right {
+                            this.browser.request_menu(ev.position);
+                        }
+                    }
+                };
+                content = content.on_mouse_up(button, cx.listener(up)).on_mouse_up_out(button, cx.listener(up));
+            }
+        }
+        if let Some(dialog) = &b.tab.dialog {
+            let mut card = div().id("browser-dialog").absolute().inset_0().flex().items_center().justify_center()
+                .bg(rgba(0x00000044))
+                .on_any_mouse_down(cx.listener(|_, _, _, cx| cx.stop_propagation()));
+            let mut body = div().w_full().mx_4().max_w(px(420.)).p_4().rounded_lg().bg(rgb(0xffffff))
+                .flex().flex_col().gap_3().text_size(px(13.)).text_color(rgb(BODY))
+                .child(dialog.message.clone());
+            if dialog.kind == "prompt" {
+                body = body.child(div().h(px(34.)).px_2().border_1().border_color(rgb(FAINT)).rounded_md().child(PromptElement {
+                    view: cx.entity(), placeholder: "".into(), width: px((width - 100.).min(380.)),
+                    caret_on: self.caret_on, caret: rgb(ACCENT).into(), selection: rgba(0x4a6cf733).into(),
+                    placeholder_color: rgb(FAINT).into(), chips: Vec::new(),
+                    pick: |g: &Gx| &g.browser.tab.dialog.as_ref().unwrap().prompt,
+                    pick_mut: |g: &mut Gx| g.browser.dialog_prompt_mut(),
+                    takes_input: self.palette.is_none() && !self.settings,
+                }));
+            }
+            let button = |id: &'static str, label: &'static str| div().id(id).px_3().py_1().rounded_md()
+                .bg(rgb(HOVER_BG)).cursor_pointer().child(label);
+            let mut actions = div().flex().justify_end().gap_2();
+            if dialog.kind != "alert" {
+                actions = actions.child(button("dialog-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| {
+                    this.browser.dismiss_dialog(); cx.notify();
+                })));
+            }
+            actions = actions.child(button("dialog-accept", "OK").on_click(cx.listener(|this, _, _, cx| {
+                this.browser.confirm_dialog(); cx.notify();
+            })));
+            body = body.child(actions);
+            card = card.child(body);
+            content = content.child(card);
+        }
+        if let Some(menu) = &b.menu {
+            content = content.child(self.render_page_menu(menu, cx));
+        }
         if let Some(e) = &b.error {
-            content = content.child(div().absolute().top(px(20.)).left(px(20.)).text_size(px(12.5)).text_color(rgb(MUTED)).child(e.clone()));
-        } else if b.url.is_empty() {
+            let mut note = div().absolute().top(px(20.)).left(px(20.)).right(px(20.)).flex().flex_col().items_start().gap_2().text_size(px(12.5)).text_color(rgb(MUTED)).child(e.clone());
+            if b.no_browser && cdp::can_download() {
+                note = note.child(
+                    div()
+                        .id("browser-download")
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(ACCENT))
+                        .text_color(rgb(0xffffff))
+                        .cursor_pointer()
+                        .child("Download Chromium (about 100 MB)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.browser.download();
+                            cx.notify();
+                        })),
+                );
+            }
+            content = content.child(note);
+        } else if b.downloading.is_some() {
+            content = content.child(div().absolute().top(px(20.)).left(px(20.)).text_size(px(12.5)).text_color(rgb(MUTED)).child("Downloading Chromium…"));
+        } else if b.tab.url.is_empty() {
             content = content.child(
                 div()
                     .absolute()
@@ -842,6 +2177,8 @@ impl Gx {
                     .text_color(rgb(FAINT))
                     .child("Type an address or search above, or click a link in a reply"),
             );
+        } else if b.tab.page.is_none() || b.tab.frame.is_none() {
+            content = content.child(div().absolute().top(px(20.)).left(px(20.)).text_size(px(12.5)).text_color(rgb(FAINT)).child("Starting the browser…"));
         }
         div()
             .id("browser")
@@ -855,14 +2192,234 @@ impl Gx {
             .bg(rgb(0xffffff))
             .pt(px(38.))
             .child(toolbar)
+            .children(self.render_browser_tabs(cx))
+            .children(b.notice.clone().map(|n| {
+                div()
+                    .id("browser-notice")
+                    .mx_3()
+                    .mb_2()
+                    .px_3()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(rgb(0xf5f5f7))
+                    .text_size(px(12.))
+                    .text_color(rgb(BODY))
+                    .cursor_pointer()
+                    .child(n)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.browser.notice = None;
+                        cx.notify();
+                    }))
+            }))
             .child(content)
+            .when(b.devtools.open, |d| d.child(self.render_devtools(cx)))
             .into_any_element()
+    }
+}
+
+/// A key press as a shortcut: the same key, typing nothing.
+fn shortcut(mut def: cdp::KeyDef) -> cdp::KeyDef {
+    def.text = None;
+    def
+}
+
+/// Put text the page copied on the clipboard.
+pub fn deliver_copied(gx: &mut Gx, cx: &mut Context<Gx>) {
+    if let Some(text) = gx.browser.take_copied() {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+    if let Some(image) = gx.browser.copied_image.lock().unwrap().take() {
+        cx.write_to_clipboard(ClipboardItem::new_image(&image));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestSite {
+        url: String,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestSite {
+        fn new(html: &str) -> Self {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let html = html.to_string();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            let thread = std::thread::spawn(move || {
+                while !stopped.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                            let mut request = [0u8; 4096];
+                            let _ = stream.read(&mut request);
+                            let _ = write!(stream, "HTTP/1.1 200 OK
+Content-Type: text/html
+Content-Length: {}
+Connection: close
+
+{html}", html.len());
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                }
+            });
+            Self { url, stop, thread: Some(thread) }
+        }
+    }
+
+    impl Drop for TestSite {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            self.thread.take().unwrap().join().unwrap();
+        }
+    }
+
+    fn queue(b: &mut Browser, tool: &str, args: Value) -> mpsc::Receiver<Result<String, String>> {
+        let (reply, result) = mpsc::channel();
+        b.enqueue(vec![Call { tool: tool.into(), args, reply, cancelled: Arc::new(AtomicBool::new(false)) }]);
+        result
+    }
+
+    fn spin(b: &mut Browser, done: impl Fn(&Browser) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            b.ensure_at(2.);
+            b.drain();
+            b.service();
+            if done(b) { return; }
+            assert!(Instant::now() < deadline, "Browser state did not settle, URL {}, loading {}", b.tab.url, b.tab.loading);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn receive(b: &mut Browser, result: mpsc::Receiver<Result<String, String>>) -> Result<String, String> {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            b.ensure_at(2.);
+            b.drain();
+            b.service();
+            if let Ok(result) = result.try_recv() { return result; }
+            assert!(Instant::now() < deadline, "Browser tool did not answer");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn invoke(b: &mut Browser, tool: &str, args: Value) -> Result<String, String> {
+        let result = queue(b, tool, args);
+        receive(b, result)
+    }
+
+    fn ref_of(found: &str, label: &str) -> u64 {
+        let line = found.lines().find(|line| line.contains(label)).unwrap_or_else(|| panic!("{label} missing in {found}"));
+        line[1..line.find(']').unwrap()].parse().unwrap()
+    }
+
+    #[test]
+    #[ignore]
+    fn browser_actions_are_serial_and_refs_fail_when_replaced() {
+        let _turn = cdp::live_test();
+        let site = TestSite::new("<input id=first placeholder=First><input id=second placeholder=Second><button id=save>Save</button>");
+        let mut b = Browser::default();
+        invoke(&mut b, "browser_open", json!({"url": site.url})).unwrap();
+        let found = invoke(&mut b, "browser_find", json!({})).unwrap();
+        let first = queue(&mut b, "browser_type", json!({"ref": ref_of(&found, "First"), "text": "Ada"}));
+        let second = queue(&mut b, "browser_type", json!({"ref": ref_of(&found, "Second"), "text": "Lovelace"}));
+        receive(&mut b, first).unwrap();
+        receive(&mut b, second).unwrap();
+        let values = invoke(&mut b, "browser_eval", json!({"expression": "[first.value, second.value]"})).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&values).unwrap(), json!(["Ada", "Lovelace"]));
+
+        invoke(&mut b, "browser_eval", json!({"expression": "save.replaceWith(save.cloneNode(true)); 'replaced'"})).unwrap();
+        let error = invoke(&mut b, "browser_click", json!({"ref": ref_of(&found, "Save")})).unwrap_err();
+        assert!(error.contains("no longer on the page"), "{error}");
+
+        let cancelled = queue(&mut b, "browser_type", json!({"ref": ref_of(&found, "First"), "text": "should not arrive"}));
+        b.agent_paused = true;
+        assert!(receive(&mut b, cancelled).is_err());
+        b.agent_paused = false;
+        assert_eq!(invoke(&mut b, "browser_eval", json!({"expression": "first.value"})).unwrap(), "Ada");
+    }
+
+    #[test]
+    #[ignore]
+    fn browser_navigation_reports_noops_failures_and_each_destination() {
+        let _turn = cdp::live_test();
+        let site = TestSite::new("<h1>Navigation</h1>");
+        let mut b = Browser::default();
+        invoke(&mut b, "browser_open", json!({"url": site.url})).unwrap();
+        let before = Instant::now();
+        let forward = invoke(&mut b, "browser_navigate", json!({"action": "forward"})).unwrap();
+        assert!(forward.starts_with("No history"), "{forward}");
+        assert!(before.elapsed() < Duration::from_secs(2));
+
+        let one = format!("{}one", site.url);
+        let two = format!("{}two", site.url);
+        let first = queue(&mut b, "browser_open", json!({"url": one}));
+        let second = queue(&mut b, "browser_open", json!({"url": two}));
+        assert_eq!(receive(&mut b, first).unwrap(), format!("Loaded {one}"));
+        assert_eq!(receive(&mut b, second).unwrap(), format!("Loaded {two}"));
+        let fragment = format!("{two}#fragment");
+        assert_eq!(invoke(&mut b, "browser_open", json!({"url": fragment})).unwrap(), format!("Loaded {fragment}"));
+        let back = invoke(&mut b, "browser_navigate", json!({"action": "back"})).unwrap();
+        assert_eq!(back, format!("Loaded {two}"));
+        assert_eq!(invoke(&mut b, "browser_navigate", json!({"action": "reload"})).unwrap(), format!("Loaded {two}"));
+        let error = invoke(&mut b, "browser_open", json!({"url": "http://127.0.0.1:1/"})).unwrap_err();
+        assert!(error.contains("ERR_UNSAFE_PORT"), "{error}");
+    }
+
+    #[test]
+    #[ignore]
+    fn browser_dialogs_wait_for_the_user_and_contexts_are_isolated() {
+        let _turn = cdp::live_test();
+        let site = TestSite::new("<button onclick=\"window.answer=confirm('Continue?')\">Confirm</button>");
+        let mut b = Browser::default();
+        invoke(&mut b, "browser_open", json!({"url": site.url})).unwrap();
+        let found = invoke(&mut b, "browser_find", json!({})).unwrap();
+        let clicked = queue(&mut b, "browser_click", json!({"ref": ref_of(&found, "Confirm")}));
+        spin(&mut b, |browser| browser.has_dialog());
+        assert_eq!(b.tab.dialog.as_ref().unwrap().message, "Continue?");
+        assert!(receive(&mut b, clicked).unwrap_err().contains("dialog"));
+        b.dismiss_dialog();
+        assert_eq!(invoke(&mut b, "browser_eval", json!({"expression": "window.answer"})).unwrap(), "false");
+
+        invoke(&mut b, "browser_eval", json!({"expression": "setTimeout(() => { window.answer = prompt('Name?', 'Default'); }, 50); 'scheduled'"})).unwrap();
+        spin(&mut b, |browser| browser.has_prompt_dialog());
+        b.dialog_prompt_mut().set_text("Ada");
+        b.confirm_dialog();
+        assert_eq!(invoke(&mut b, "browser_eval", json!({"expression": "window.answer"})).unwrap(), "Ada");
+
+        invoke(&mut b, "browser_eval", json!({"expression": "localStorage.setItem('gx-test', 'private'); document.cookie = 'gx-test=private'; 'saved'"})).unwrap();
+        let mut other = Browser::default();
+        invoke(&mut other, "browser_open", json!({"url": site.url})).unwrap();
+        assert_eq!(invoke(&mut other, "browser_eval", json!({"expression": "localStorage.getItem('gx-test') === null && !document.cookie.includes('gx-test')"})).unwrap(), "true");
+    }
+
+    #[test]
+    #[ignore]
+    fn browser_popup_preserves_opener_and_returns_when_closed() {
+        let _turn = cdp::live_test();
+        let site = TestSite::new("<button onclick=\"window.open('/popup', 'login')\">Sign in</button><script>window.addEventListener('message', e => { window.reply = e.data; });</script>");
+        let mut b = Browser::default();
+        invoke(&mut b, "browser_open", json!({"url": site.url})).unwrap();
+        let found = invoke(&mut b, "browser_find", json!({})).unwrap();
+        invoke(&mut b, "browser_click", json!({"ref": ref_of(&found, "Sign in")})).unwrap();
+        spin(&mut b, |browser| browser.tabs.len() == 1 && browser.tab.url.ends_with("/popup"));
+        assert_eq!(invoke(&mut b, "browser_eval", json!({"expression": "!!opener"})).unwrap(), "true");
+        invoke(&mut b, "browser_eval", json!({"expression": "opener.postMessage('signed in', location.origin); 'sent'"})).unwrap();
+        let _ = invoke(&mut b, "browser_eval", json!({"expression": "window.close(); 'closed'"}));
+        spin(&mut b, |browser| browser.tabs.is_empty() && browser.tab.url == site.url);
+        assert_eq!(invoke(&mut b, "browser_eval", json!({"expression": "window.reply"})).unwrap(), "signed in");
+    }
 
     #[test]
     fn addresses() {
@@ -872,5 +2429,209 @@ mod tests {
         assert_eq!(normalize("rust gpui"), "https://duckduckgo.com/?q=rust+gpui");
         assert_eq!(normalize("hello"), "https://duckduckgo.com/?q=hello");
         assert_eq!(normalize("  "), "");
+    }
+
+    /// The right-click menu and Inspect against a real Chromium:
+    /// `cargo test -- --ignored context_menu`.
+    #[test]
+    #[ignore]
+    fn context_menu_on_a_real_page() {
+        use std::io::{Read, Write};
+        let _turn = cdp::live_test();
+        // A tiny server, so the photo is a real (cached) resource.
+        let mut jpeg = Vec::new();
+        let pixels = image::RgbImage::from_pixel(40, 30, image::Rgb([0, 128, 255]));
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&pixels).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served_jpeg = jpeg.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (ty, body): (&str, Vec<u8>) = if req.starts_with("GET /photo.jpg") {
+                    ("image/jpeg", served_jpeg.clone())
+                } else {
+                    let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='50' height='20'%3E%3Crect width='50' height='20' fill='red'/%3E%3C/svg%3E";
+                    let html = format!(
+                        "<body style='margin:0'><a id=l href='/next'>a link</a><p id=t>plain words</p>\
+                         <img id=i src='/photo.jpg' width=40 height=30><div id=own oncontextmenu='event.preventDefault()'>own menu</div>\
+                         <input id=f value='field text'><div style='height:2000px'></div><img id=s src=\"{svg}\" width=50 height=20></body>"
+                    );
+                    ("text/html", html.into_bytes())
+                };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(&body);
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let mut b = Browser::default();
+        b.open = true;
+        let spin = |b: &mut Browser, done: &dyn Fn(&Browser) -> bool, what: &str| {
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                b.ensure_at(2.);
+                b.drain();
+                b.service();
+                if done(b) {
+                    return;
+                }
+                assert!(Instant::now() < end, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        };
+        b.go(&format!("{base}/"));
+        spin(&mut b, &|b| b.tab.page.is_some() && !b.tab.loading, "the page");
+        let center = |b: &mut Browser, id: &str| -> gpui::Point<Pixels> {
+            let (tx, rx) = mpsc::channel();
+            b.tab.page.as_ref().unwrap().eval(
+                &format!("(() => {{ const e = document.getElementById('{id}'); e.scrollIntoView({{block: 'center'}}); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()"),
+                move |raw| { let _ = tx.send(raw); },
+            );
+            let v: Vec<f32> = serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+            gpui::point(px(v[0]), px(v[1]))
+        };
+        let right_click = |b: &mut Browser, at: gpui::Point<Pixels>| -> Option<Menu> {
+            let m = gpui::Modifiers::default();
+            b.held = Some(MouseButton::Right);
+            b.mouse("mousePressed", at, Some(MouseButton::Right), 1, &m);
+            b.held = None;
+            b.mouse("mouseReleased", at, Some(MouseButton::Right), 1, &m);
+            b.request_menu(at);
+            let end = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < end {
+                b.drain();
+                if b.menu.is_some() {
+                    return b.menu.take();
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            None
+        };
+        let at = center(&mut b, "l");
+        let m = right_click(&mut b, at).expect("menu on a link");
+        assert_eq!(m.link, format!("{base}/next"));
+        assert!(m.image.is_empty() && !m.editable);
+
+        let at = center(&mut b, "i");
+        let m = right_click(&mut b, at).expect("menu on an image");
+        assert_eq!(m.image, format!("{base}/photo.jpg"));
+        b.copy_image(m.image.clone(), m.image_rect);
+        let end = Instant::now() + Duration::from_secs(5);
+        let copied = loop {
+            if let Some(i) = b.copied_image.lock().unwrap().take() {
+                break i;
+            }
+            assert!(Instant::now() < end, "the photo wasn't copied");
+            std::thread::sleep(Duration::from_millis(16));
+        };
+        assert_eq!(copied.format, gpui::ImageFormat::Jpeg, "copied the file itself");
+        assert_eq!(copied.bytes, jpeg);
+
+        let at = center(&mut b, "own");
+        assert!(right_click(&mut b, at).is_none(), "the page's own menu wins");
+
+        let at = center(&mut b, "f");
+        let m = right_click(&mut b, at).expect("menu on a field");
+        assert!(m.editable);
+
+        // An SVG isn't something other apps paste: copy what's on screen,
+        // from a scrolled page.
+        let at = center(&mut b, "s");
+        let m = right_click(&mut b, at).expect("menu on an svg");
+        b.copy_image(m.image.clone(), m.image_rect);
+        let end = Instant::now() + Duration::from_secs(5);
+        let shot = loop {
+            if let Some(i) = b.copied_image.lock().unwrap().take() {
+                break i;
+            }
+            assert!(Instant::now() < end, "the svg wasn't copied");
+            std::thread::sleep(Duration::from_millis(16));
+        };
+        assert_eq!(shot.format, gpui::ImageFormat::Png);
+        if let Some(out) = std::env::var_os("GX_TEST_OUT") {
+            std::fs::write(out, &shot.bytes).unwrap();
+        }
+
+        // Inspect selects the element in DevTools' Elements panel.
+        let at = center(&mut b, "t");
+        right_click(&mut b, at).expect("menu on text");
+        b.inspect(true);
+        spin(&mut b, &|b| b.devtools.page.is_some(), "DevTools to start");
+        spin(&mut b, &|b| b.devtools.reveal_tries > 0 && b.devtools.reveal.lock().unwrap().is_none(), "Elements to select the paragraph");
+        assert!(b.devtools.reveal_tries < 40, "gave up revealing");
+        let (tx, rx) = mpsc::channel();
+        b.devtools.page.as_ref().unwrap().call(
+            "Runtime.evaluate",
+            json!({"expression": "(async () => { const UI = await import('devtools://devtools/bundled/ui/legacy/legacy.js'); const SDK = await import('devtools://devtools/bundled/core/sdk/sdk.js'); const n = UI.Context.Context.instance().flavor(SDK.DOMModel.DOMNode); return n ? n.nodeName() + '#' + n.getAttribute('id') : 'none'; })()", "awaitPromise": true, "returnByValue": true}),
+            move |r| { let _ = tx.send(r.map(|v| v["result"]["value"].clone())); },
+        );
+        let selected = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(selected, "P#t");
+        b.close_devtools();
+        b.tab.page = None;
+        cdp::shutdown();
+    }
+
+    /// Drives the panel the way the agent does, against a real Chromium:
+    /// `cargo test -- --ignored agent_tools`.
+    #[test]
+    #[ignore]
+    fn agent_tools_drive_a_real_page() {
+        let _turn = cdp::live_test();
+        let mut b = Browser::default();
+        let call = |b: &mut Browser, tool: &str, args: Value| -> Result<String, String> {
+            let (tx, rx) = mpsc::channel();
+            b.enqueue(vec![Call { tool: tool.into(), args, reply: tx, cancelled: Arc::new(AtomicBool::new(false)) }]);
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                b.ensure_at(2.);
+                b.drain();
+                b.service();
+                if let Ok(r) = rx.try_recv() {
+                    return r;
+                }
+                assert!(Instant::now() < end, "{tool} didn't answer");
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        };
+        let html = "<h1 id=h>Start</h1><input id=q placeholder=Name><button onclick=\"h.textContent='Hello '+q.value\">Greet</button>\
+                    <a href='#next' target=_blank rel=opener>pop</a><script>console.error('boom')</script>";
+        let site = TestSite::new(html);
+        let opened = call(&mut b, "browser_open", json!({"url": site.url})).unwrap();
+        assert!(opened.starts_with("Loaded"), "{opened}");
+        let found = call(&mut b, "browser_find", json!({})).unwrap();
+        println!("{found}");
+        let ref_of = |label: &str| -> u64 {
+            let line = found.lines().find(|l| l.contains(label)).unwrap_or_else(|| panic!("no {label} in {found}"));
+            line[1..line.find(']').unwrap()].parse().unwrap()
+        };
+        let typed = call(&mut b, "browser_type", json!({"ref": ref_of("Name"), "text": "Ada"})).unwrap();
+        assert!(typed.starts_with("Typed into") && !typed.contains("fallback"), "{typed}");
+        let clicked = call(&mut b, "browser_click", json!({"ref": ref_of("Greet")})).unwrap();
+        assert!(clicked.starts_with("Clicked") && !clicked.contains("script events"), "{clicked}");
+        let read = call(&mut b, "browser_eval", json!({"expression": "h.textContent"})).unwrap();
+        assert_eq!(read, "Hello Ada");
+        let pressed = call(&mut b, "browser_press", json!({"key": "Shift+Tab"})).unwrap();
+        assert!(pressed.starts_with("Pressed Shift+Tab"), "{pressed}");
+        assert!(b.tab.page_errors.iter().any(|e| e.contains("boom")), "{:?}", b.tab.page_errors);
+        assert!(b.tab.frame.is_none(), "no frames without a screencast");
+        // A real popup preserves its opener and the original tab.
+        call(&mut b, "browser_click", json!({"ref": ref_of("pop")})).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while !b.tab.url.ends_with("#next") && Instant::now() < end {
+            b.drain();
+            b.service();
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        assert!(b.tab.url.ends_with("#next"), "{}", b.tab.url);
+        assert_eq!(b.tabs.len(), 1);
+        assert!(!b.tabs[0].url.ends_with("#next"));
+        let opener = call(&mut b, "browser_eval", json!({"expression": "!!window.opener"})).unwrap();
+        assert_eq!(opener, "true");
+        b.tab.page = None;
+        cdp::shutdown();
     }
 }

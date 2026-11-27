@@ -266,10 +266,10 @@ impl Gx {
             self.open_browser(Some(&url));
             self.run.page_of = Some(name.to_string());
             self.run.errors_sent = 0;
-            self.browser.page_errors.clear();
+            self.browser.tab.page_errors.clear();
         }
         if let Some(reply) = reply {
-            let page = if opened { format!(" Its page is open in the browser panel at {}.", self.browser.url) } else { String::new() };
+            let page = if opened { format!(" Its page is open in the browser panel at {}.", self.browser.tab.url) } else { String::new() };
             let _ = reply.send(Ok(format!("{name} is running in terminal tab {tab}.{page} Output so far:\n\n{output}")));
         }
     }
@@ -289,15 +289,15 @@ impl Gx {
             ));
         }
         let page_of = self.run.page_of.as_ref().filter(|n| self.is_live(n))?;
-        let new = self.browser.page_errors.len().saturating_sub(self.run.errors_sent);
+        let new = self.browser.tab.page_errors.len().saturating_sub(self.run.errors_sent);
         if new > 0 {
-            let errors = self.browser.page_errors[self.run.errors_sent..].join("\n\n");
+            let errors = self.browser.tab.page_errors[self.run.errors_sent..].join("\n\n");
             return Some((
                 format!("Fix the errors on {page_of}'s page"),
                 format!(
                     "The page of \"{page_of}\" ({}) reported these errors in the browser:\n\n```\n{}\n```\n\n\
                      Find the cause and fix them, then reload the page with the browser tools to check.",
-                    self.browser.url,
+                    self.browser.tab.url,
                     errors.trim()
                 ),
             ));
@@ -316,7 +316,7 @@ impl Gx {
             return;
         }
         self.run.failed = None;
-        self.run.errors_sent = self.browser.page_errors.len();
+        self.run.errors_sent = self.browser.tab.page_errors.len();
         self.send(shown, prompt, Vec::new());
     }
 

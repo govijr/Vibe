@@ -17,7 +17,6 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -928,7 +927,7 @@ fn small_button(id: ElementId, label: &str, color: u32) -> gpui::Stateful<gpui::
 // ---------- git ----------
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| format!("Couldn't run git: {e}"))?;
+    let out = crate::platform::background_command("git").arg("-C").arg(dir).args(args).output().map_err(|e| format!("Couldn't run git: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -971,11 +970,15 @@ fn list_worktrees(project: &Path) -> Vec<Worktree> {
 }
 
 fn worktrees_root() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gx").join("worktrees"))
+    crate::platform::gx_dir().map(|h| h.join("worktrees"))
 }
 
 fn create_worktree(project: &Path) -> Result<PathBuf, String> {
-    let root = worktrees_root().ok_or("HOME isn't set")?;
+    let root = worktrees_root().ok_or("No home folder")?;
+    create_worktree_at(project, &root)
+}
+
+fn create_worktree_at(project: &Path, root: &Path) -> Result<PathBuf, String> {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let slug = format!("task-{}", base36(stamp % 36u64.pow(5)));
     let dir = root.join(format!("{}-{}", folder_name(project), base36(hash(&project.to_string_lossy()) % 36u64.pow(4)))).join(&slug);
@@ -1036,9 +1039,9 @@ fn folder_name(p: &Path) -> String {
 
 fn tilde(p: &Path) -> String {
     let s = p.to_string_lossy().into_owned();
-    match std::env::var("HOME") {
-        Ok(h) if s.starts_with(&h) => format!("~{}", &s[h.len()..]),
-        _ => s,
+    match crate::platform::home_dir().and_then(|h| p.strip_prefix(h).ok().map(Path::to_path_buf)) {
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        None => s,
     }
 }
 
@@ -1099,14 +1102,7 @@ mod tests {
         sh(&project, &["add", "-A"]);
         sh(&project, &["commit", "-qm", "init"]);
 
-        // Point HOME at the test folder so worktrees land there.
-        // SAFETY: tests in this module don't run anything else that reads HOME concurrently.
-        let home = std::env::var_os("HOME");
-        unsafe { std::env::set_var("HOME", &base) };
-        let wt_path = create_worktree(&project);
-        if let Some(h) = home {
-            unsafe { std::env::set_var("HOME", h) };
-        }
+        let wt_path = create_worktree_at(&project, &base.join("worktrees"));
         let wt_path = wt_path.unwrap();
         assert!(wt_path.join(".gx/run.json").is_file(), "untracked run config is copied");
         assert_eq!(project_of(&wt_path), project);

@@ -7,7 +7,6 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    process::Command,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -230,7 +229,7 @@ impl Workbench {
 // ---------- git ----------
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
+    let out = crate::platform::background_command("git")
         .args(args)
         .current_dir(dir)
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -345,7 +344,7 @@ fn read_status(dir: &Path) -> Status {
 fn read_diff(dir: &Path, change: &Change) -> Vec<DiffLine> {
     let text = if change.status == '?' {
         // `--no-index` exits 1 when files differ, so read stdout either way.
-        Command::new("git")
+        crate::platform::background_command("git")
             .args(["diff", "--no-index", "--no-color", "--", "/dev/null", &change.path])
             .current_dir(dir)
             .output()
@@ -403,16 +402,7 @@ fn parse_diff(text: &str) -> Vec<DiffLine> {
 
 /// Put a file in the Trash rather than deleting it outright.
 fn trash(path: &Path) -> Result<(), String> {
-    let home = std::env::var_os("HOME").ok_or("No home folder")?;
-    let bin = PathBuf::from(home).join(".Trash");
-    let name = path.file_name().ok_or("Bad path")?.to_string_lossy().into_owned();
-    let mut dest = bin.join(&name);
-    let mut n = 1;
-    while dest.exists() {
-        dest = bin.join(format!("{name} {n}"));
-        n += 1;
-    }
-    std::fs::rename(path, &dest).map_err(|e| format!("Couldn't move to Trash: {e}"))
+    trash::delete(path).map_err(|error| format!("Couldn't move to Trash: {error}"))
 }
 
 fn stage(dir: &Path, paths: &[String]) -> Result<String, String> {
@@ -483,17 +473,15 @@ fn repo_slug(name: &str) -> String {
 /// The GitHub CLI. Apps opened from the Dock don't get the shell's PATH,
 /// so look where Homebrew and the installer put it too.
 fn gh_bin() -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
-    dirs.into_iter().map(|d| d.join("gh")).find(|p| p.is_file())
+    crate::platform::executable("gh")
 }
 
 /// Make the folder a repository if it isn't, commit what's there if
 /// nothing is yet, then create the GitHub repository and push to it.
 fn publish_to_github(dir: &Path, name: &str, public: bool) -> Result<String, String> {
-    let gh = gh_bin().ok_or("Publishing needs the GitHub CLI. Install it with: brew install gh, then run: gh auth login")?;
+    let gh = gh_bin().ok_or("Publishing needs the GitHub CLI. Install it from cli.github.com, then run: gh auth login")?;
     let run_gh = |args: &[&str]| -> Result<String, String> {
-        let out = Command::new(&gh)
+        let out = crate::platform::background_command(&gh)
             .args(args)
             .current_dir(dir)
             .env("GH_PROMPT_DISABLED", "1")
@@ -1715,7 +1703,7 @@ impl Gx {
                             div()
                                 .flex()
                                 .gap_1()
-                                .font_family("Menlo")
+                                .font_family(crate::platform::MONO_FONT)
                                 .text_size(px(10.))
                                 .when(c.added > 0, |d| d.child(div().text_color(rgb(ADD_FG)).child(format!("+{}", c.added))))
                                 .when(c.removed > 0, |d| d.child(div().text_color(rgb(DEL_FG)).child(format!("−{}", c.removed)))),
@@ -1729,7 +1717,7 @@ impl Gx {
                     .flex()
                     .flex_none()
                     .justify_center()
-                    .font_family("Menlo")
+                    .font_family(crate::platform::MONO_FONT)
                     .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(color))
@@ -1808,7 +1796,7 @@ impl Gx {
                             .flex()
                             .flex_none()
                             .justify_center()
-                            .font_family("Menlo")
+                            .font_family(crate::platform::MONO_FONT)
                             .text_size(px(if is_dir { 8. } else { 11. }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(c))
@@ -1987,7 +1975,7 @@ impl Gx {
                             .flex()
                             .flex_none()
                             .gap_1()
-                            .font_family("Menlo")
+                            .font_family(crate::platform::MONO_FONT)
                             .text_size(px(11.))
                             .when(change.added > 0, |d| d.child(div().text_color(rgb(ADD_FG)).child(format!("+{}", change.added))))
                             .when(change.removed > 0, |d| d.child(div().text_color(rgb(DEL_FG)).child(format!("−{}", change.removed)))),
@@ -2017,7 +2005,7 @@ impl Gx {
                 let v = b.viewing.as_ref()?;
                 if b.dirty() {
                     header = header.child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(ACCENT))).child(
-                        text_button("save-file", "Save  ⌘S").on_click(cx.listener(|this, _, _, cx| {
+                        text_button("save-file", format!("Save  {}", crate::keymap::hint("SaveFile"))).on_click(cx.listener(|this, _, _, cx| {
                             this.save_file();
                             cx.notify();
                         })),
@@ -2073,7 +2061,7 @@ impl Gx {
         .flex_1()
         .min_h_0()
         .py_2()
-        .font_family("Menlo")
+        .font_family(crate::platform::MONO_FONT)
         .text_size(px(11.5))
         .into_any_element()
     }
@@ -2127,7 +2115,7 @@ impl Gx {
             .child(
                 div()
                     .pt_2()
-                    .font_family("Menlo")
+                    .font_family(crate::platform::MONO_FONT)
                     .text_size(px(12.))
                     .line_height(px(20.))
                     .text_color(rgb(BODY))
@@ -2358,7 +2346,7 @@ fn icon_button(id: impl Into<ElementId>, label: &'static str) -> gpui::Stateful<
         .child(label)
 }
 
-fn text_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+fn text_button(id: &'static str, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_none()
@@ -2371,7 +2359,7 @@ fn text_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Di
         .text_color(rgb(BODY))
         .hover(|s| s.bg(rgb(HOVER_BG)))
         .cursor_pointer()
-        .child(label)
+        .child(label.into())
 }
 
 fn empty_state(text: &str, action: Option<AnyElement>) -> AnyElement {

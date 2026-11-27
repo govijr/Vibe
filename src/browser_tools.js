@@ -196,7 +196,7 @@ function describe(el) {
   return hint ? role + ' (' + hint + ')' : role;
 }
 
-/** The element behind a ref; if it was re-rendered, the one control with the same role and name. */
+/** Resolve only the original element. Rerendered controls need a fresh observation. */
 function resolve(raw) {
   const ref = Number(String(raw).replace(/^\D+/, ''));
   if (!ref) throw 'give the ref number from browser_find';
@@ -205,13 +205,6 @@ function resolve(raw) {
   if (!e) throw 'no element with ref ' + ref + '. Call browser_find again.';
   const el = e.ref.deref();
   if (el && el.isConnected) return el;
-  const same = collect().found.filter((c) => c.role === e.role && nameOf(c.el) === e.name);
-  if (same.length === 1) {
-    R.ids.set(same[0].el, ref);
-    R.seen.add(same[0].el);
-    e.ref = new WeakRef(same[0].el);
-    return same[0].el;
-  }
   throw 'ref ' + ref + ' (' + e.role + ' "' + cut(e.name, 40) + '") is no longer on the page. Call browser_find again.';
 }
 
@@ -302,7 +295,7 @@ function setValue(el, text) {
 
 const tools = {
   read(args) {
-    const max = args.max_chars || 20000;
+    const max = Math.max(1, Math.min(50000, Number(args.max_chars) || 20000));
     const text = (document.body ? document.body.innerText : '').replace(/\n{3,}/g, '\n\n').trim();
     const body = text.length > max ? text.slice(0, max) + '\n… (' + (text.length - max) + ' more characters)' : text;
     return 'URL: ' + location.href + '\nTitle: ' + document.title + '\n\n' + body;
@@ -382,6 +375,7 @@ const tools = {
   focus(args) {
     const el = resolve(args.ref);
     if (disabled(el)) throw describe(el) + ' is disabled';
+    if (el.readOnly && !args.keep) throw describe(el) + ' is readonly';
     const text = String(args.text ?? '');
     if (el.localName === 'select') {
       const want = text.toLowerCase();
@@ -422,6 +416,10 @@ const tools = {
       } catch (_) {}
       if (!selected) setValue(el, '');
     }
+    const doc = el.ownerDocument;
+    let focused = doc.activeElement;
+    while (focused && focused.shadowRoot && focused.shadowRoot.activeElement) focused = focused.shadowRoot.activeElement;
+    if (focused !== el) throw describe(el) + ' could not be focused';
     return { desc: describe(el) };
   },
 

@@ -1,8 +1,6 @@
 //! The ⌘K palette, the ⌘, settings card, the app menu, conversation
 //! rename / delete / export, notifications and the context meter.
 
-use std::path::PathBuf;
-
 use gpui::{
     div, prelude::*, relative, AnyElement, Context, ElementId, FontWeight, Menu, MenuItem, OsAction, Window,
 };
@@ -43,6 +41,7 @@ enum Act {
     Session { id: String, cwd: String },
     EditMcp,
     Browser,
+    BrowserSignIn,
     Shortcuts,
     Changes,
     Files,
@@ -90,6 +89,8 @@ impl Gx {
     // ---------- palette ----------
 
     pub fn open_palette(&mut self, mode: PaletteMode, text: &str) {
+        self.browser.release_focus();
+        self.term.focused = false;
         self.settings = false;
         self.model_menu = false;
         self.mode_menu = false;
@@ -109,26 +110,27 @@ impl Gx {
         let mut cmd = |label: &str, detail: &str, act: Act| {
             out.push(Entry { group: "Actions", label: label.into(), detail: detail.into(), act });
         };
-        cmd("New conversation", "⌘N", Act::New);
-        cmd("Open folder…", "⌘O", Act::Open);
-        cmd("Conversation history", "⇧⌘H", Act::History);
-        cmd(if self.browser.open { "Close browser" } else { "Open browser" }, "⇧⌘B", Act::Browser);
+        cmd("New conversation", &crate::keymap::hint("NewConversation"), Act::New);
+        cmd("Open folder…", &crate::keymap::hint("OpenFolder"), Act::Open);
+        cmd("Conversation history", &crate::keymap::hint("ToggleHistory"), Act::History);
+        cmd(if self.browser.open { "Close browser" } else { "Open browser" }, &crate::keymap::hint("ToggleBrowser"), Act::Browser);
+        cmd("Browser: sign in", "", Act::BrowserSignIn);
         cmd("Keyboard shortcuts…", "", Act::Shortcuts);
-        cmd("Changes", "⇧⌘G", Act::Changes);
-        cmd("Files", "⇧⌘O", Act::Files);
+        cmd("Changes", &crate::keymap::hint("ToggleChanges"), Act::Changes);
+        cmd("Files", &crate::keymap::hint("ToggleFiles"), Act::Files);
         if !self.turns.is_empty() {
-            cmd("Export conversation as Markdown…", "⇧⌘E", Act::Export);
+            cmd("Export conversation as Markdown…", &crate::keymap::hint("ExportConversation"), Act::Export);
         }
-        cmd("Settings", "⌘,", Act::Settings);
+        cmd("Settings", &crate::keymap::hint("OpenSettings"), Act::Settings);
         cmd("Edit MCP servers…", "", Act::EditMcp);
         for a in Appearance::all() {
             if a != self.appearance {
                 cmd(&format!("Theme: {}", a.label()), "", Act::Appearance(a));
             }
         }
-        cmd("Bigger text", "⌘+", Act::Zoom(theme::step_zoom(true)));
-        cmd("Smaller text", "⌘−", Act::Zoom(theme::step_zoom(false)));
-        cmd("Actual size text", "⌘0", Act::Zoom(1.0));
+        cmd("Bigger text", &crate::keymap::hint("ZoomIn"), Act::Zoom(theme::step_zoom(true)));
+        cmd("Smaller text", &crate::keymap::hint("ZoomOut"), Act::Zoom(theme::step_zoom(false)));
+        cmd("Actual size text", &crate::keymap::hint("ZoomReset"), Act::Zoom(1.0));
         cmd(
             if self.notify { "Turn off notifications" } else { "Turn on notifications" },
             "",
@@ -145,7 +147,7 @@ impl Gx {
             }
         }
         for s in &self.sessions {
-            let folder = s.cwd.rsplit('/').next().unwrap_or_default().to_string();
+            let folder = s.cwd.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
             let when = s.updated.as_deref().map(crate::relative_time).unwrap_or_default();
             out.push(Entry {
                 group: "Conversations",
@@ -207,8 +209,13 @@ impl Gx {
             Act::Export => self.export(cx),
             Act::History => self.toggle_sidebar(),
             Act::Settings => self.open_settings(),
-            Act::EditMcp => self.edit_mcp(),
+            Act::EditMcp => self.edit_mcp(cx),
             Act::Browser => self.toggle_browser(),
+            Act::BrowserSignIn => {
+                self.open_browser(None);
+                self.set_agent_browser_paused(true);
+                self.browser.show_sign_in();
+            }
             Act::Shortcuts => self.open_shortcuts(),
             Act::Changes => self.open_workbench(crate::workbench::Tab::Changes, cx),
             Act::Files => self.open_workbench(crate::workbench::Tab::Files, cx),
@@ -357,7 +364,7 @@ impl Gx {
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
-            .child(format!("{}  ·  Change ⌘O", self.workspace.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()))
+            .child(format!("{}  ·  Change {}", self.workspace.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(), crate::keymap::hint("OpenFolder")))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.settings = false;
                 this.choose_folder(cx);
@@ -422,6 +429,8 @@ impl Gx {
     }
 
     pub fn open_settings(&mut self) {
+        self.browser.release_focus();
+        self.term.focused = false;
         self.reload_mcp();
         self.settings = true;
         self.palette = None;
@@ -429,7 +438,7 @@ impl Gx {
 
     /// Open ~/.gx/mcp.json in the default text editor, starting it from a
     /// template the first time.
-    pub fn edit_mcp(&mut self) {
+    pub fn edit_mcp(&mut self, cx: &mut Context<Self>) {
         let Some(path) = mcp::global_path() else { return };
         if !path.exists() {
             if let Some(dir) = path.parent() {
@@ -437,7 +446,7 @@ impl Gx {
             }
             let _ = std::fs::write(&path, mcp::TEMPLATE);
         }
-        let _ = std::process::Command::new("/usr/bin/open").arg("-t").arg(&path).spawn();
+        cx.open_with_system(&path);
         self.flash = Some("Save the file, then reopen settings to see your servers".into());
     }
 
@@ -460,7 +469,7 @@ impl Gx {
                         .cursor_pointer()
                         .child("Edit servers…")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.edit_mcp();
+                            this.edit_mcp(cx);
                             cx.notify();
                         })),
                 ),
@@ -597,7 +606,7 @@ impl Gx {
                     .pt_1()
                     .text_size(px(11.))
                     .text_color(rgb(FAINT))
-                    .child("Changes apply to your next conversation (⌘N). Project servers stay off until you allow them."),
+                    .child("Browser access turns off immediately. Other connection changes apply to your next conversation. Project servers stay off until you allow them."),
             );
         }
         col.into_any_element()
@@ -609,6 +618,8 @@ impl Gx {
             self.mcp_state.disabled.push(crate::BUILTIN_BROWSER.to_string());
         }
         self.mcp_state.save();
+        if let Some(server) = &self.browser_mcp { server.set_browser_enabled(on); }
+        if !on { self.browser.cancel_calls("Browser access was disabled"); }
     }
 
     fn toggle_mcp(&mut self, ix: usize, on: bool) {
@@ -694,7 +705,7 @@ impl Gx {
             .collect::<String>()
             .trim()
             .to_string();
-        let dir = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads")).filter(|d| d.is_dir()).unwrap_or(self.workspace.clone());
+        let dir = dirs::download_dir().filter(|d| d.is_dir()).unwrap_or(self.workspace.clone());
         let rx = cx.prompt_for_new_path(&dir, Some(&format!("{name}.md")));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
@@ -804,16 +815,9 @@ fn short_count(n: u64) -> String {
     }
 }
 
-/// A macOS notification, through the system's own scripting so gx needs no
-/// extra entitlements.
+/// Native desktop notifications are delivered away from the UI thread.
 pub fn post_notification(title: &str, body: &str) {
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!("display notification \"{}\" with title \"gx\" subtitle \"{}\"", esc(body), esc(title));
-    let _ = std::process::Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    crate::platform::notify(title.into(), body.into());
 }
 
 pub fn menus() -> Vec<Menu> {

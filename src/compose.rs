@@ -90,10 +90,12 @@ pub fn paths_in_text(text: &str) -> Option<Vec<PathBuf>> {
     lines
         .into_iter()
         .map(|l| {
-            let p = match l.strip_prefix("file://") {
-                Some(rest) => PathBuf::from(percent_decode(rest)),
-                None if l.starts_with('/') || l.starts_with("~/") => expand_home(l),
-                None => return None,
+            let p = if l.starts_with("file://") {
+                url::Url::parse(l).ok()?.to_file_path().ok()?
+            } else {
+                let path = l.trim_matches('"');
+                if !(Path::new(path).is_absolute() || path.starts_with("~/") || path.starts_with("~\\")) { return None; }
+                expand_home(path)
             };
             p.is_file().then_some(p)
         })
@@ -101,39 +103,12 @@ pub fn paths_in_text(text: &str) -> Option<Vec<PathBuf>> {
 }
 
 fn expand_home(p: &str) -> PathBuf {
-    match (p.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
-        _ => PathBuf::from(p),
-    }
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16) {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    crate::platform::expand_home(p)
 }
 
 pub fn file_uri(path: &Path) -> String {
-    let mut out = String::from("file://");
-    for b in path.to_string_lossy().bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+    let path = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
+    url::Url::from_file_path(&path).map(String::from).unwrap_or_else(|_| path.to_string_lossy().into_owned())
 }
 
 pub fn relative(workspace: &Path, path: &Path) -> String {
@@ -164,7 +139,12 @@ pub enum Trigger {
 /// What a suggestion stands for; the menu groups them under these.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
+    /// A command the agent itself offers.
     Command,
+    /// A skill on disk (a folder with SKILL.md); gx sends its instructions.
+    Skill,
+    /// Something gx does itself, like opening Changes.
+    Action,
     File,
     Folder,
     Chat,
@@ -174,6 +154,8 @@ impl Kind {
     pub fn heading(self) -> &'static str {
         match self {
             Kind::Command => "Commands",
+            Kind::Skill => "Skills",
+            Kind::Action => "gx",
             Kind::File => "Files",
             Kind::Folder => "Folders",
             Kind::Chat => "Past chats",
@@ -199,10 +181,72 @@ pub struct Completion {
     pub selected: usize,
 }
 
+#[derive(Clone)]
 pub struct Command {
     pub name: String,
     pub description: String,
     pub hint: Option<String>,
+    /// Command, Skill or Action.
+    pub kind: Kind,
+    /// A skill's SKILL.md.
+    pub path: Option<PathBuf>,
+}
+
+/// What gx can do from the `/` menu without the agent.
+pub fn app_actions() -> Vec<Command> {
+    [
+        ("new", "Start a new conversation"),
+        ("history", "Show past conversations"),
+        ("changes", "Open the Changes panel"),
+        ("files", "Open the Files panel"),
+        ("terminal", "Open the terminal"),
+        ("browser", "Open the browser"),
+        ("export", "Save this conversation as Markdown"),
+        ("settings", "Open Settings"),
+    ]
+    .into_iter()
+    .map(|(n, d)| Command { name: n.into(), description: d.into(), hint: None, kind: Kind::Action, path: None })
+    .collect()
+}
+
+/// Skills in the usual folders: each a folder holding SKILL.md, whose
+/// front matter gives `name:` and `description:`. Project skills first.
+pub fn list_skills(workspace: &Path) -> Vec<Command> {
+    let home = crate::platform::home_dir().unwrap_or_default();
+    let roots = [
+        workspace.join(".claude/skills"),
+        workspace.join(".agents/skills"),
+        workspace.join("skills"),
+        home.join(".claude/skills"),
+        home.join(".agents/skills"),
+        home.join(".codex/skills"),
+    ];
+    let mut out: Vec<Command> = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else { continue };
+        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for dir in dirs {
+            let file = dir.join("SKILL.md");
+            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            let has_front = text.starts_with("---");
+            let field = |key: &str| {
+                if !has_front {
+                    return None;
+                }
+                text.lines()
+                    .skip(1)
+                    .take_while(|l| l.trim() != "---")
+                    .find_map(|l| l.strip_prefix(key).map(|v| v.trim().trim_matches('"').to_string()))
+            };
+            let name = field("name:").unwrap_or_else(|| dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+            if name.is_empty() || out.iter().any(|c| c.name == name) {
+                continue;
+            }
+            out.push(Command { name, description: field("description:").unwrap_or_default(), hint: None, kind: Kind::Skill, path: Some(file) });
+        }
+    }
+    out
 }
 
 /// The `/word` or `@word` token the cursor is in, if any. A slash command
@@ -222,11 +266,17 @@ pub fn token_at(text: &str, cursor: usize) -> Option<(Trigger, std::ops::Range<u
     }
 }
 
-/// Commands matching `query`: name starts first, then name contains, then
+/// Commands matching `query`, grouped as agent commands, skills, then gx's
+/// own; within each, name starts first, then name contains, then
 /// description mentions.
 pub fn slash_choices(commands: &[Command], query: &str) -> Vec<Choice> {
     let q = query.to_lowercase();
-    let mut scored: Vec<(u8, &Command)> = commands
+    let group = |k: Kind| match k {
+        Kind::Command => 0,
+        Kind::Skill => 1,
+        _ => 2,
+    };
+    let mut scored: Vec<(u8, u8, &Command)> = commands
         .iter()
         .filter_map(|c| {
             let name = c.name.to_lowercase();
@@ -239,20 +289,24 @@ pub fn slash_choices(commands: &[Command], query: &str) -> Vec<Choice> {
             } else {
                 return None;
             };
-            Some((rank, c))
+            Some((group(c.kind), rank, c))
         })
         .collect();
-    scored.sort_by_key(|(r, _)| *r);
+    scored.sort_by_key(|(g, r, _)| (*g, *r));
     scored
         .into_iter()
-        .map(|(_, c)| Choice {
-            kind: Kind::Command,
+        .map(|(_, _, c)| Choice {
+            kind: c.kind,
             label: format!("/{}", c.name),
             detail: match &c.hint {
                 Some(h) if c.description.is_empty() => h.clone(),
                 _ => c.description.clone(),
             },
-            insert: format!("/{} ", c.name),
+            insert: match c.kind {
+                Kind::Command => format!("/{} ", c.name),
+                Kind::Skill => c.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+                _ => c.name.clone(),
+            },
         })
         .collect()
 }
@@ -315,7 +369,7 @@ pub struct ChatRef {
 
 /// Where gx keeps conversation transcripts: ~/.gx/chats/<session>.md.
 pub fn chats_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gx").join("chats"))
+    crate::platform::gx_dir().map(|h| h.join("chats"))
 }
 
 /// A session id as a file name.
@@ -372,7 +426,7 @@ pub fn chat_choices(chats: &[ChatRef], query: &str, workspace: &Path, current: O
 /// A Claude Code session's transcript from its own log
 /// (~/.claude/projects/<folder>/<id>.jsonl), as Markdown.
 pub fn claude_transcript(id: &str) -> Option<String> {
-    let projects = PathBuf::from(std::env::var_os("HOME")?).join(".claude").join("projects");
+    let projects = crate::platform::home_dir()?.join(".claude").join("projects");
     let file = std::fs::read_dir(projects).ok()?.flatten().map(|d| d.path().join(format!("{id}.jsonl"))).find(|p| p.is_file())?;
     let mut out = String::new();
     for line in std::fs::read_to_string(file).ok()?.lines() {
@@ -481,6 +535,8 @@ mod tests {
         assert!(matches!(token_at("/rev", 4), Some((Trigger::Slash, r)) if r == (0..4)));
         assert!(matches!(token_at("hi /rev", 7), Some((Trigger::Slash, r)) if r == (3..7)));
         assert!(token_at("see /usr/bin", 12).is_none());
+        let c = slash_choices(&app_actions(), "ch");
+        assert_eq!(c[0].label, "/changes");
         assert!(matches!(token_at("look at @src/ma now", 15), Some((Trigger::File, r)) if r == (8..15)));
         assert!(token_at("plain words", 5).is_none());
     }
