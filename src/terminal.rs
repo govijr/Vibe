@@ -42,7 +42,7 @@ use crate::{
     Gx, ACCENT, FAINT, HOVER_BG, INK, MUTED,
 };
 
-const FONT: &str = "Menlo";
+const FONT: &str = crate::platform::MONO_FONT;
 const FONT_SIZE: f32 = 12.;
 const LINE_HEIGHT: f32 = 1.35;
 const PAD_X: f32 = 14.;
@@ -82,6 +82,7 @@ pub struct Session {
     tx: EventLoopSender,
     events: Receiver<Event>,
     title: String,
+    remote: Option<crate::remote::Host>,
     size: (usize, usize),
     cell: (f32, f32),
     exited: bool,
@@ -97,24 +98,62 @@ pub struct Session {
 impl Session {
     /// A login shell, or with `command`, that one command run by the shell.
     fn spawn(id: u64, dir: &Path, cols: usize, rows: usize, command: Option<&str>) -> Result<Self, String> {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-        let args = match command {
-            // Interactive too, so PATH setup in .zshrc (nvm, pyenv…) applies.
-            Some(c) => vec!["-l".into(), "-i".into(), "-c".into(), c.to_string()],
-            None => vec!["-l".into()],
+        let shell = crate::platform::Shell::detect();
+        let title = match command {
+            Some(c) => c.to_string(),
+            None => shell.program.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         };
-        let mut env = std::collections::HashMap::new();
-        env.insert("TERM".into(), "xterm-256color".into());
-        env.insert("COLORTERM".into(), "truecolor".into());
-        env.insert("TERM_PROGRAM".into(), "gx".into());
         let opts = tty::Options {
-            shell: Some(tty::Shell::new(shell.clone(), args)),
+            shell: Some(tty::Shell::new(shell.tty_program(), shell.args(command))),
             working_directory: Some(dir.to_path_buf()),
             drain_on_exit: command.is_some(),
-            env,
+            #[cfg(windows)]
+            escape_args: shell.escape_args(),
+            ..Default::default()
         };
+        Self::spawn_pty(id, (cols, rows), opts, title, command, None)
+    }
+
+    fn spawn_remote(
+        id: u64,
+        size: (usize, usize),
+        host: crate::remote::Host,
+        folder: Option<&Path>,
+        command: Option<&str>,
+    ) -> Result<Self, String> {
+        let ssh = crate::remote::ssh_program()?;
+        let program = ssh.to_string_lossy();
+        // ConPTY inserts the program verbatim into CreateProcessW.
+        let program = if cfg!(windows) { format!("\"{program}\"") } else { program.into_owned() };
+        let mut args = host.ssh_args();
+        if let Some(folder) = folder {
+            let script = command.unwrap_or(r#"exec "${SHELL:-/bin/sh}" -l"#);
+            args.push(crate::remote::in_folder(folder, script));
+        }
+        let opts = tty::Options {
+            shell: Some(tty::Shell::new(program, args)),
+            working_directory: crate::platform::home_dir(),
+            drain_on_exit: true,
+            #[cfg(windows)]
+            escape_args: true,
+            ..Default::default()
+        };
+        Self::spawn_pty(id, size, opts, command.map(str::to_string).unwrap_or_else(|| format!("SSH {}", host.target())), command, Some(host))
+    }
+
+    fn spawn_pty(
+        id: u64,
+        (cols, rows): (usize, usize),
+        mut opts: tty::Options,
+        title: String,
+        command: Option<&str>,
+        remote: Option<crate::remote::Host>,
+    ) -> Result<Self, String> {
+        opts.env.insert("TERM".into(), "xterm-256color".into());
+        opts.env.insert("COLORTERM".into(), "truecolor".into());
+        opts.env.insert("TERM_PROGRAM".into(), "gx".into());
         let ws = WindowSize { num_lines: rows as u16, num_cols: cols as u16, cell_width: 8, cell_height: 16 };
-        let pty = tty::new(&opts, ws, id).map_err(|e| format!("Couldn't start {shell}: {e}"))?;
+        let pty = tty::new(&opts, ws, id).map_err(|e| format!("Couldn't start {title}: {e}"))?;
         let (etx, erx) = mpsc::channel();
         let listener = Listener(etx);
         let config = Config { scrolling_history: 10_000, ..Default::default() };
@@ -122,16 +161,13 @@ impl Session {
         let ev = EventLoop::new(term.clone(), listener, pty, false, false).map_err(|e| e.to_string())?;
         let tx = ev.channel();
         ev.spawn();
-        let title = match command {
-            Some(c) => c.to_string(),
-            None => Path::new(&shell).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or(shell),
-        };
         Ok(Self {
             id,
             term,
             tx,
             events: erx,
             title,
+            remote,
             size: (cols, rows),
             cell: (8., 16.),
             exited: false,
@@ -167,7 +203,7 @@ impl Session {
             changed = true;
             match ev {
                 // A command tab keeps the command as its name.
-                Event::Title(t) if self.command.is_none() => self.title = t,
+                Event::Title(t) if self.command.is_none() && self.remote.is_none() => self.title = t,
                 Event::ResetTitle => {}
                 Event::PtyWrite(s) => self.write(s.into_bytes()),
                 Event::ColorRequest(i, f) => {
@@ -186,7 +222,7 @@ impl Session {
                         .into_bytes(),
                     );
                 }
-                Event::ClipboardStore(_, text) => {
+                Event::ClipboardStore(_, text) if self.remote.is_none() => {
                     CLIPBOARD_OUT.with(|c| c.set(Some(text)));
                 }
                 Event::ChildExit(status) => {
@@ -295,10 +331,14 @@ impl Terminal {
 
     /// The tab a tool call names by `tab` id, else the one in front.
     fn pick(&self, args: &Value) -> Result<&Session, String> {
-        match args.get("tab").and_then(Value::as_u64) {
+        let session = match args.get("tab").and_then(Value::as_u64) {
             Some(id) => self.by_id(id).ok_or_else(|| format!("No terminal tab {id}. Call terminal_list to see them.")),
             None => self.tabs.get(self.active).ok_or_else(|| "No terminal is open.".to_string()),
+        }?;
+        if session.remote.is_some() {
+            return Err("Select a local terminal tab to use this tool.".into());
         }
+        Ok(session)
     }
 }
 
@@ -319,6 +359,7 @@ impl Gx {
     }
 
     pub fn open_terminal(&mut self) {
+        self.make_room(crate::docks::Tool::Terminal);
         self.term.open = true;
         self.term.focused = true;
         if self.term.tabs.is_empty() {
@@ -329,7 +370,11 @@ impl Gx {
     pub fn new_terminal_tab(&mut self) {
         self.term.next_id += 1;
         let (cols, rows) = self.term.tabs.get(self.term.active).map(|s| s.size).unwrap_or((100, 14));
-        match Session::spawn(self.term.next_id, &self.workspace, cols, rows, None) {
+        let session = match &self.remote_host {
+            Some(host) => Session::spawn_remote(self.term.next_id, (cols, rows), host.shell_only(), Some(&self.workspace), None),
+            None => Session::spawn(self.term.next_id, &self.workspace, cols, rows, None),
+        };
+        match session {
             Ok(s) => {
                 self.term.tabs.push(s);
                 self.term.active = self.term.tabs.len() - 1;
@@ -341,9 +386,47 @@ impl Gx {
         self.term.focused = true;
     }
 
+    pub(crate) fn connect_remote(&mut self, host: crate::remote::Host) -> Result<(), String> {
+        let tabs = &self.term.tabs;
+        let previous = tabs.iter().position(|session| session.remote.as_ref() == Some(&host) && session.exited);
+        let running = tabs.iter().position(|session| session.remote.as_ref() == Some(&host) && !session.exited);
+        if let Some(index) = running.filter(|_| host.local_ports().next().is_some()) {
+            self.term.active = index;
+        } else {
+            self.term.next_id += 1;
+            let size = tabs.get(self.term.active).map(|s| s.size).unwrap_or((100, 14));
+            let folder = self.remote_host.as_ref().filter(|current| current.target() == host.target()).map(|_| self.workspace.as_path());
+            let session = Session::spawn_remote(self.term.next_id, size, host, folder, None)?;
+            self.term.active = if let Some(index) = previous {
+                self.term.tabs[index] = session;
+                index
+            } else {
+                self.term.tabs.push(session);
+                self.term.tabs.len() - 1
+            };
+        }
+        self.make_room(crate::docks::Tool::Terminal);
+        self.term.error = None;
+        self.term.open = true;
+        self.term.focused = true;
+        Ok(())
+    }
+
+    pub(crate) fn active_remote_shell(&self) -> Option<crate::remote::Host> {
+        self.term.tabs.get(self.term.active)?.remote.as_ref().map(crate::remote::Host::shell_only)
+    }
+
+    pub(crate) fn forwarded_ports(&self) -> impl Iterator<Item = u16> + '_ {
+        self.term.tabs.get(self.term.active).filter(|s| !s.exited)
+            .and_then(|s| s.remote.as_ref()).into_iter().flat_map(crate::remote::Host::local_ports)
+    }
+
     fn close_terminal_tab(&mut self, i: usize) {
         if i < self.term.tabs.len() {
             self.term.tabs.remove(i);
+            if i < self.term.active {
+                self.term.active -= 1;
+            }
         }
         if self.term.tabs.is_empty() {
             self.term.open = false;
@@ -367,7 +450,7 @@ impl Gx {
         let before = self.term.tabs.len();
         let mut i = 0;
         while i < self.term.tabs.len() {
-            if self.term.tabs[i].exited && self.term.tabs[i].command.is_none() {
+            if self.term.tabs[i].exited && self.term.tabs[i].command.is_none() && self.term.tabs[i].remote.is_none() {
                 self.close_terminal_tab(i);
             } else {
                 i += 1;
@@ -385,9 +468,10 @@ impl Gx {
         }
         let ks = &ev.keystroke;
         let m = ks.modifiers;
-        if m.platform {
+        let macos = cfg!(target_os = "macos");
+        if (macos && m.platform) || (!macos && m.control && m.shift && !m.alt) {
             match ks.key.as_str() {
-                "c" if !m.shift => {
+                "c" if !macos || !m.shift => {
                     let text = self.term.current().and_then(|s| s.term.lock().selection_to_string());
                     if let Some(text) = text.filter(|t| !t.is_empty()) {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -412,7 +496,7 @@ impl Gx {
                     cx.stop_propagation();
                     cx.notify();
                 }
-                "left" | "right" | "backspace" => {
+                "left" | "right" | "backspace" if macos => {
                     let bytes: &'static [u8] = match ks.key.as_str() {
                         "left" => b"\x01",
                         "right" => b"\x05",
@@ -425,6 +509,7 @@ impl Gx {
             }
             return;
         }
+        if m.platform { return; }
         let app_cursor = self.term.current().is_some_and(|s| s.term.lock().mode().contains(TermMode::APP_CURSOR));
         if let Some(bytes) = key_bytes(ks, app_cursor) {
             self.send_to_terminal(bytes);
@@ -468,7 +553,8 @@ impl Gx {
     }
 
     /// Drawer under the conversation. `main_w` is the width it gets, in window pixels.
-    pub fn render_terminal(&mut self, main_w: f32, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// `fill_h`: the height to fill, in points, when a dock sizes it.
+    pub fn render_terminal(&mut self, main_w: f32, fill_h: Option<f32>, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let zoom = theme::zoom();
         let font_size = FONT_SIZE * zoom;
         let line_h = (font_size * LINE_HEIGHT).round();
@@ -477,7 +563,7 @@ impl Gx {
         let cell_w = ts.advance(ts.resolve_font(&font), gpui::px(font_size), 'm').map(|s| f32::from(s.width)).unwrap_or(font_size * 0.6);
 
         let window_h = self.pane_rect(window).3;
-        let height = self.term.height.unwrap_or(260.).clamp(MIN_H, (window_h / zoom - 140.).max(MIN_H));
+        let height = fill_h.unwrap_or_else(|| self.term.height.unwrap_or(260.).clamp(MIN_H, (window_h / zoom - 140.).max(MIN_H)));
         let grid_h = height * zoom - HEADER_H * zoom - 8. * zoom;
         let grid_w = main_w - 2. * PAD_X * zoom;
         self.term.avail_w = grid_w;
@@ -524,8 +610,7 @@ impl Gx {
             .w_full()
             .flex()
             .flex_col()
-            .border_t_1()
-            .border_color(rgba(0x00000014))
+            .when(fill_h.is_none(), |d| d.border_t_1().border_color(rgba(0x00000014)))
             .bg(rgb(0xfcfcfd))
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
                 if this.term.dragging_divider {
@@ -544,7 +629,7 @@ impl Gx {
                     this.term.dragging_divider = false;
                 }),
             )
-            .child(divider)
+            .when(fill_h.is_none(), |d| d.child(divider))
             .child(header)
             .child(
                 div()
@@ -684,6 +769,9 @@ impl Gx {
                         };
                         div().size(px(6.)).rounded_full().bg(rgb(color))
                     }))
+                    .when(s.remote.is_some() && s.exited, |d| d.child(
+                        div().text_size(px(10.)).text_color(rgb(FAINT)).child("Closed"),
+                    ))
                     .child(div().max_w(px(160.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(s.title.clone()))
                     .child(
                         div()
@@ -733,13 +821,16 @@ impl Gx {
             .h(px(HEADER_H))
             .flex_none()
             .px(px(PAD_X - 6.))
-            .child(div().pl_1p5().pr_1().text_size(px(11.)).text_color(rgb(FAINT)).child("Terminal"))
+            .child(self.tool_grip(crate::docks::Tool::Terminal))
+            .child(div().pl_1().pr_1().text_size(px(11.)).text_color(rgb(FAINT)).child("Terminal"))
             .child(tabs)
             .child(button("term-new", "+").on_click(cx.listener(|this, _, _, cx| {
                 this.new_terminal_tab();
                 cx.notify();
             })))
             .child(div().flex_1())
+            .child(button("term-hosts", "Hosts").w(px(44.)).flex_none().text_size(px(11.))
+                .on_click(cx.listener(|this, _, _, cx| this.open_remote_hosts(cx))))
             .child(button("term-hide", "⌄").on_click(cx.listener(|this, _, _, cx| {
                 this.term.open = false;
                 this.term.focused = false;
@@ -810,7 +901,7 @@ impl Gx {
                 .cursor_pointer()
                 .hover(|d| d.bg(rgb(HOVER_BG)))
                 .child("Add to Chat")
-                .child(div().px_1().rounded_sm().bg(rgb(HOVER_BG)).text_size(px(10.5)).text_color(rgb(MUTED)).child("⌘L"))
+                .child(div().px_1().rounded_sm().bg(rgb(HOVER_BG)).text_size(px(10.5)).text_color(rgb(MUTED)).child(if cfg!(target_os = "macos") { "⌘L" } else { "Ctrl+Shift+L" }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -839,21 +930,21 @@ impl Gx {
         let args = &call.args;
         let max_lines = args.get("lines").and_then(Value::as_u64).unwrap_or(200).clamp(1, 5000) as usize;
         let reply = match call.tool.as_str() {
-            "terminal_list" => Ok(if self.term.tabs.is_empty() {
-                "No terminal tabs are open.".to_string()
-            } else {
-                self.term
+            "terminal_list" => {
+                let list = self.term
                     .tabs
                     .iter()
                     .enumerate()
+                    .filter(|(_, s)| s.remote.is_none())
                     .map(|(i, s)| {
                         let front = if i == self.term.active && self.term.open { ", in front" } else { "" };
                         let who = if s.command.is_some() { "agent command" } else { "shell" };
                         format!("[{}] \"{}\" ({who}, {}{front})", s.id, s.title, s.status())
                     })
                     .collect::<Vec<_>>()
-                    .join("\n")
-            }),
+                    .join("\n");
+                Ok(if list.is_empty() { "No local terminal tabs are open.".into() } else { list })
+            }
             "terminal_read" => self.term.pick(args).map(|s| format!("Tab {} \"{}\" ({})\n\n{}", s.id, s.title, s.status(), s.text(max_lines))),
             "terminal_write" => {
                 let text = args.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -920,7 +1011,10 @@ impl Gx {
         self.term.next_id += 1;
         let id = self.term.next_id;
         let (cols, rows) = self.term.tabs.get(self.term.active).map(|s| s.size).unwrap_or((100, 14));
-        let s = Session::spawn(id, &self.workspace, cols, rows, Some(command))?;
+        let s = match &self.remote_host {
+            Some(host) => Session::spawn_remote(id, (cols, rows), host.shell_only(), Some(&self.workspace), Some(command)),
+            None => Session::spawn(id, &self.workspace, cols, rows, Some(command)),
+        }?;
         self.term.tabs.push(s);
         self.term.active = self.term.tabs.len() - 1;
         self.term.open = true;
@@ -1247,7 +1341,7 @@ mod tests {
     #[test]
     fn command_tab_captures_output_and_exit_code() {
         let dir = std::env::temp_dir();
-        let mut s = Session::spawn(1, &dir, 80, 10, Some("printf 'one\\ntwo\\n'; exit 3")).unwrap();
+        let mut s = Session::spawn(1, &dir, 80, 10, Some(if cfg!(windows) { "Write-Output one; Write-Output two; exit 3" } else { "printf 'one\\ntwo\\n'; exit 3" })).unwrap();
         let end = Instant::now() + Duration::from_secs(15);
         while !s.exited && Instant::now() < end {
             s.drain();

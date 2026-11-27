@@ -17,7 +17,6 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -36,6 +35,8 @@ use crate::{
 pub enum ShellEvent {
     ToggleSwitcher,
     OpenProject(PathBuf),
+    SelectMachine(crate::remote::Host),
+    OpenRemoteFolder(crate::remote::Host, PathBuf),
     /// Split this pane, opening a new conversation in the same folder.
     Split(Axis),
     /// Fill the window with this pane, or put the layout back.
@@ -56,6 +57,7 @@ pub enum Axis {
 struct View {
     id: u64,
     path: PathBuf,
+    machine: Option<crate::remote::Host>,
     gx: Entity<Gx>,
     _subs: Vec<Subscription>,
 }
@@ -68,32 +70,32 @@ struct Worktree {
 
 /// The window's panes: a binary tree of splits whose leaves are views.
 #[derive(Clone, Debug, PartialEq)]
-enum Node {
+pub(crate) enum Node {
     Leaf(u64),
     Split { axis: Axis, ratio: f32, a: Box<Node>, b: Box<Node> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
-struct Rect {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+pub(crate) struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 /// A divider between two panes, for drawing and dragging.
-struct Divider {
+pub(crate) struct Divider {
     /// Which split: the turns from the root (false = first child).
-    path: Vec<bool>,
-    axis: Axis,
+    pub path: Vec<bool>,
+    pub axis: Axis,
     /// The area the split divides.
-    area: Rect,
+    pub area: Rect,
     /// Where the divider line sits.
-    line: Rect,
+    pub line: Rect,
 }
 
 impl Node {
-    fn leaves(&self, out: &mut Vec<u64>) {
+    pub(crate) fn leaves(&self, out: &mut Vec<u64>) {
         match self {
             Node::Leaf(id) => out.push(*id),
             Node::Split { a, b, .. } => {
@@ -103,13 +105,13 @@ impl Node {
         }
     }
 
-    fn contains(&self, id: u64) -> bool {
+    pub(crate) fn contains(&self, id: u64) -> bool {
         let mut l = Vec::new();
         self.leaves(&mut l);
         l.contains(&id)
     }
 
-    fn replace(&mut self, old: u64, new: u64) {
+    pub(crate) fn replace(&mut self, old: u64, new: u64) {
         match self {
             Node::Leaf(id) if *id == old => *id = new,
             Node::Leaf(_) => {}
@@ -120,7 +122,7 @@ impl Node {
         }
     }
 
-    fn split(&mut self, at: u64, axis: Axis, new: u64) {
+    pub(crate) fn split(&mut self, at: u64, axis: Axis, new: u64) {
         match self {
             Node::Leaf(id) if *id == at => {
                 *self = Node::Split { axis, ratio: 0.5, a: Box::new(Node::Leaf(at)), b: Box::new(Node::Leaf(new)) };
@@ -134,7 +136,7 @@ impl Node {
     }
 
     /// The tree without leaf `id`; its sibling takes the split's place.
-    fn remove(self, id: u64) -> Option<Node> {
+    pub(crate) fn remove(self, id: u64) -> Option<Node> {
         match self {
             Node::Leaf(x) if x == id => None,
             Node::Leaf(_) => Some(self),
@@ -146,7 +148,7 @@ impl Node {
         }
     }
 
-    fn set_ratio(&mut self, path: &[bool], r: f32) {
+    pub(crate) fn set_ratio(&mut self, path: &[bool], r: f32) {
         if let Node::Split { ratio, a, b, .. } = self {
             match path.split_first() {
                 None => *ratio = r.clamp(0.15, 0.85),
@@ -156,7 +158,7 @@ impl Node {
         }
     }
 
-    fn layout(&self, area: Rect, path: &mut Vec<bool>, panes: &mut Vec<(u64, Rect)>, dividers: &mut Vec<Divider>) {
+    pub(crate) fn layout(&self, area: Rect, path: &mut Vec<bool>, panes: &mut Vec<(u64, Rect)>, dividers: &mut Vec<Divider>) {
         match self {
             Node::Leaf(id) => panes.push((*id, area)),
             Node::Split { axis, ratio, a, b } => {
@@ -204,6 +206,10 @@ pub struct Shell {
     /// A divider being dragged.
     dragging: Option<(Vec<bool>, Axis, Rect)>,
     switcher: bool,
+    machine: Option<crate::remote::Host>,
+    machine_menu: bool,
+    saved_hosts: Vec<crate::remote::Host>,
+    remote_projects: HashMap<String, Vec<PathBuf>>,
     /// Projects opened before, most recent first; kept in ~/.gx/projects.
     projects: Vec<PathBuf>,
     /// Each git project's task worktrees, read when the switcher opens.
@@ -222,6 +228,7 @@ pub struct Shell {
 }
 
 const MAX_PROJECTS: usize = 12;
+const LOCAL_MACHINE: &str = if cfg!(target_os = "macos") { "This Mac" } else { "This computer" };
 
 impl Shell {
     pub fn new(workspace: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -239,6 +246,11 @@ impl Shell {
             zoomed: false,
             dragging: None,
             switcher: false,
+            machine: None,
+            machine_menu: false,
+            saved_hosts: Vec::new(),
+            remote_projects: load_state("remote-projects")
+                .and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default(),
             projects,
             tasks: HashMap::new(),
             branches: HashMap::new(),
@@ -247,7 +259,7 @@ impl Shell {
             error: None,
             focus: cx.focus_handle(),
         };
-        let id = shell.open_view(workspace.clone(), window, cx);
+        let id = shell.open_view(workspace.clone(), None, window, cx);
         shell.layout = Node::Leaf(id);
         shell.focused = id;
         if workspace.is_dir() && workspace != Path::new("/") {
@@ -278,15 +290,10 @@ impl Shell {
     }
 
     /// A new view of `path`, with its own agent. It isn't in a pane yet.
-    fn open_view(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> u64 {
+    fn open_view(&mut self, path: PathBuf, machine: Option<crate::remote::Host>, window: &mut Window, cx: &mut Context<Self>) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        let place = place_label(&path);
-        let gx = cx.new(|cx| {
-            let mut gx = Gx::new(path.clone(), window, cx);
-            gx.place = place;
-            gx
-        });
+        let gx = cx.new(|cx| Gx::new(path.clone(), machine.clone(), window, cx));
         let subs = vec![
             cx.subscribe_in(&gx, window, move |this, gx, ev: &ShellEvent, window, cx| {
                 match ev {
@@ -313,6 +320,16 @@ impl Shell {
                             this.activate_path(path.clone(), window, cx);
                         }
                     }
+                    ShellEvent::SelectMachine(host) => {
+                        this.set_focus(id, window, cx);
+                        this.switcher = true;
+                        this.saved_hosts = crate::remote::load_hosts().unwrap_or_default();
+                        this.select_machine(Some(host.clone()), window, cx);
+                    }
+                    ShellEvent::OpenRemoteFolder(host, path) => {
+                        this.set_focus(id, window, cx);
+                        this.activate_remote(host.clone(), path.clone(), window, cx);
+                    }
                     ShellEvent::Split(axis) => this.split(id, *axis, window, cx),
                     ShellEvent::ToggleZoom => {
                         this.set_focus(id, window, cx);
@@ -329,7 +346,7 @@ impl Shell {
                 }
             }),
         ];
-        self.views.push(View { id, path, gx, _subs: subs });
+        self.views.push(View { id, path, machine, gx, _subs: subs });
         id
     }
 
@@ -337,7 +354,9 @@ impl Shell {
         self.focused = id;
         if let Some(v) = self.view(id) {
             window.focus(&v.gx.read(cx).focus);
-            save_workspace(&v.path);
+            if v.machine.is_none() {
+                save_workspace(&v.path);
+            }
         }
         cx.notify();
     }
@@ -377,16 +396,16 @@ impl Shell {
         let existing = self
             .views
             .iter()
-            .filter(|v| v.path == path)
+            .filter(|v| v.path == path && v.machine.is_none())
             .max_by_key(|v| (shown.contains(&v.id), v.gx.read(cx).busy()))
             .map(|v| v.id);
-        let id = existing.unwrap_or_else(|| self.open_view(path, window, cx));
+        let id = existing.unwrap_or_else(|| self.open_view(path, None, window, cx));
         self.show(id, window, cx);
     }
 
     fn split(&mut self, at: u64, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.view(at).map(|v| v.path.clone()) else { return };
-        let id = self.open_view(path, window, cx);
+        let Some((path, machine)) = self.view(at).map(|v| (v.path.clone(), v.machine.clone())) else { return };
+        let id = self.open_view(path, machine, window, cx);
         self.layout.split(at, axis, id);
         self.zoomed = false;
         self.set_focus(id, window, cx);
@@ -402,17 +421,42 @@ impl Shell {
         self.hide(id, cx);
         // A spare idle conversation goes; one that's working, or the only
         // view of its folder, stays reachable from the switcher.
-        let (path, busy) = match self.view(id) {
-            Some(v) => (v.path.clone(), v.gx.read(cx).busy()),
+        let (path, machine, busy) = match self.view(id) {
+            Some(v) => (v.path.clone(), v.machine.clone(), v.gx.read(cx).busy()),
             None => return,
         };
-        if !busy && self.views.iter().filter(|v| v.path == path).count() > 1 {
+        if !busy && self.views.iter().filter(|v| v.path == path && same_machine(v.machine.as_ref(), machine.as_ref())).count() > 1 {
             self.views.retain(|v| v.id != id);
         }
         if self.focused == id {
             let next = self.shown_ids()[0];
             self.set_focus(next, window, cx);
         }
+    }
+
+    /// Another workspace (a whole gx: its chats and tools) in `path`, even
+    /// if one is already open there.
+    fn new_workspace(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.open_view(path.canonicalize().unwrap_or(path), None, window, cx);
+        self.show(id, window, cx);
+    }
+
+    /// Close a workspace; its agents stop. The last one stays.
+    fn close_workspace(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.views.len() < 2 {
+            return;
+        }
+        self.hide(id, cx);
+        if self.layout.contains(id) {
+            if let Some(other) = self.views.iter().rev().find(|v| v.id != id).map(|v| v.id) {
+                self.layout.replace(id, other);
+                if self.focused == id {
+                    self.set_focus(other, window, cx);
+                }
+            }
+        }
+        self.views.retain(|v| v.id != id);
+        cx.notify();
     }
 
     fn remember_project(&mut self, path: &Path) {
@@ -429,9 +473,14 @@ impl Shell {
             return;
         }
         self.switcher = true;
+        self.machine = self.view(self.focused).and_then(|view| view.machine.clone());
+        self.machine_menu = false;
+        self.saved_hosts = crate::remote::load_hosts().unwrap_or_default();
         self.confirm_remove = None;
         self.error = None;
-        self.refresh_tasks();
+        if self.machine.is_none() {
+            self.refresh_tasks();
+        }
         window.focus(&self.focus);
         cx.notify();
     }
@@ -490,10 +539,10 @@ impl Shell {
         let title = self
             .views
             .iter()
-            .filter(|v| v.path == wt.path)
+            .filter(|v| v.machine.is_none() && v.path == wt.path)
             .find_map(|v| v.gx.read(cx).title.clone())
             .unwrap_or_else(|| wt.branch.clone());
-        if self.views.iter().any(|v| v.path == wt.path && v.gx.read(cx).busy()) {
+        if self.views.iter().any(|v| v.machine.is_none() && v.path == wt.path && v.gx.read(cx).busy()) {
             self.error = Some("That task's agent is still working. Merge once it's done.".into());
             cx.notify();
             return;
@@ -527,14 +576,14 @@ impl Shell {
         self.confirm_remove = None;
         // Close its views first, so their agents and terminals stop. A pane
         // showing it shows the project instead.
-        let gone: Vec<u64> = self.views.iter().filter(|v| v.path == wt.path).map(|v| v.id).collect();
+        let gone: Vec<u64> = self.views.iter().filter(|v| v.machine.is_none() && v.path == wt.path).map(|v| v.id).collect();
         if !gone.is_empty() {
             let fallback = self
                 .views
                 .iter()
-                .find(|v| v.path == project && !self.layout.contains(v.id))
+                .find(|v| v.machine.is_none() && v.path == project && !self.layout.contains(v.id))
                 .map(|v| v.id)
-                .unwrap_or_else(|| self.open_view(project.clone(), window, cx));
+                .unwrap_or_else(|| self.open_view(project.clone(), None, window, cx));
             let mut used_fallback = false;
             for id in &gone {
                 if self.layout.contains(*id) {
@@ -586,18 +635,158 @@ impl Shell {
         .detach();
     }
 
+    fn activate_remote(&mut self, host: crate::remote::Host, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let projects = self.remote_projects.entry(host.target()).or_default();
+        projects.retain(|saved| *saved != path);
+        projects.insert(0, path.clone());
+        projects.truncate(MAX_PROJECTS);
+        if let Ok(text) = serde_json::to_string(&self.remote_projects) {
+            save_state("remote-projects", &text);
+        }
+        let existing = self.views.iter().rev()
+            .find(|view| view.path == path && same_machine(view.machine.as_ref(), Some(&host)))
+            .map(|view| view.id);
+        let id = existing.unwrap_or_else(|| self.open_view(path, Some(host), window, cx));
+        self.show(id, window, cx);
+    }
+
+    fn choose_remote_folder(&mut self, host: crate::remote::Host, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_switcher(window, cx);
+        if let Some(view) = self.view(self.focused) {
+            view.gx.update(cx, |gx, cx| {
+                gx.open_remote_folder_input(host);
+                cx.notify();
+            });
+        }
+    }
+
+    fn select_machine(&mut self, host: Option<crate::remote::Host>, window: &mut Window, cx: &mut Context<Self>) {
+        if host.is_none() && self.machine.is_some() {
+            self.refresh_tasks();
+        }
+        self.machine = host.clone();
+        self.machine_menu = false;
+        if let Some(host) = host.filter(|host| {
+            !self.remote_projects.contains_key(&host.target())
+                && !self.views.iter().any(|view| same_machine(view.machine.as_ref(), Some(host)))
+        }) {
+            self.choose_remote_folder(host, window, cx);
+        } else {
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    fn render_machine_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let choice = self.machine.as_ref().map(|host| host.target()).unwrap_or_else(|| LOCAL_MACHINE.into());
+        let mut header = div().flex().flex_col().pb_1p5().mb_1().border_b_1().border_color(rgba(0x0000000d))
+            .child(menu_row("machine-picker".into(), false).flex().items_center().justify_between()
+                .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("Machine"))
+                .child(div().font_weight(FontWeight::MEDIUM).child(format!("{choice}  ⌄")))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.machine_menu = !this.machine_menu;
+                    cx.notify();
+                })));
+        if self.machine_menu {
+            let mut hosts = self.saved_hosts.clone();
+            for view in &self.views {
+                if let Some(host) = &view.machine {
+                    if !hosts.iter().any(|other| same_machine(Some(other), Some(host))) {
+                        hosts.push(host.clone());
+                    }
+                }
+            }
+            for (index, host) in std::iter::once(None).chain(hosts.into_iter().map(Some)).enumerate() {
+                let selected = same_machine(self.machine.as_ref(), host.as_ref());
+                let name = host.as_ref().map(|host| host.target()).unwrap_or_else(|| LOCAL_MACHINE.into());
+                header = header.child(menu_row(ElementId::NamedInteger("machine".into(), index as u64), selected)
+                    .flex().justify_between().child(name)
+                    .child(div().text_color(rgb(ACCENT)).child(if selected { "✓" } else { "" }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_machine(host.clone(), window, cx);
+                    })));
+            }
+            header = header.child(menu_row("machine-add".into(), false).child("Add or discover host…")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_switcher(window, cx);
+                    if let Some(view) = this.view(this.focused) {
+                        view.gx.update(cx, |gx, cx| gx.show_remote_hosts(true, cx));
+                    }
+                })));
+        }
+        header
+    }
+
     // ---------- drawing ----------
 
     fn render_switcher(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let active_path = self.view(self.focused).map(|v| v.path.clone());
         let mut list = div().id("switcher-list").flex().flex_col().gap_0p5().max_h(px(480.)).overflow_y_scroll();
 
+        // The open workspaces on the selected machine.
+        let views: Vec<_> = self.views.iter()
+            .filter(|view| same_machine(view.machine.as_ref(), self.machine.as_ref())).collect();
+        if !views.is_empty() && (self.views.len() > 1 || self.machine.is_some()) {
+            list = list.child(div().px_2().pt_1().pb_1().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child("Open workspaces"));
+            for v in views {
+                let g = v.gx.read(cx);
+                let id = v.id;
+                let busy = g.busy();
+                let title = g
+                    .title
+                    .clone()
+                    .or_else(|| g.turns.first().map(|t| t.prompt.clone()).filter(|p| !p.trim().is_empty()))
+                    .unwrap_or_else(|| "New conversation".into());
+                let group: SharedString = format!("ws-{id}").into();
+                list = list.child(
+                    menu_row(ElementId::NamedInteger("workspace".into(), id), id == self.focused)
+                        .group(group.clone())
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(div().w(px(10.)).flex().justify_center().child(div().size(px(7.)).rounded_full().when(busy, |d| d.bg(rgb(ACCENT))).when(!busy, |d| d.border_1().border_color(rgb(MUTED)))))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().text_color(rgb(INK)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+                                .child(div().text_size(px(11.)).text_color(rgb(MUTED)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(if v.machine.is_some() { v.path.display().to_string() } else { place_label(&v.path) })),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::NamedInteger("workspace-close".into(), id))
+                                .size(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .text_size(px(11.))
+                                .text_color(rgb(FAINT))
+                                .opacity(0.)
+                                .group_hover(group, |s| s.opacity(1.))
+                                .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(INK)))
+                                .child("✕")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_workspace(id, window, cx);
+                                })),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| this.show(id, window, cx))),
+                );
+            }
+            list = list.child(div().mx_2().my_1p5().h(px(1.)).bg(rgba(0x0000000d)));
+        }
+
         // Projects, the active one first.
-        let mut projects = self.projects.clone();
-        if let Some(a) = active_path.as_ref().map(|p| project_of(p)) {
-            if let Some(i) = projects.iter().position(|p| *p == a) {
-                let p = projects.remove(i);
-                projects.insert(0, p);
+        let mut projects = if self.machine.is_none() { self.projects.clone() } else { Vec::new() };
+        if self.machine.is_none() {
+            if let Some(a) = active_path.as_ref().map(|p| project_of(p)) {
+                if let Some(i) = projects.iter().position(|p| *p == a) {
+                    let p = projects.remove(i);
+                    projects.insert(0, p);
+                }
             }
         }
         for (pi, project) in projects.iter().enumerate() {
@@ -628,15 +817,27 @@ impl Shell {
                                 .child(tilde(project)),
                         ),
                 )
-                .when(is_git, |d| {
-                    d.child(
-                        small_button(ElementId::NamedInteger("new-task".into(), pi as u64), "+ New task", ACCENT).on_click(cx.listener(
+                .child({
+                    let p3 = project.clone();
+                    let mut buttons = div().flex().gap_0p5().child(
+                        small_button(ElementId::NamedInteger("new-workspace".into(), pi as u64), "+ Workspace", MUTED).on_click(cx.listener(
                             move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.new_task(p2.clone(), window, cx);
+                                this.new_workspace(p3.clone(), window, cx);
                             },
                         )),
-                    )
+                    );
+                    if is_git {
+                        buttons = buttons.child(
+                            small_button(ElementId::NamedInteger("new-task".into(), pi as u64), "+ New task", ACCENT).on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.new_task(p2.clone(), window, cx);
+                                },
+                            )),
+                        );
+                    }
+                    buttons
                 });
             list = list.child(header);
 
@@ -662,19 +863,49 @@ impl Shell {
             }
         }
 
+        if let Some(machine) = &self.machine {
+            let projects = self.remote_projects.get(&machine.target()).map(Vec::as_slice).unwrap_or_default();
+            for (index, path) in projects.iter().enumerate() {
+                let detail = path.display().to_string();
+                let name = folder_name(path);
+                let path = path.clone();
+                let machine = machine.clone();
+                let new_path = path.clone();
+                let new_machine = machine.clone();
+                list = list.child(menu_row(ElementId::NamedInteger("remote-project".into(), index as u64), false)
+                    .flex().items_center().gap_2()
+                    .child(div().flex_1().min_w_0().flex().flex_col()
+                        .child(div().text_color(rgb(INK)).child(name))
+                        .child(div().text_size(px(11.)).text_color(rgb(MUTED)).overflow_hidden().text_ellipsis().child(detail)))
+                    .child(small_button(ElementId::NamedInteger("remote-new-workspace".into(), index as u64), "+ Workspace", ACCENT)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            let id = this.open_view(new_path.clone(), Some(new_machine.clone()), window, cx);
+                            this.show(id, window, cx);
+                        })))
+                    .on_click(cx.listener(move |this, _, window, cx| this.activate_remote(machine.clone(), path.clone(), window, cx))));
+            }
+        }
+
         let mut footer = div().flex().items_center().justify_between().gap_2().px_2().pt_2().mt_1().border_t_1().border_color(rgba(0x0000000d));
         let status = self.working.clone().map(|w| (w, MUTED)).or_else(|| self.error.clone().map(|e| (e, BODY)));
+        let open_machine = self.machine.clone();
+        let open_label = if open_machine.is_some() { "Open remote folder…" } else { "Open folder…" };
         footer = footer
             .child(
                 div()
                     .min_w_0()
                     .text_size(px(11.5))
                     .text_color(rgb(status.as_ref().map(|s| s.1).unwrap_or(FAINT)))
-                    .child(status.map(|s| s.0).unwrap_or_else(|| "Tasks run side by side, each on its own branch".into())),
+                    .child(status.map(|s| s.0).unwrap_or_else(|| if self.machine.is_some() { String::new() } else { "Tasks run side by side, each on its own branch".into() })),
             )
-            .child(small_button("open-project".into(), "Open folder…", BODY).on_click(cx.listener(|this, _, window, cx| {
-                this.close_switcher(window, cx);
-                this.choose_project(window, cx);
+            .child(small_button("open-project".into(), open_label, BODY).on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(machine) = open_machine.clone() {
+                    this.choose_remote_folder(machine, window, cx);
+                } else {
+                    this.close_switcher(window, cx);
+                    this.choose_project(window, cx);
+                }
             })));
 
         let panel = div()
@@ -690,6 +921,7 @@ impl Shell {
             .shadow_lg()
             .text_size(px(12.5))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.render_machine_selector(cx))
             .child(list)
             .child(footer);
 
@@ -727,7 +959,7 @@ impl Shell {
         task: Option<(PathBuf, Worktree)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let views: Vec<&Gx> = self.views.iter().filter(|v| v.path == path).map(|v| v.gx.read(cx)).collect();
+        let views: Vec<&Gx> = self.views.iter().filter(|v| v.machine.is_none() && v.path == path).map(|v| v.gx.read(cx)).collect();
         let busy = views.iter().any(|g| g.busy());
         let loaded = !views.is_empty();
         let title = views.iter().find_map(|g| g.title.clone()).unwrap_or_else(|| match &task {
@@ -928,7 +1160,7 @@ fn small_button(id: ElementId, label: &str, color: u32) -> gpui::Stateful<gpui::
 // ---------- git ----------
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| format!("Couldn't run git: {e}"))?;
+    let out = crate::platform::background_command("git").arg("-C").arg(dir).args(args).output().map_err(|e| format!("Couldn't run git: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -971,11 +1203,15 @@ fn list_worktrees(project: &Path) -> Vec<Worktree> {
 }
 
 fn worktrees_root() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gx").join("worktrees"))
+    crate::platform::gx_dir().map(|h| h.join("worktrees"))
 }
 
 fn create_worktree(project: &Path) -> Result<PathBuf, String> {
-    let root = worktrees_root().ok_or("HOME isn't set")?;
+    let root = worktrees_root().ok_or("No home folder")?;
+    create_worktree_at(project, &root)
+}
+
+fn create_worktree_at(project: &Path, root: &Path) -> Result<PathBuf, String> {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let slug = format!("task-{}", base36(stamp % 36u64.pow(5)));
     let dir = root.join(format!("{}-{}", folder_name(project), base36(hash(&project.to_string_lossy()) % 36u64.pow(4)))).join(&slug);
@@ -1036,9 +1272,9 @@ fn folder_name(p: &Path) -> String {
 
 fn tilde(p: &Path) -> String {
     let s = p.to_string_lossy().into_owned();
-    match std::env::var("HOME") {
-        Ok(h) if s.starts_with(&h) => format!("~{}", &s[h.len()..]),
-        _ => s,
+    match crate::platform::home_dir().and_then(|h| p.strip_prefix(h).ok().map(Path::to_path_buf)) {
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        None => s,
     }
 }
 
@@ -1052,6 +1288,21 @@ pub fn place_label(path: &Path) -> String {
         folder_name(path)
     } else {
         format!("{} › {}", folder_name(&project), folder_name(path))
+    }
+}
+
+fn same_machine(a: Option<&crate::remote::Host>, b: Option<&crate::remote::Host>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.target() == b.target(),
+        _ => false,
+    }
+}
+
+pub fn workspace_label(path: &Path, machine: Option<&crate::remote::Host>) -> String {
+    match machine {
+        Some(host) => format!("{} · {}", host.target(), folder_name(path)),
+        None => place_label(path),
     }
 }
 
@@ -1099,14 +1350,7 @@ mod tests {
         sh(&project, &["add", "-A"]);
         sh(&project, &["commit", "-qm", "init"]);
 
-        // Point HOME at the test folder so worktrees land there.
-        // SAFETY: tests in this module don't run anything else that reads HOME concurrently.
-        let home = std::env::var_os("HOME");
-        unsafe { std::env::set_var("HOME", &base) };
-        let wt_path = create_worktree(&project);
-        if let Some(h) = home {
-            unsafe { std::env::set_var("HOME", h) };
-        }
+        let wt_path = create_worktree_at(&project, &base.join("worktrees"));
         let wt_path = wt_path.unwrap();
         assert!(wt_path.join(".gx/run.json").is_file(), "untracked run config is copied");
         assert_eq!(project_of(&wt_path), project);

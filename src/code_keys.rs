@@ -6,6 +6,8 @@
 
 use std::ops::Range;
 
+mod jsx;
+
 pub type Edit = (String, Range<usize>);
 
 /// How a language writes comments.
@@ -16,7 +18,7 @@ pub enum Comment {
 }
 
 pub fn comment_style(path: &str) -> Comment {
-    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
     let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     match (name.as_str(), ext) {
         ("dockerfile" | "makefile" | "gemfile" | "rakefile" | ".gitignore" | ".env", _) => Comment::Line("#"),
@@ -33,6 +35,21 @@ pub fn comment_style(path: &str) -> Comment {
         (_, "html" | "htm" | "xml" | "svg" | "md" | "markdown" | "vue" | "svelte" | "plist") => Comment::Block("<!--", "-->"),
         (_, "ml" | "mli") => Comment::Block("(*", "*)"),
         _ => Comment::Line("//"),
+    }
+}
+
+fn block_delimiters(path: &str, style: Comment) -> Option<(&'static str, &'static str)> {
+    if let Comment::Block(open, close) = style {
+        return Some((open, close));
+    }
+    let ext = path.rsplit_once('.').map_or("", |(_, ext)| ext);
+    match ext.to_ascii_lowercase().as_str() {
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "mts" | "cjs" | "cts" | "rs" | "c" | "h"
+        | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "cs" | "java" | "kt" | "kts" | "go"
+        | "swift" | "m" | "mm" | "dart" | "php" | "scss" | "less" | "sql" | "jsonc" => Some(("/*", "*/")),
+        "hs" | "elm" => Some(("{-", "-}")),
+        "lua" => Some(("--[[", "]]")),
+        _ => None,
     }
 }
 
@@ -89,6 +106,94 @@ fn indent_of(line: &str) -> &str {
     &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
 }
 
+fn comment_lines(text: &str, sel: &Range<usize>) -> Range<usize> {
+    let (a, b) = line_span(text, sel);
+    let starts = line_starts(text);
+    let end = starts.get(b + 1).copied().unwrap_or(text.len());
+    let lines = &text[starts[a]..end];
+    let start = starts[a] + lines.len() - lines.trim_start().len();
+    start..(starts[a] + lines.trim_end().len()).max(start)
+}
+
+/// Use JSX comments for complete children and JavaScript comments in expressions.
+pub fn comment_file(text: &str, sel: Range<usize>, path: &str, block: bool) -> Edit {
+    let ext = path.rsplit_once('.').map_or("", |(_, ext)| ext);
+    let mut range = if block && !sel.is_empty() { sel.clone() } else { comment_lines(text, &sel) };
+    if range.is_empty() {
+        return (text.to_string(), sel);
+    }
+    if ext.eq_ignore_ascii_case("tsx") || ext.eq_ignore_ascii_case("jsx") {
+        use jsx::Context;
+        let boundaries = jsx::boundaries(text);
+        let at = |offset| boundaries.partition_point(|&(pos, _)| pos <= offset) - 1;
+        if block && !sel.is_empty()
+            && let Some(open) = range.start.checked_sub("{/* ".len())
+            && matches!(boundaries[at(open)].1, Context::Children(_))
+            && text[..range.start].ends_with("{/* ")
+            && text[range.end..].starts_with(" */}")
+        {
+            return toggle_block(text, sel, range, "{/*", "*/}");
+        }
+        let start = boundaries[at(range.start)].1;
+        let end = at(range.end);
+        if let Context::Children(_) = start {
+            if boundaries[end].1 != start {
+                // A line starting a multiline child can include its remaining lines.
+                let Some(&(offset, _)) = boundaries[end + 1..].iter().find(|&&(_, ctx)| ctx == start) else {
+                    return (text.to_string(), sel);
+                };
+                range.end = offset;
+            }
+            return toggle_block(text, sel, range, "{/*", "*/}");
+        }
+        if !matches!(start, Context::JavaScript(_)) || boundaries[end].1 != start {
+            return (text.to_string(), sel);
+        }
+    }
+    let style = comment_style(path);
+    if !block {
+        return toggle_comment(text, sel, style);
+    }
+    match block_delimiters(path, style) {
+        Some((open, close)) => toggle_block(text, sel, range, open, close),
+        None => (text.to_string(), sel),
+    }
+}
+
+fn toggle_block(text: &str, sel: Range<usize>, range: Range<usize>, open: &str, close: &str) -> Edit {
+    let body = &text[range.clone()];
+    let terminator = if close == "*/}" { "*/" } else { close };
+    if let Some(inner) = body.strip_prefix(open).and_then(|s| s.strip_suffix(close))
+        && !inner.contains(terminator)
+    {
+        let prefix = open.len() + usize::from(inner.starts_with(' '));
+        let suffix = close.len() + usize::from(inner.ends_with(' ') && inner.len() > 1);
+        return apply(text, &sel, vec![
+            (range.start, prefix, String::new()),
+            (range.end - suffix, suffix, String::new()),
+        ]);
+    }
+    let prefix = format!("{open} ");
+    let suffix = format!(" {close}");
+    if text[..range.start].ends_with(&prefix) && text[range.end..].starts_with(&suffix) {
+        return apply(text, &sel, vec![
+            (range.start - prefix.len(), prefix.len(), String::new()),
+            (range.end, suffix.len(), String::new()),
+        ]);
+    }
+    // A nested terminator would prematurely end the new comment.
+    if body.contains(terminator) {
+        return (text.to_string(), sel);
+    }
+    let suffix_len = suffix.len();
+    let (text, mut mapped) = apply(text, &sel, vec![(range.start, 0, prefix), (range.end, 0, suffix)]);
+    if sel.end == range.end {
+        mapped.end -= suffix_len;
+        mapped.start = mapped.start.min(mapped.end);
+    }
+    (text, mapped)
+}
+
 /// ⌘/ : comment or uncomment the selected lines.
 pub fn toggle_comment(text: &str, sel: Range<usize>, style: Comment) -> Edit {
     let (a, b) = line_span(text, &sel);
@@ -118,19 +223,11 @@ pub fn toggle_comment(text: &str, sel: Range<usize>, style: Comment) -> Edit {
             apply(text, &sel, edits)
         }
         Comment::Block(open, close) => {
-            let first = starts[a] + indent_of(lines[a]).len();
-            let last = starts[b] + lines[b].trim_end().len();
-            if last <= first {
+            let range = comment_lines(text, &sel);
+            if range.is_empty() {
                 return (text.to_string(), sel);
             }
-            let body = &text[first..last];
-            if body.starts_with(open) && body.ends_with(close) && body.len() >= open.len() + close.len() {
-                let o = open.len() + usize::from(body[open.len()..].starts_with(' '));
-                let c = close.len() + usize::from(body[..body.len() - close.len()].ends_with(' '));
-                apply(text, &sel, vec![(first, o, String::new()), (last - c, c, String::new())])
-            } else {
-                apply(text, &sel, vec![(first, 0, format!("{open} ")), (last, 0, format!(" {close}"))])
-            }
+            toggle_block(text, sel, range, open, close)
         }
     }
 }
@@ -310,6 +407,67 @@ mod tests {
         assert_eq!(c, "  /* a { color: red; } */");
         let (u, _) = toggle_comment(&c, 3..3, Comment::Block("/*", "*/"));
         assert_eq!(u, t);
+    }
+
+    #[test]
+    fn jsx_line_comments_round_trip() {
+        let text = "const App = () => (\r\n  <>\r\n    <img alt=\"café\" />\r\n    <h1>Hello</h1>\r\n  </>\r\n);";
+        let start = text.find("<img").unwrap();
+        let end = text.find("  </>").unwrap();
+        for (selection, expected) in [
+            (start..start, "{/* <img alt=\"café\" /> */}\r\n    <h1>Hello</h1>"),
+            (start..end, "{/* <img alt=\"café\" />\r\n    <h1>Hello</h1> */}"),
+        ] {
+            let (commented, sel) = comment_file(text, selection.clone(), "App.tsx", false);
+            assert_eq!(commented, format!("{}{expected}{}", &text[..start], &text[end - 2..]));
+            assert_eq!(comment_file(&commented, sel, "App.tsx", false), (text.into(), selection));
+        }
+    }
+
+    #[test]
+    fn jsx_comment_can_include_a_multiline_child() {
+        let text = "const app = (\n  <main>\n    <Card\n      title={label}\n    />\n  </main>\n);";
+        let at = text.find("Card").unwrap();
+        let (commented, sel) = comment_file(text, at..at, "App.jsx", false);
+        assert!(commented.contains("{/* <Card\n      title={label}\n    /> */}"));
+        assert_eq!(comment_file(&commented, sel, "App.jsx", false), (text.into(), at..at));
+    }
+
+    #[test]
+    fn tsx_line_comment_uses_slashes_in_javascript() {
+        let text = concat!(
+            "type Fn = <T>(value: T) => T;\n",
+            "const id = <T,>(value: T) => value;\n",
+            "const template = `<main>`;\n",
+            "const regex = /<main>/;\n",
+            "const app = <main>{(() => {\n",
+            "  const value = id(1);\n",
+            "  return <span>{value}</span>;\n",
+            "})()}</main>;\n",
+            "const other = 2;\n",
+        );
+        for line in ["type Fn", "const id", "const template", "const regex", "const value", "return <span>", "const other"] {
+            let at = text.find(line).unwrap();
+            let (commented, sel) = comment_file(text, at..at, "App.tsx", false);
+            assert_eq!(commented, format!("{}// {}", &text[..at], &text[at..]));
+            assert_eq!(comment_file(&commented, sel, "App.tsx", false), (text.into(), at..at));
+        }
+    }
+
+    #[test]
+    fn block_comment_toggles_the_selection_in_js_and_jsx() {
+        for (text, part, wrapped) in [
+            ("const value = compute() + 1;", "compute()", "/* compute() */"),
+            ("const app = <main>Hello world</main>;", "world", "{/* world */}"),
+            ("const app = <><Card /></>;", "<Card />", "{/* <Card /> */}"),
+        ] {
+            let start = text.find(part).unwrap();
+            let sel = start..start + part.len();
+            let (commented, selected) = comment_file(text, sel.clone(), "App.tsx", true);
+            assert_eq!(commented, text.replacen(part, wrapped, 1));
+            assert_eq!(&commented[selected.clone()], part);
+            assert_eq!(comment_file(&commented, selected, "App.tsx", true), (text.into(), sel));
+        }
     }
 
     #[test]

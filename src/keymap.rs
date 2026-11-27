@@ -104,6 +104,7 @@ commands! {
         (FindNext, "Find next", Code, ["cmd-g"]),
         (FindPrevious, "Find previous", Code, ["cmd-shift-g"]),
         (ToggleComment, "Toggle line comment", Code, ["cmd-/"]),
+        (ToggleBlockComment, "Toggle block comment", Code, ["alt-shift-a"]),
         (IndentLines, "Indent lines", Code, ["cmd-]", "tab"]),
         (OutdentLines, "Outdent lines", Code, ["cmd-[", "shift-tab"]),
         (MoveLineUp, "Move line up", Code, ["alt-up"]),
@@ -121,12 +122,17 @@ commands! {
 /// Your changes: command id → its keys (an empty list turns it off).
 pub type Overrides = HashMap<String, Vec<String>>;
 
+thread_local! {
+    static HINTS: std::cell::RefCell<HashMap<String, String>> = std::cell::RefCell::new(HashMap::new());
+}
+
 pub fn load() -> Overrides {
     load_state("keybindings").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 pub fn save(o: &Overrides) {
     save_state("keybindings", &serde_json::to_string_pretty(o).unwrap_or_default());
+    HINTS.with(|hints| hints.borrow_mut().clear());
 }
 
 pub fn command(id: &str) -> Option<&'static Command> {
@@ -137,8 +143,43 @@ pub fn command(id: &str) -> Option<&'static Command> {
 pub fn keys_for<'a>(o: &'a Overrides, c: &'static Command) -> Vec<String> {
     match o.get(c.id) {
         Some(k) => k.clone(),
-        None => c.defaults.iter().map(|k| k.to_string()).collect(),
+        None => defaults_for(c, cfg!(target_os = "macos")),
     }
+}
+
+fn defaults_for(c: &Command, macos: bool) -> Vec<String> {
+    if macos { return c.defaults.iter().map(|key| key.to_string()).collect(); }
+    let special: Option<&[&str]> = match c.id {
+        "TogglePalette" => Some(&["ctrl-shift-p"]),
+        "ToggleSwitcher" => Some(&["ctrl-alt-p"]),
+        "CloseWindow" => Some(&["alt-f4"]),
+        "Minimize" => Some(&[]),
+        "Quit" => Some(&["ctrl-shift-q"]),
+        "ToggleTerminal" => Some(&["ctrl-`"]),
+        "RunApp" => Some(&["f5"]),
+        "SplitRight" => Some(&["ctrl-alt-\\"]),
+        "SplitDown" => Some(&["ctrl-alt-shift-\\"]),
+        "ToggleBlockComment" if cfg!(target_os = "linux") => Some(&["ctrl-shift-a"]),
+        _ => None,
+    };
+    match special {
+        Some(keys) => keys.iter().map(|key| key.to_string()).collect(),
+        None => c.defaults.iter().map(|key| key.replace("cmd-", "ctrl-")).collect(),
+    }
+}
+
+pub fn hint(id: &str) -> String {
+    HINTS.with(|hints| {
+        let mut hints = hints.borrow_mut();
+        if hints.is_empty() {
+            let overrides = load();
+            for command in COMMANDS {
+                let hint = keys_for(&overrides, command).first().map(|key| pretty(key)).unwrap_or_default();
+                hints.insert(command.id.into(), hint);
+            }
+        }
+        hints.get(id).cloned().unwrap_or_default()
+    })
 }
 
 fn valid(keys: &str) -> bool {
@@ -148,11 +189,15 @@ fn valid(keys: &str) -> bool {
 /// Every binding gx uses: the fixed editing keys first, then the commands,
 /// so the commands win where they share a key and context.
 pub fn bindings(o: &Overrides) -> Vec<KeyBinding> {
-    let mut out = fixed();
+    bindings_for(o, cfg!(target_os = "macos"))
+}
+
+fn bindings_for(o: &Overrides, macos: bool) -> Vec<KeyBinding> {
+    let mut out = fixed_for(macos);
     // App-wide ones first and editor ones last: later bindings win at the same depth.
     for scope in [Scope::App, Scope::Gx, Scope::Code] {
         for c in COMMANDS.iter().filter(|c| c.scope == scope) {
-            for k in keys_for(o, c) {
+            for k in o.get(c.id).cloned().unwrap_or_else(|| defaults_for(c, macos)) {
                 if valid(&k) {
                     out.push((c.make)(&k, c.scope.context()));
                 }
@@ -165,7 +210,8 @@ pub fn bindings(o: &Overrides) -> Vec<KeyBinding> {
 }
 
 /// The keys that make typing and moving around work.
-fn fixed() -> Vec<KeyBinding> {
+fn fixed_for(macos: bool) -> Vec<KeyBinding> {
+    if !macos { return fixed_pc(); }
     let c = Some("Gx");
     vec![
         KeyBinding::new("enter", Submit, c),
@@ -228,6 +274,61 @@ fn fixed() -> Vec<KeyBinding> {
     ]
 }
 
+/// Ctrl editing conventions; terminal focus has its own Ctrl+Shift clipboard keys.
+fn fixed_pc() -> Vec<KeyBinding> {
+    let c = Some("Gx");
+    vec![
+        KeyBinding::new("enter", Submit, c),
+        KeyBinding::new("ctrl-enter", Submit, c),
+        KeyBinding::new("shift-enter", Newline, c),
+        KeyBinding::new("alt-enter", Newline, c),
+        KeyBinding::new("escape", Escape, c),
+        KeyBinding::new("backspace", Backspace, c),
+        KeyBinding::new("shift-backspace", Backspace, c),
+        KeyBinding::new("ctrl-backspace", BackspaceWord, c),
+        KeyBinding::new("delete", Delete, c),
+        KeyBinding::new("ctrl-delete", DeleteWord, c),
+        KeyBinding::new("left", Left, c),
+        KeyBinding::new("right", Right, c),
+        KeyBinding::new("shift-left", SelectLeft, c),
+        KeyBinding::new("shift-right", SelectRight, c),
+        KeyBinding::new("ctrl-left", WordLeft, c),
+        KeyBinding::new("ctrl-right", WordRight, c),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, c),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, c),
+        KeyBinding::new("home", LineStart, c),
+        KeyBinding::new("end", LineEnd, c),
+        KeyBinding::new("shift-home", SelectLineStart, c),
+        KeyBinding::new("shift-end", SelectLineEnd, c),
+        KeyBinding::new("ctrl-home", DocStart, c),
+        KeyBinding::new("ctrl-end", DocEnd, c),
+        KeyBinding::new("ctrl-shift-home", SelectDocStart, c),
+        KeyBinding::new("ctrl-shift-end", SelectDocEnd, c),
+        KeyBinding::new("up", Up, c),
+        KeyBinding::new("down", Down, c),
+        KeyBinding::new("shift-up", SelectUp, c),
+        KeyBinding::new("shift-down", SelectDown, c),
+        KeyBinding::new("ctrl-a", SelectAll, c),
+        KeyBinding::new("ctrl-c", Copy, c),
+        KeyBinding::new("ctrl-x", Cut, c),
+        KeyBinding::new("ctrl-v", Paste, c),
+        KeyBinding::new("ctrl-z", Undo, c),
+        KeyBinding::new("ctrl-shift-z", Redo, c),
+        KeyBinding::new("ctrl-y", Redo, c),
+        KeyBinding::new("tab", Complete, c),
+        KeyBinding::new("space", Space, c),
+        KeyBinding::new("shift-space", Space, c),
+    ]
+}
+
+const FIXED_PC: &[(&str, &str)] = &[
+    ("ctrl-a", "Select all"), ("ctrl-c", "Copy"), ("ctrl-x", "Cut"), ("ctrl-v", "Paste"),
+    ("ctrl-z", "Undo"), ("ctrl-shift-z", "Redo"), ("ctrl-y", "Redo"),
+    ("ctrl-left", "Previous word"), ("ctrl-right", "Next word"),
+    ("ctrl-home", "Top"), ("ctrl-end", "Bottom"), ("ctrl-backspace", "Delete word"),
+    ("enter", "Send / new line"), ("escape", "Cancel"), ("tab", "Accept suggestion"),
+];
+
 /// Fixed keys, for spotting clashes: (keys, what they do).
 const FIXED: &[(&str, &str)] = &[
     ("cmd-a", "Select all"),
@@ -264,7 +365,7 @@ pub fn conflicts(o: &Overrides, c: &'static Command, keys: &str) -> Vec<&'static
         .filter(|other| keys_for(o, other).iter().any(|ok| normalize(ok) == k))
         .map(|other| other.label)
         .collect();
-    out.extend(FIXED.iter().filter(|(fk, _)| normalize(fk) == k).map(|(_, label)| *label));
+    out.extend((if cfg!(target_os = "macos") { FIXED } else { FIXED_PC }).iter().filter(|(fk, _)| normalize(fk) == k).map(|(_, label)| *label));
     out
 }
 
@@ -282,6 +383,16 @@ pub fn pretty(keys: &str) -> String {
         .map(|k| {
             let Ok(ks) = Keystroke::parse(k) else { return k.to_string() };
             let m = &ks.modifiers;
+            if !cfg!(target_os = "macos") {
+                let mut parts = Vec::new();
+                if m.control { parts.push("Ctrl".to_string()); }
+                if m.alt { parts.push("Alt".to_string()); }
+                if m.shift { parts.push("Shift".to_string()); }
+                if m.platform { parts.push(if cfg!(windows) { "Win" } else { "Super" }.to_string()); }
+                if m.function { parts.push("Fn".to_string()); }
+                parts.push(match ks.key.as_str() { "enter" => "Enter".into(), "escape" => "Esc".into(), "backspace" => "Backspace".into(), k => k.to_uppercase() });
+                return parts.join("+");
+            }
             let mut s = String::new();
             if m.control {
                 s.push('⌃');
@@ -330,6 +441,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pc_shortcuts_preserve_terminal_control_keys() {
+        let map = gpui::Keymap::new(bindings_for(&Overrides::default(), false));
+        let action = |keys: &str, context: &str| {
+            let keys = [Keystroke::parse(keys).unwrap()];
+            let context = [gpui::KeyContext::parse(context).unwrap()];
+            map.bindings_for_input(&keys, &context).0.first().map(|binding| binding.action().name().to_string()).unwrap_or_default()
+        };
+        assert_eq!(action("ctrl-c", "Gx"), "gx::Copy");
+        assert_eq!(action("ctrl-a", "Gx"), "gx::SelectAll");
+        assert_eq!(action("ctrl-s", "Gx Code"), "gx::SaveFile");
+        assert_eq!(action("ctrl-/", "Gx Code"), "gx::ToggleComment");
+        assert_eq!(action("ctrl-backspace", "Gx Code"), "gx::BackspaceWord");
+        assert_eq!(action("ctrl-left", "Gx Code"), "gx::WordLeft");
+        assert_eq!(action("f5", "Gx"), "gx::RunApp");
+        for key in ["ctrl-c", "ctrl-d", "ctrl-r", "ctrl-j", "ctrl-a", "ctrl-k"] {
+            assert_eq!(action(key, "GxTerm"), "", "{key} must reach the shell");
+        }
+        assert_eq!(action("ctrl-`", "GxTerm"), "gx::ToggleTerminal");
+    }
+
+    #[test]
+    fn defaults_parse_and_do_not_collide_on_either_platform() {
+        for macos in [true, false] {
+            let mut seen: Vec<(String, &Command)> = Vec::new();
+            for command in COMMANDS {
+                for key in defaults_for(command, macos) {
+                    assert!(valid(&key), "{}: {key}", command.id);
+                    let key = normalize(&key);
+                    for (other_key, other) in &seen {
+                        assert!(!(key == *other_key && command.scope == other.scope && command.id != other.id), "{} and {} share {key}", command.id, other.id);
+                    }
+                    seen.push((key, command));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_default_parses() {
         for c in COMMANDS {
             for k in c.defaults {
@@ -352,13 +501,18 @@ mod tests {
     fn finds_clashes() {
         let o = Overrides::default();
         let c = command("SplitRight").unwrap();
-        assert_eq!(conflicts(&o, c, "cmd-k"), ["Search and commands"]);
-        assert_eq!(conflicts(&o, c, "cmd-c"), ["Copy"]);
+        assert_eq!(conflicts(&o, c, if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-shift-p" }), ["Search and commands"]);
+        assert_eq!(conflicts(&o, c, if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" }), ["Copy"]);
         assert!(conflicts(&o, c, "cmd-alt-ctrl-y").is_empty());
     }
 
     #[test]
     fn writes_keys_like_the_mac() {
+        if !cfg!(target_os = "macos") {
+            assert_eq!(pretty("ctrl-shift-k"), "Ctrl+Shift+K");
+            assert_eq!(pretty("alt-enter"), "Alt+Enter");
+            return;
+        }
         assert_eq!(pretty("cmd-shift-k"), "⇧⌘K");
         assert_eq!(pretty("ctrl-`"), "⌃`");
         assert_eq!(pretty("alt-up"), "⌥↑");

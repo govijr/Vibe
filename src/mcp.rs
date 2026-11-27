@@ -120,11 +120,11 @@ impl State {
 }
 
 fn state_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gx").join("mcp-state.json"))
+    crate::platform::gx_dir().map(|h| h.join("mcp-state.json"))
 }
 
 pub fn global_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gx").join("mcp.json"))
+    crate::platform::gx_dir().map(|h| h.join("mcp.json"))
 }
 
 pub fn project_path(workspace: &Path) -> PathBuf {
@@ -201,7 +201,10 @@ fn expand(s: &str) -> String {
             Some(end) => {
                 let var = &rest[start + 2..start + end];
                 let (var, default) = var.split_once(":-").unwrap_or((var, ""));
-                out.push_str(&std::env::var(var).unwrap_or_else(|_| default.to_string()));
+                let value = std::env::var(var).ok().or_else(|| {
+                    (var == "HOME").then(crate::platform::home_dir).flatten().map(|h| h.to_string_lossy().into_owned())
+                }).unwrap_or_else(|| default.to_string());
+                out.push_str(&value);
                 rest = &rest[start + end + 1..];
             }
             None => {
@@ -211,24 +214,13 @@ fn expand(s: &str) -> String {
         }
     }
     out.push_str(rest);
-    match (out.strip_prefix("~/"), std::env::var("HOME")) {
-        (Some(tail), Ok(home)) => format!("{home}/{tail}"),
-        _ => out,
-    }
+    crate::platform::expand_home(&out).to_string_lossy().into_owned()
 }
 
 /// A full path for bare commands like `npx`, since the agent may not search
 /// the same PATH.
 fn resolve_command(command: &str) -> String {
-    if command.contains('/') {
-        return command.to_string();
-    }
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|d| d.join(command))
-        .find(|p| p.is_file())
+    crate::platform::executable(command)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| command.to_string())
 }
@@ -248,6 +240,7 @@ pub const TEMPLATE: &str = r#"{
 
 /// A Dock-launched app gets a bare PATH (/usr/bin:/bin…), so `npx`, `node`,
 /// `uvx` and friends aren't found. Ask the login shell for the real one.
+#[cfg(target_os = "macos")]
 pub fn adopt_login_path() {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     let Ok(mut child) = std::process::Command::new(shell)
@@ -297,7 +290,7 @@ mod tests {
         }}"#;
         let s = parse(text, Source::Global).unwrap();
         assert_eq!(s.len(), 3);
-        let home = std::env::var("HOME").unwrap();
+        let home = crate::platform::home_dir().unwrap().to_string_lossy().into_owned();
         assert!(matches!(&s[0].spec, Spec::Stdio { args, env, .. } if args[2] == format!("{home}/x") && env[0] == ("A".into(), "1".into())));
         assert!(matches!(&s[1].spec, Spec::Http { sse: true, .. }));
         assert!(matches!(&s[2].spec, Spec::Http { sse: false, headers, .. } if headers.len() == 1));
@@ -307,9 +300,9 @@ mod tests {
     #[test]
     fn docs_examples_parse() {
         // The configs shown in docs/extensions.md.
-        let home = std::env::var("HOME").unwrap();
+        let home = crate::platform::home_dir().unwrap().to_string_lossy().into_owned();
         let notes = parse(r#"{"mcpServers": {"notes": {"command": "python3", "args": ["~/gx-extensions/notes/server.py"]}}}"#, Source::Global).unwrap();
-        assert!(matches!(&notes[0].spec, Spec::Stdio { args, .. } if args[0] == format!("{home}/gx-extensions/notes/server.py")));
+        assert!(matches!(&notes[0].spec, Spec::Stdio { args, .. } if args[0] == PathBuf::from(&home).join("gx-extensions/notes/server.py").to_string_lossy()));
         let docs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/extensions.md")).unwrap();
         let block = docs.split("```json").nth(2).and_then(|b| b.split("```").next()).unwrap();
         let servers = parse(block, Source::Global).unwrap();

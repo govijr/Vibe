@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=gx
+Comment=Native workspace for coding agents
+Exec=gx %f
+Icon=dev.gx.app
+Terminal=false
+Categories=Development;IDE;
+MimeType=inode/directory;
+StartupWMClass=dev.gx.app

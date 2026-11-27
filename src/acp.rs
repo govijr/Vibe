@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, Stdio},
     sync::{Arc, Mutex},
     thread,
     time::SystemTime,
@@ -25,6 +25,7 @@ pub enum Incoming {
 
 pub struct Acp {
     child: Child,
+    process_tree: crate::platform::ProcessTree,
     stdin: ChildStdin,
     next_id: u64,
     inbox: Arc<Mutex<VecDeque<Incoming>>>,
@@ -33,8 +34,19 @@ pub struct Acp {
 
 impl Acp {
     pub fn spawn(program: &Path, args: &[String], env: &[(String, String)], cwd: &Path) -> std::io::Result<Self> {
-        let mut cmd = Command::new(program);
+        let mut cmd = crate::platform::background_command(program);
         cmd.args(args).envs(env.iter().map(|(k, v)| (k, v))).current_dir(cwd);
+        Self::spawn_command(cmd)
+    }
+
+    pub fn spawn_remote(host: &crate::remote::Host, agent: &Agent, cwd: &Path) -> Result<Self, String> {
+        let mut cmd = crate::platform::background_command(crate::remote::ssh_program()?);
+        let command = crate::remote::in_folder(cwd, &agent.remote_command(&[]));
+        cmd.args(host.command_args(command));
+        Self::spawn_command(cmd).map_err(|e| e.to_string())
+    }
+
+    fn spawn_command(mut cmd: std::process::Command) -> std::io::Result<Self> {
         // Its own process group, so stopping it also stops what it started
         // (npx runs the adapter as a child, which runs the agent's CLI).
         #[cfg(unix)]
@@ -44,6 +56,10 @@ impl Acp {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+        let process_tree = match crate::platform::ProcessTree::attach(&child) {
+            Ok(tree) => tree,
+            Err(error) => { let _ = child.kill(); let _ = child.wait(); return Err(error); }
+        };
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr_pipe = child.stderr.take().expect("piped stderr");
@@ -84,7 +100,7 @@ impl Acp {
             };
             sink.lock().unwrap().push_back(Incoming::Closed(why));
         });
-        Ok(Self { child, stdin, next_id: 1, inbox, stderr })
+        Ok(Self { child, process_tree, stdin, next_id: 1, inbox, stderr })
     }
 
     pub fn drain(&self) -> Vec<Incoming> {
@@ -125,14 +141,7 @@ impl Acp {
 
 impl Drop for Acp {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            // The whole group: npx's children would otherwise live on.
-            let _ = Command::new("/bin/kill").args(["-TERM", &format!("-{}", self.child.id())]).stderr(Stdio::null()).status();
-        }
-        let _ = self.child.kill();
-        // Reap it so it doesn't linger as a zombie.
-        let _ = self.child.wait();
+        self.process_tree.terminate(&mut self.child);
     }
 }
 
@@ -196,25 +205,7 @@ impl Launch {
     }
 
     fn resolve(&self) -> Option<PathBuf> {
-        let bin = expand_home(&self.bin);
-        if bin.contains('/') {
-            let p = PathBuf::from(bin);
-            return p.is_file().then_some(p);
-        }
-        // A Dock-launched app has a minimal PATH, so also look where Homebrew
-        // and common installers put things.
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let extra = ["/opt/homebrew/bin", "/usr/local/bin"]
-            .map(PathBuf::from)
-            .into_iter()
-            .chain(home.iter().flat_map(|h| [h.join(".local/bin"), h.join(".npm-global/bin"), h.join(".bun/bin")]));
-        std::env::var_os("PATH")
-            .map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .chain(extra)
-            .map(|d| d.join(&bin))
-            .find(|p| p.is_file())
+        crate::platform::executable(expand_home(&self.bin))
     }
 }
 
@@ -251,7 +242,7 @@ impl Agent {
                 launches: vec![Launch::new("~/.local/bin/fx", &fx_args), Launch::new("fx", &fx_args)],
                 bin_env: Some("FX_BIN".into()),
                 env: vec![],
-                install_hint: "Install it with: curl -fsSL https://fx.sh/setup.sh | bash".into(),
+                install_hint: "Install fx for your operating system from fx.sh".into(),
                 notices: vec!["skill discovery warning".into(), "[context]".into()],
                 cli: None,
             },
@@ -356,6 +347,32 @@ impl Agent {
         self.launches.iter().find_map(|l| l.resolve().map(|p| (p, l.args.clone())))
     }
 
+    pub fn remote_command(&self, extra: &[String]) -> String {
+        use crate::platform::quote_posix;
+        let mut script = String::from(
+            "PATH=\"$PATH:$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.npm-global/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin\"; export PATH; ",
+        );
+        for launch in &self.launches {
+            // Remote dependencies and credentials are managed on the selected host.
+            if launch.bin == "npx" && launch.args.first().is_some_and(|arg| arg == "-y") {
+                continue;
+            }
+            let bin = match launch.bin.strip_prefix("~/") {
+                Some(rel) => format!("\"$HOME\"/{}", quote_posix(rel)),
+                None => quote_posix(&launch.bin),
+            };
+            let mut args = launch.args.as_slice();
+            if self.id == "fx" && args.first().is_some_and(|arg| arg == "acp") && args.get(1).is_some_and(|arg| arg == "--log-file") {
+                args = &args[..1];
+            }
+            let args = args.iter().chain(extra).map(|arg| quote_posix(arg)).collect::<Vec<_>>().join(" ");
+            script.push_str(&format!("if command -v {bin} >/dev/null 2>&1; then exec {bin} {args}; fi; "));
+        }
+        let error = quote_posix(&format!("Install {} and its ACP adapter (if required) on the remote host, then retry.", self.label()));
+        script.push_str(&format!("printf '%s\\n' {error} >&2; exit 127"));
+        format!("sh -c {}", quote_posix(&script))
+    }
+
     pub fn installed(&self) -> bool {
         self.find().is_some()
     }
@@ -364,14 +381,13 @@ impl Agent {
     /// terminal logins.
     pub fn shell_command(&self, extra: &[String]) -> Option<String> {
         let (bin, args) = self.find()?;
-        let env = self.env().into_iter().map(|(k, v)| format!("{k}={}", shell_quote(&v)));
-        let words = std::iter::once(shell_quote(&bin.to_string_lossy())).chain(args.iter().chain(extra).map(|a| shell_quote(a)));
-        Some(env.chain(words).collect::<Vec<_>>().join(" "))
+        let args = args.into_iter().chain(extra.iter().cloned()).collect::<Vec<_>>();
+        Some(crate::platform::Shell::detect().command_line(&bin, &args, &self.env()))
     }
 }
 
 pub fn agents_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gx").join("agents.json"))
+    crate::platform::gx_dir().map(|h| h.join("agents.json"))
 }
 
 /// Agents from `~/.gx/agents.json`, re-read only when the file changes.
@@ -427,23 +443,27 @@ pub fn parse_agents(text: &str) -> Result<Vec<Agent>, String> {
 }
 
 fn expand_home(s: &str) -> String {
-    match (s.strip_prefix("~/"), std::env::var("HOME")) {
-        (Some(tail), Ok(home)) => format!("{home}/{tail}"),
-        _ => s.to_string(),
-    }
+    crate::platform::expand_home(s).to_string_lossy().into_owned()
 }
 
-fn shell_quote(s: &str) -> String {
-    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=@:+,".contains(c)) {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
-}
+#[cfg(test)]
+use crate::platform::quote_posix as shell_quote;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_launch_uses_the_remote_folder_and_does_not_copy_local_environment() {
+        let agents = parse_agents(r#"{"test": {"command": "/bin/sh", "args": ["-c", "pwd -P; printf '%s\\n' \"$GX_TEST_LOCAL\""], "env": {"GX_TEST_LOCAL": "private"}}}"#).unwrap();
+        let path = std::env::temp_dir();
+        let script = crate::remote::in_folder(&path, &agents[0].remote_command(&[]));
+        let output = std::process::Command::new("sh").args(["-c", &script])
+            .env_remove("GX_TEST_LOCAL").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), path.canonicalize().unwrap().to_string_lossy());
+    }
 
     #[test]
     fn user_agents_parse_and_override() {

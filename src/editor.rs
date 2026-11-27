@@ -808,6 +808,7 @@ pub struct CodeElement<V: EditorHost> {
     pub line_bg: Hsla,
     pub number: Hsla,
     pub number_active: Hsla,
+    pub line_numbers: bool,
     /// Byte ranges and their colours; the rest uses the text style's colour.
     pub colors: Vec<(Range<usize>, Hsla)>,
     /// Background marks (find matches), as byte ranges and colours.
@@ -991,19 +992,20 @@ impl<V: EditorHost> gpui::Element for CodeElement<V> {
                     window.paint_quad(fill(Bounds::new(point(text_origin.x + xa, y), size(xb - xa, lh)), self.selection));
                 }
             }
-            // Line number, right-aligned in the gutter.
-            let n: SharedString = (i + 1).to_string().into();
-            let run = TextRun {
-                len: n.len(),
-                font: number_font.clone(),
-                color: if on_line { self.number_active } else { self.number },
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let shaped = window.text_system().shape_line(n, state.font_size, &[run], None);
-            let x = bounds.origin.x + self.gutter - shaped.width - px(14.);
-            let _ = shaped.paint(point(x, y), lh, window, cx);
+            if self.line_numbers {
+                let n: SharedString = (i + 1).to_string().into();
+                let run = TextRun {
+                    len: n.len(),
+                    font: number_font.clone(),
+                    color: if on_line { self.number_active } else { self.number },
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(n, state.font_size, &[run], None);
+                let x = bounds.origin.x + self.gutter - shaped.width - px(14.);
+                let _ = shaped.paint(point(x, y), lh, window, cx);
+            }
             let _ = line.paint(point(text_origin.x, y), lh, gpui::TextAlign::Left, None, window, cx);
         }
         if self.takes_input && self.caret_on && sel.is_empty() {
