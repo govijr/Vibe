@@ -166,7 +166,7 @@ export default function App() {
       <div className={COL}>
         <nav className="flex items-center justify-between pt-7">
           <a className="flex no-underline" href="/" aria-label="gx home">
-            <img className="-ml-1 block mix-blend-(--mark-blend) filter-(--mark-filter)" src="/logo.png" alt="" width={30} height={30} />
+            <img className="-ml-1 block [mix-blend-mode:var(--mark-blend)] [filter:var(--mark-filter)]" src="/logo.png" alt="" width={30} height={30} />
           </a>
           <div className="flex items-center gap-[22px] font-mono text-[13px] tracking-[0.04em] text-muted uppercase">
             <a className={navLink} href="#waitlist">
@@ -181,16 +181,16 @@ export default function App() {
           </div>
         </nav>
 
-        <header className="pt-[14vh] flex flex-col gap-4 items-center">
+        <header className="flex flex-col items-center pt-[14vh]">
           <h1 className="m-0 text-xl leading-(--line) font-medium tracking-[-0.02em] text-balance [--line:1.15em]">
             One tiny, fast, cross-platform app for <Ticker />
           </h1>
 
           <a
-            className="group absolute top-30 inline-flex items-center gap-4 rounded-[18px] border border-rule py-2.5 pr-4 pl-2.5 text-base no-underline transition-colors hover:border-faint hover:bg-well sm:mt-[22vh] sm:pr-[22px]"
+            className="group mt-16 inline-flex max-w-full items-center gap-4 rounded-[18px] border border-rule py-2.5 pr-4 pl-2.5 text-base no-underline transition-colors hover:border-faint hover:bg-well sm:pr-[22px]"
             href="#waitlist"
           >
-            <img className="block rounded-[10px]" src="/icon.png" alt="" width={44} height={44} />
+            <img className="block flex-none rounded-[10px]" src="/icon.png" alt="" width={44} height={44} />
             <span className="flex flex-col flex-wrap gap-x-[34px] sm:flex-row">
               <span>gx is now in public beta.</span>
               <span className="text-accent">
