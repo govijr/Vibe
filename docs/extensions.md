@@ -100,6 +100,8 @@ Both files use the `mcpServers` format Claude Desktop, Cursor and Claude Code us
 
 gx reads this from each agent when it starts. A server the current agent can't use is marked in red in settings and isn't passed to it.
 
+Computer use (letting the agent operate other Mac apps) is built in too. See [computer-use.md](computer-use.md).
+
 ## Writing tools agents use well
 
 - **Describe when to use the tool, not just what it does.** The description is all the agent knows. "Take a screenshot of a running simulator" beats "screenshot".
