@@ -3,6 +3,9 @@
   "name": "gx-site",
   "main": "worker/index.ts",
   "compatibility_date": "2026-11-01",
+  // dist/ is git-ignored, so build it before every deploy or dev run. This is
+  // what makes Cloudflare's Git builds (which only run `wrangler deploy`) work.
+  "build": { "command": "npx vite build" },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
