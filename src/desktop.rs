@@ -478,7 +478,7 @@ mod tests {
     /// Drives the real agent-desktop: opens Calculator, reads it, presses
     /// a button and closes it. Run with `cargo test real_agent_desktop -- --ignored`.
     #[test]
-    #[ignore]
+    #[ignore = "requires agent-desktop and an interactive desktop with Calculator"]
     fn real_agent_desktop() {
         let d = on();
         let tools = d.catalog().unwrap();

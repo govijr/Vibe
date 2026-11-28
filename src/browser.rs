@@ -2436,7 +2436,7 @@ Connection: close
     #[test]
     #[ignore]
     fn context_menu_on_a_real_page() {
-        use std::io::{Read, Write};
+        use std::io::{BufRead, BufReader, Write};
         let _turn = cdp::live_test();
         // A tiny server, so the photo is a real (cached) resource.
         let mut jpeg = Vec::new();
@@ -2448,9 +2448,16 @@ Connection: close
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut stream = stream;
-                let mut buf = [0u8; 2048];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut req = String::new();
+                if !matches!(reader.read_line(&mut req), Ok(n) if n > 0) {
+                    continue;
+                }
+                let mut header = String::new();
+                while matches!(reader.read_line(&mut header), Ok(n) if n > 0) && header != "\r\n" {
+                    header.clear();
+                }
                 let (ty, body): (&str, Vec<u8>) = if req.starts_with("GET /photo.jpg") {
                     ("image/jpeg", served_jpeg.clone())
                 } else {
@@ -2483,7 +2490,14 @@ Connection: close
             }
         };
         b.go(&format!("{base}/"));
-        spin(&mut b, &|b| b.tab.page.is_some() && !b.tab.loading, "the page");
+        spin(&mut b, &|b| {
+            let Some(page) = &b.tab.page else { return false };
+            let (tx, rx) = mpsc::channel();
+            page.eval("document.readyState === 'complete' && !!document.getElementById('l')", move |raw| {
+                let _ = tx.send(raw);
+            });
+            rx.recv_timeout(Duration::from_millis(250)).is_ok_and(|raw| raw == "true")
+        }, "the context-menu fixture to load");
         let center = |b: &mut Browser, id: &str| -> gpui::Point<Pixels> {
             let (tx, rx) = mpsc::channel();
             b.tab.page.as_ref().unwrap().eval(
