@@ -232,8 +232,8 @@ fn base64_bytes(b64: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()
 }
 
-/// Send a mouse event to a page drawn at `origin`.
-fn send_mouse(page: &Page, origin: gpui::Point<Pixels>, held: Option<MouseButton>, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) {
+/// Make a CDP mouse event for a page drawn at `origin`.
+fn mouse_event(origin: gpui::Point<Pixels>, held: Option<MouseButton>, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) -> Value {
     let (x, y) = (f64::from(pos.x - origin.x), f64::from(pos.y - origin.y));
     let name = |b: Option<MouseButton>| match b {
         Some(MouseButton::Left) => "left",
@@ -247,10 +247,7 @@ fn send_mouse(page: &Page, origin: gpui::Point<Pixels>, held: Option<MouseButton
         Some(MouseButton::Middle) => 4,
         _ => 0,
     };
-    page.send(
-        "Input.dispatchMouseEvent",
-        json!({"type": kind, "x": x, "y": y, "button": name(button), "buttons": buttons, "clickCount": clicks, "modifiers": cdp::modifier_bits(m)}),
-    );
+    json!({"type": kind, "x": x, "y": y, "button": name(button), "buttons": buttons, "clickCount": clicks, "modifiers": cdp::modifier_bits(m)})
 }
 
 fn send_wheel(page: &Page, origin: gpui::Point<Pixels>, ev: &ScrollWheelEvent) {
@@ -1268,14 +1265,21 @@ impl Browser {
 
     fn mouse(&mut self, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) {
         if let Some(page) = &self.tab.page {
-            send_mouse(page, self.surface.origin, self.held, kind, pos, button, clicks, m);
+            let event = mouse_event(self.surface.origin, self.held, kind, pos, button, clicks, m);
+            if kind == "mouseReleased" && button == Some(MouseButton::Right) && !self.tab.url.is_empty() {
+                self.menu = None;
+                self.request_menu(page, event, pos);
+            } else {
+                page.send("Input.dispatchMouseEvent", event);
+            }
         }
     }
 
     fn devtools_mouse(&mut self, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) {
         let d = &self.devtools;
         if let Some(page) = &d.page {
-            send_mouse(page, d.surface.origin, d.held, kind, pos, button, clicks, m);
+            let event = mouse_event(d.surface.origin, d.held, kind, pos, button, clicks, m);
+            page.send("Input.dispatchMouseEvent", event);
         }
     }
 
@@ -1288,33 +1292,40 @@ impl Browser {
         }
     }
 
-    /// Ask the page what's under a right-click; the menu shows when it answers.
-    fn request_menu(&mut self, pos: gpui::Point<Pixels>) {
-        self.menu = None;
-        let Some(page) = &self.tab.page else { return };
-        if self.tab.url.is_empty() {
-            return;
-        }
+    /// Wait for Chromium to dispatch the right click before looking for the
+    /// page's contextmenu event and whether it was cancelled.
+    fn request_menu(&self, page: &Page, event: Value, pos: gpui::Point<Pixels>) {
         let (x, y) = self.page_point(pos);
         let slot = self.pending_menu.clone();
-        page.eval(&menu_script(x, y), move |raw| {
-            let Ok(v) = serde_json::from_str::<Value>(&raw) else { return };
-            if !v.is_object() {
+        let handle = page.handle();
+        page.call("Input.dispatchMouseEvent", event, move |released| {
+            if released.is_err() {
                 return;
             }
-            let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-            let rect = v["rect"].as_array().filter(|r| r.len() == 4).map(|r| {
-                let n = |i: usize| r[i].as_f64().unwrap_or_default();
-                [n(0), n(1), n(2), n(3)]
-            });
-            *slot.lock().unwrap() = Some(Menu {
-                at: pos,
-                link: text("link"),
-                image: text("image"),
-                image_rect: rect,
-                editable: v["editable"].as_bool().unwrap_or_default(),
-                selection: text("selection"),
-            });
+            handle.call(
+                "Runtime.evaluate",
+                json!({"expression": menu_script(x, y), "returnByValue": true, "userGesture": true}),
+                move |result| {
+                    let Ok(result) = result else { return };
+                    let v = &result["result"]["value"];
+                    if !v.is_object() {
+                        return;
+                    }
+                    let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+                    let rect = v["rect"].as_array().filter(|r| r.len() == 4).map(|r| {
+                        let n = |i: usize| r[i].as_f64().unwrap_or_default();
+                        [n(0), n(1), n(2), n(3)]
+                    });
+                    *slot.lock().unwrap() = Some(Menu {
+                        at: pos,
+                        link: text("link"),
+                        image: text("image"),
+                        image_rect: rect,
+                        editable: v["editable"].as_bool().unwrap_or_default(),
+                        selection: text("selection"),
+                    });
+                },
+            );
         });
     }
 
@@ -2098,11 +2109,6 @@ impl Gx {
                     if this.browser.held.is_some() {
                         this.browser.held = None;
                         this.browser.mouse("mouseReleased", ev.position, Some(ev.button), ev.click_count, &ev.modifiers);
-                        // Headless Chromium has no menu of its own; gx shows one
-                        // unless the page put up its own.
-                        if ev.button == MouseButton::Right {
-                            this.browser.request_menu(ev.position);
-                        }
                     }
                 };
                 content = content.on_mouse_up(button, cx.listener(up)).on_mouse_up_out(button, cx.listener(up));
@@ -2517,7 +2523,6 @@ Connection: close
             b.mouse("mousePressed", at, Some(MouseButton::Right), 1, &m);
             b.held = None;
             b.mouse("mouseReleased", at, Some(MouseButton::Right), 1, &m);
-            b.request_menu(at);
             let end = Instant::now() + Duration::from_secs(2);
             while Instant::now() < end {
                 b.drain();
