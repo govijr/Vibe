@@ -46,7 +46,7 @@ jobs:
       - name: Prepare isolated Chromium
         run: python packaging/ci_browser.py
       - name: Browser integration tests
-        run: cargo test --locked -- --ignored --test-threads=1 browser::tests:: cdp::live::
+        run: cargo test --locked -- --ignored --test-threads=1 'browser::tests::' 'cdp::live::'
       - name: Build and package
         run: python packaging/package.py
       - name: Upload native packages
