@@ -232,8 +232,8 @@ fn base64_bytes(b64: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()
 }
 
-/// Send a mouse event to a page drawn at `origin`.
-fn send_mouse(page: &Page, origin: gpui::Point<Pixels>, held: Option<MouseButton>, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) {
+/// Make a CDP mouse event for a page drawn at `origin`.
+fn mouse_event(origin: gpui::Point<Pixels>, held: Option<MouseButton>, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) -> Value {
     let (x, y) = (f64::from(pos.x - origin.x), f64::from(pos.y - origin.y));
     let name = |b: Option<MouseButton>| match b {
         Some(MouseButton::Left) => "left",
@@ -247,10 +247,7 @@ fn send_mouse(page: &Page, origin: gpui::Point<Pixels>, held: Option<MouseButton
         Some(MouseButton::Middle) => 4,
         _ => 0,
     };
-    page.send(
-        "Input.dispatchMouseEvent",
-        json!({"type": kind, "x": x, "y": y, "button": name(button), "buttons": buttons, "clickCount": clicks, "modifiers": cdp::modifier_bits(m)}),
-    );
+    json!({"type": kind, "x": x, "y": y, "button": name(button), "buttons": buttons, "clickCount": clicks, "modifiers": cdp::modifier_bits(m)})
 }
 
 fn send_wheel(page: &Page, origin: gpui::Point<Pixels>, ev: &ScrollWheelEvent) {
@@ -1268,14 +1265,21 @@ impl Browser {
 
     fn mouse(&mut self, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) {
         if let Some(page) = &self.tab.page {
-            send_mouse(page, self.surface.origin, self.held, kind, pos, button, clicks, m);
+            let event = mouse_event(self.surface.origin, self.held, kind, pos, button, clicks, m);
+            if kind == "mouseReleased" && button == Some(MouseButton::Right) && !self.tab.url.is_empty() {
+                self.menu = None;
+                self.request_menu(page, event, pos);
+            } else {
+                page.send("Input.dispatchMouseEvent", event);
+            }
         }
     }
 
     fn devtools_mouse(&mut self, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) {
         let d = &self.devtools;
         if let Some(page) = &d.page {
-            send_mouse(page, d.surface.origin, d.held, kind, pos, button, clicks, m);
+            let event = mouse_event(d.surface.origin, d.held, kind, pos, button, clicks, m);
+            page.send("Input.dispatchMouseEvent", event);
         }
     }
 
@@ -1288,33 +1292,40 @@ impl Browser {
         }
     }
 
-    /// Ask the page what's under a right-click; the menu shows when it answers.
-    fn request_menu(&mut self, pos: gpui::Point<Pixels>) {
-        self.menu = None;
-        let Some(page) = &self.tab.page else { return };
-        if self.tab.url.is_empty() {
-            return;
-        }
+    /// Wait for Chromium to dispatch the right click before looking for the
+    /// page's contextmenu event and whether it was cancelled.
+    fn request_menu(&self, page: &Page, event: Value, pos: gpui::Point<Pixels>) {
         let (x, y) = self.page_point(pos);
         let slot = self.pending_menu.clone();
-        page.eval(&menu_script(x, y), move |raw| {
-            let Ok(v) = serde_json::from_str::<Value>(&raw) else { return };
-            if !v.is_object() {
+        let handle = page.handle();
+        page.call("Input.dispatchMouseEvent", event, move |released| {
+            if released.is_err() {
                 return;
             }
-            let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-            let rect = v["rect"].as_array().filter(|r| r.len() == 4).map(|r| {
-                let n = |i: usize| r[i].as_f64().unwrap_or_default();
-                [n(0), n(1), n(2), n(3)]
-            });
-            *slot.lock().unwrap() = Some(Menu {
-                at: pos,
-                link: text("link"),
-                image: text("image"),
-                image_rect: rect,
-                editable: v["editable"].as_bool().unwrap_or_default(),
-                selection: text("selection"),
-            });
+            handle.call(
+                "Runtime.evaluate",
+                json!({"expression": menu_script(x, y), "returnByValue": true, "userGesture": true}),
+                move |result| {
+                    let Ok(result) = result else { return };
+                    let v = &result["result"]["value"];
+                    if !v.is_object() {
+                        return;
+                    }
+                    let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+                    let rect = v["rect"].as_array().filter(|r| r.len() == 4).map(|r| {
+                        let n = |i: usize| r[i].as_f64().unwrap_or_default();
+                        [n(0), n(1), n(2), n(3)]
+                    });
+                    *slot.lock().unwrap() = Some(Menu {
+                        at: pos,
+                        link: text("link"),
+                        image: text("image"),
+                        image_rect: rect,
+                        editable: v["editable"].as_bool().unwrap_or_default(),
+                        selection: text("selection"),
+                    });
+                },
+            );
         });
     }
 
@@ -2098,11 +2109,6 @@ impl Gx {
                     if this.browser.held.is_some() {
                         this.browser.held = None;
                         this.browser.mouse("mouseReleased", ev.position, Some(ev.button), ev.click_count, &ev.modifiers);
-                        // Headless Chromium has no menu of its own; gx shows one
-                        // unless the page put up its own.
-                        if ev.button == MouseButton::Right {
-                            this.browser.request_menu(ev.position);
-                        }
                     }
                 };
                 content = content.on_mouse_up(button, cx.listener(up)).on_mouse_up_out(button, cx.listener(up));
@@ -2245,26 +2251,45 @@ mod tests {
 
     impl TestSite {
         fn new(html: &str) -> Self {
-            use std::io::{Read, Write};
+            let body = html.as_bytes().to_vec();
+            Self::with_response(move |_| ("text/html", body.clone()))
+        }
+
+        fn with_response(response: impl Fn(&str) -> (&'static str, Vec<u8>) + Send + 'static) -> Self {
+            use std::io::{BufRead, BufReader, Write};
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
             listener.set_nonblocking(true).unwrap();
-            let html = html.to_string();
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = stop.clone();
             let thread = std::thread::spawn(move || {
                 while !stopped.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            // Winsock can inherit the listener's nonblocking mode.
+                            stream.set_nonblocking(false).unwrap();
                             stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-                            let mut request = [0u8; 4096];
-                            let _ = stream.read(&mut request);
-                            let _ = write!(stream, "HTTP/1.1 200 OK
-Content-Type: text/html
-Content-Length: {}
-Connection: close
+                            let mut reader = BufReader::new(&mut stream);
+                            let mut request = String::new();
+                            if !matches!(reader.read_line(&mut request), Ok(n) if n > 0) {
+                                continue;
+                            }
+                            // Drain the request before closing the connection. Closing
+                            // with unread bytes can reset the connection on Windows.
+                            let mut header = String::new();
+                            while matches!(reader.read_line(&mut header), Ok(n) if n > 0) && header != "\r\n" {
+                                header.clear();
+                            }
+                            if header != "\r\n" {
+                                continue;
+                            }
 
-{html}", html.len());
+                            let (content_type, body) = response(&request);
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            ).and_then(|()| stream.write_all(&body));
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(10));
@@ -2392,7 +2417,11 @@ Connection: close
         b.dismiss_dialog();
         assert_eq!(invoke(&mut b, "browser_eval", json!({"expression": "window.answer"})).unwrap(), "false");
 
-        invoke(&mut b, "browser_eval", json!({"expression": "setTimeout(() => { window.answer = prompt('Name?', 'Default'); }, 50); 'scheduled'"})).unwrap();
+        // Open the prompt from the page so its appearance cannot cancel the
+        // agent call we would otherwise use to schedule it.
+        b.tab.page.as_ref().unwrap().send("Runtime.evaluate", json!({
+            "expression": "window.answer = prompt('Name?', 'Default')"
+        }));
         spin(&mut b, |browser| browser.has_prompt_dialog());
         b.dialog_prompt_mut().set_text("Ada");
         b.confirm_dialog();
@@ -2436,37 +2465,25 @@ Connection: close
     #[test]
     #[ignore]
     fn context_menu_on_a_real_page() {
-        use std::io::{Read, Write};
         let _turn = cdp::live_test();
-        // A tiny server, so the photo is a real (cached) resource.
+        // Serve the photo as a real cached resource.
         let mut jpeg = Vec::new();
         let pixels = image::RgbImage::from_pixel(40, 30, image::Rgb([0, 128, 255]));
         image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&pixels).unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
         let served_jpeg = jpeg.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut stream = stream;
-                let mut buf = [0u8; 2048];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let (ty, body): (&str, Vec<u8>) = if req.starts_with("GET /photo.jpg") {
-                    ("image/jpeg", served_jpeg.clone())
-                } else {
-                    let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='50' height='20'%3E%3Crect width='50' height='20' fill='red'/%3E%3C/svg%3E";
-                    let html = format!(
-                        "<body style='margin:0'><a id=l href='/next'>a link</a><p id=t>plain words</p>\
-                         <img id=i src='/photo.jpg' width=40 height=30><div id=own oncontextmenu='event.preventDefault()'>own menu</div>\
-                         <input id=f value='field text'><div style='height:2000px'></div><img id=s src=\"{svg}\" width=50 height=20></body>"
-                    );
-                    ("text/html", html.into_bytes())
-                };
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                let _ = stream.write_all(&body);
+        let site = TestSite::with_response(move |request| {
+            if request.starts_with("GET /photo.jpg ") {
+                return ("image/jpeg", served_jpeg.clone());
             }
+            let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='50' height='20'%3E%3Crect width='50' height='20' fill='red'/%3E%3C/svg%3E";
+            let html = format!(
+                "<body style='margin:0'><a id=l href='/next'>a link</a><p id=t>plain words</p>\
+                 <img id=i src='/photo.jpg' width=40 height=30><div id=own oncontextmenu='event.preventDefault()'>own menu</div>\
+                 <input id=f value='field text'><div style='height:2000px'></div><img id=s src=\"{svg}\" width=50 height=20></body>"
+            );
+            ("text/html", html.into_bytes())
         });
-        let base = format!("http://127.0.0.1:{port}");
+        let base = site.url.trim_end_matches('/');
         let mut b = Browser::default();
         b.open = true;
         let spin = |b: &mut Browser, done: &dyn Fn(&Browser) -> bool, what: &str| {
@@ -2482,8 +2499,15 @@ Connection: close
                 std::thread::sleep(Duration::from_millis(16));
             }
         };
-        b.go(&format!("{base}/"));
-        spin(&mut b, &|b| b.tab.page.is_some() && !b.tab.loading, "the page");
+        b.go(&site.url);
+        spin(&mut b, &|b| {
+            let Some(page) = &b.tab.page else { return false };
+            let (tx, rx) = mpsc::channel();
+            page.eval("document.readyState === 'complete' && !!document.getElementById('l')", move |raw| {
+                let _ = tx.send(raw);
+            });
+            rx.recv_timeout(Duration::from_millis(250)).is_ok_and(|raw| raw == "true")
+        }, "the context-menu fixture to load");
         let center = |b: &mut Browser, id: &str| -> gpui::Point<Pixels> {
             let (tx, rx) = mpsc::channel();
             b.tab.page.as_ref().unwrap().eval(
@@ -2499,7 +2523,6 @@ Connection: close
             b.mouse("mousePressed", at, Some(MouseButton::Right), 1, &m);
             b.held = None;
             b.mouse("mouseReleased", at, Some(MouseButton::Right), 1, &m);
-            b.request_menu(at);
             let end = Instant::now() + Duration::from_secs(2);
             while Instant::now() < end {
                 b.drain();

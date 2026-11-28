@@ -690,6 +690,7 @@ mod tests {
         assert!(!server.access.lock().unwrap().browser_paused);
     }
 
+    #[cfg(unix)] // The stand-in is an executable Python script with a Unix shebang.
     #[test]
     fn computer_use_is_searched_and_asks_once_per_app() {
         // A stand-in for `agent-desktop mcp`.

@@ -1365,7 +1365,8 @@ mod tests {
         std::fs::write(wt.path.join("a.txt"), "two\n").unwrap();
         let msg = merge_worktree(&project, &wt, "Change a").unwrap();
         assert!(msg.starts_with("Merged"), "{msg}");
-        assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "two\n");
+        let merged = std::fs::read_to_string(project.join("a.txt")).unwrap();
+        assert_eq!(merged.replace("\r\n", "\n"), "two\n");
 
         remove_worktree(&project, &wt).unwrap();
         assert!(list_worktrees(&project).is_empty());

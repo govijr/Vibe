@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import subprocess
 import urllib.request
 import zipfile
 
@@ -17,7 +18,7 @@ def main():
         raise SystemExit("Chrome for Testing does not provide Linux ARM64 builds")
     with urllib.request.urlopen("https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json", timeout=60) as response:
         versions = json.load(response)
-    url = next(item["url"] for item in versions["channels"]["Stable"]["downloads"]["chrome-headless-shell"] if item["platform"] == target)
+    url = next(item["url"] for item in versions["channels"]["Stable"]["downloads"]["chrome"] if item["platform"] == target)
     if not url.startswith("https://storage.googleapis.com/"):
         raise SystemExit("Unexpected browser download host")
     root = Path("target/ci-browser").resolve()
@@ -26,11 +27,22 @@ def main():
     with urllib.request.urlopen(url, timeout=300) as response, archive.open("wb") as file:
         import shutil
         shutil.copyfileobj(response, file)
-    with zipfile.ZipFile(archive) as file:
-        file.extractall(root)
+    browser_dir = root / f"chrome-{target}"
+    # DevTools needs the full browser. Native extraction preserves the macOS
+    # framework symlinks and the Unix executable bits for Chrome's helpers.
+    if system == "Darwin":
+        subprocess.run(["ditto", "-x", "-k", str(archive), str(root)], check=True)
+        executable = browser_dir / "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+    elif system == "Linux":
+        subprocess.run(["unzip", "-oq", str(archive), "-d", str(root)], check=True)
+        executable = browser_dir / "chrome"
+    else:
+        with zipfile.ZipFile(archive) as file:
+            file.extractall(root)
+        executable = browser_dir / "chrome.exe"
     archive.unlink()
-    executable = root / f"chrome-headless-shell-{target}" / ("chrome-headless-shell.exe" if system == "Windows" else "chrome-headless-shell")
-    executable.chmod(0o755)
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise SystemExit(f"Chrome for Testing executable is missing or unusable: {executable}")
     if "GITHUB_ENV" in os.environ:
         with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as file:
             file.write(f"GX_CHROME={executable}\n")

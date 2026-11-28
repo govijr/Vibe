@@ -31,7 +31,7 @@ ChangesAssociations=no
 Source: "{#BinaryPath}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\gx"; Filename: "{app}\gx.exe"; WorkingDir: "{userprofile}"; AppUserModelID: "dev.gx.app"
+Name: "{autoprograms}\gx"; Filename: "{app}\gx.exe"; WorkingDir: "{%USERPROFILE|{app}}"; AppUserModelID: "dev.gx.app"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\dev.gx.app"; ValueType: string; ValueName: "DisplayName"; ValueData: "gx"; Flags: uninsdeletekey
