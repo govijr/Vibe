@@ -2251,11 +2251,15 @@ mod tests {
 
     impl TestSite {
         fn new(html: &str) -> Self {
-            use std::io::{Read, Write};
+            let body = html.as_bytes().to_vec();
+            Self::with_response(move |_| ("text/html", body.clone()))
+        }
+
+        fn with_response(response: impl Fn(&str) -> (&'static str, Vec<u8>) + Send + 'static) -> Self {
+            use std::io::{BufRead, BufReader, Write};
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
             listener.set_nonblocking(true).unwrap();
-            let html = html.to_string();
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = stop.clone();
             let thread = std::thread::spawn(move || {
@@ -2263,14 +2267,27 @@ mod tests {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-                            let mut request = [0u8; 4096];
-                            let _ = stream.read(&mut request);
-                            let _ = write!(stream, "HTTP/1.1 200 OK
-Content-Type: text/html
-Content-Length: {}
-Connection: close
+                            let mut reader = BufReader::new(&mut stream);
+                            let mut request = String::new();
+                            if !matches!(reader.read_line(&mut request), Ok(n) if n > 0) {
+                                continue;
+                            }
+                            // Drain the request before closing the connection. Closing
+                            // with unread bytes can reset the connection on Windows.
+                            let mut header = String::new();
+                            while matches!(reader.read_line(&mut header), Ok(n) if n > 0) && header != "\r\n" {
+                                header.clear();
+                            }
+                            if header != "\r\n" {
+                                continue;
+                            }
 
-{html}", html.len());
+                            let (content_type, body) = response(&request);
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            ).and_then(|()| stream.write_all(&body));
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(10));
@@ -2446,44 +2463,25 @@ Connection: close
     #[test]
     #[ignore]
     fn context_menu_on_a_real_page() {
-        use std::io::{BufRead, BufReader, Write};
         let _turn = cdp::live_test();
-        // A tiny server, so the photo is a real (cached) resource.
+        // Serve the photo as a real cached resource.
         let mut jpeg = Vec::new();
         let pixels = image::RgbImage::from_pixel(40, 30, image::Rgb([0, 128, 255]));
         image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&pixels).unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
         let served_jpeg = jpeg.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut stream = stream;
-                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                let mut reader = BufReader::new(&mut stream);
-                let mut req = String::new();
-                if !matches!(reader.read_line(&mut req), Ok(n) if n > 0) {
-                    continue;
-                }
-                let mut header = String::new();
-                while matches!(reader.read_line(&mut header), Ok(n) if n > 0) && header != "\r\n" {
-                    header.clear();
-                }
-                let (ty, body): (&str, Vec<u8>) = if req.starts_with("GET /photo.jpg") {
-                    ("image/jpeg", served_jpeg.clone())
-                } else {
-                    let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='50' height='20'%3E%3Crect width='50' height='20' fill='red'/%3E%3C/svg%3E";
-                    let html = format!(
-                        "<body style='margin:0'><a id=l href='/next'>a link</a><p id=t>plain words</p>\
-                         <img id=i src='/photo.jpg' width=40 height=30><div id=own oncontextmenu='event.preventDefault()'>own menu</div>\
-                         <input id=f value='field text'><div style='height:2000px'></div><img id=s src=\"{svg}\" width=50 height=20></body>"
-                    );
-                    ("text/html", html.into_bytes())
-                };
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                let _ = stream.write_all(&body);
+        let site = TestSite::with_response(move |request| {
+            if request.starts_with("GET /photo.jpg ") {
+                return ("image/jpeg", served_jpeg.clone());
             }
+            let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='50' height='20'%3E%3Crect width='50' height='20' fill='red'/%3E%3C/svg%3E";
+            let html = format!(
+                "<body style='margin:0'><a id=l href='/next'>a link</a><p id=t>plain words</p>\
+                 <img id=i src='/photo.jpg' width=40 height=30><div id=own oncontextmenu='event.preventDefault()'>own menu</div>\
+                 <input id=f value='field text'><div style='height:2000px'></div><img id=s src=\"{svg}\" width=50 height=20></body>"
+            );
+            ("text/html", html.into_bytes())
         });
-        let base = format!("http://127.0.0.1:{port}");
+        let base = site.url.trim_end_matches('/');
         let mut b = Browser::default();
         b.open = true;
         let spin = |b: &mut Browser, done: &dyn Fn(&Browser) -> bool, what: &str| {
@@ -2499,7 +2497,7 @@ Connection: close
                 std::thread::sleep(Duration::from_millis(16));
             }
         };
-        b.go(&format!("{base}/"));
+        b.go(&site.url);
         spin(&mut b, &|b| {
             let Some(page) = &b.tab.page else { return false };
             let (tx, rx) = mpsc::channel();
