@@ -404,6 +404,9 @@ fn spawn_with(exe: &Path, profile: &Path, extra: &[&str], headless: bool) -> Res
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // Keep startup diagnostics visible in the integration tests.
+    #[cfg(test)]
+    cmd.stderr(Stdio::inherit());
     // Its own process group, so it isn't killed by a Ctrl-C meant for gx's terminal.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);

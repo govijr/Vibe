@@ -45,6 +45,25 @@ jobs:
         run: cargo test --locked -- --test-threads=1
       - name: Prepare isolated Chromium
         run: python packaging/ci_browser.py
+      - name: Enable Chromium sandbox on Ubuntu
+        if: runner.os == 'Linux'
+        run: |
+          if [[ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)" == 1 ]]; then
+            # Allow user namespaces for both test browsers so Chromium can sandbox its children.
+            chrome="$(realpath "$GX_CHROME")"
+            temp_dir="$(realpath "${TMPDIR:-/tmp}")"
+            sudo apparmor_parser -r <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile gx-ci-chrome "$chrome" flags=(unconfined) {
+            userns,
+          }
+          profile gx-ci-headless-shell "$temp_dir/gx-browser-tests-*/shell/chrome-headless-shell-linux64/chrome-headless-shell" flags=(unconfined) {
+            userns,
+          }
+          EOF
+          fi
       - name: Browser integration tests
         run: cargo test --locked -- --ignored --test-threads=1 'browser::tests::' 'cdp::live::'
       - name: Build and package
