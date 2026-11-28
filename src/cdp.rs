@@ -923,18 +923,27 @@ mod live {
         let frame = frame.expect("no frame");
         let size = frame.image.size(0);
         assert_eq!((size.width.0, size.height.0), (800, 600));
-        // Real key presses land in the focused field.
-        thread::sleep(Duration::from_millis(300));
-        page.eval("document.getElementById('i').focus()", |_| {});
+        let eval = |expression: &str| {
+            let (tx, rx) = mpsc::channel();
+            page.eval(expression, move |r| { let _ = tx.send(r); });
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        };
+        // Wait for focus before sending real keys, then let Chromium process
+        // the asynchronous input before reading the field.
+        assert_eq!(eval("document.getElementById('i').focus(), document.activeElement.id"), r#""i""#);
         for c in "Hi!".chars() {
             press(&page, 0, &char_def(c, false));
         }
-        let (tx, rx) = mpsc::channel();
-        page.eval("[document.getElementById('i').value, document.querySelector('h1').textContent]", move |r| tx.send(r).unwrap());
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), r#"["Hi!","hello"]"#);
-        let (tx, rx) = mpsc::channel();
-        page.eval("navigator.userAgent", move |r| tx.send(r).unwrap());
-        println!("ua: {}", rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let contents = eval("[document.getElementById('i').value, document.querySelector('h1').textContent]");
+            if contents == r#"["Hi!","hello"]"# {
+                break;
+            }
+            assert!(Instant::now() < deadline, "unexpected page contents: {contents}");
+            thread::sleep(Duration::from_millis(30));
+        }
+        println!("ua: {}", eval("navigator.userAgent"));
         drop(page);
         shutdown();
     }
