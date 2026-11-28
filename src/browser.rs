@@ -2266,6 +2266,8 @@ mod tests {
                 while !stopped.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            // Winsock can inherit the listener's nonblocking mode.
+                            stream.set_nonblocking(false).unwrap();
                             stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
                             let mut reader = BufReader::new(&mut stream);
                             let mut request = String::new();
