@@ -2392,7 +2392,11 @@ Connection: close
         b.dismiss_dialog();
         assert_eq!(invoke(&mut b, "browser_eval", json!({"expression": "window.answer"})).unwrap(), "false");
 
-        invoke(&mut b, "browser_eval", json!({"expression": "setTimeout(() => { window.answer = prompt('Name?', 'Default'); }, 50); 'scheduled'"})).unwrap();
+        // Open the prompt from the page so its appearance cannot cancel the
+        // agent call we would otherwise use to schedule it.
+        b.tab.page.as_ref().unwrap().send("Runtime.evaluate", json!({
+            "expression": "window.answer = prompt('Name?', 'Default')"
+        }));
         spin(&mut b, |browser| browser.has_prompt_dialog());
         b.dialog_prompt_mut().set_text("Ada");
         b.confirm_dialog();
