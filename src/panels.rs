@@ -2,9 +2,10 @@
 //! rename / delete / export, notifications and the context meter.
 
 use gpui::{
-    div, prelude::*, relative, AnyElement, Context, ElementId, FontWeight, Menu, MenuItem, OsAction, Window,
+    div, prelude::*, relative, AnyElement, Context, ElementId, FontWeight, Menu, MenuItem, OsAction, ScrollHandle, Window,
 };
 use serde_json::json;
+use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 
 use crate::{
     acp::Agent,
@@ -23,10 +24,25 @@ pub struct Palette {
 #[derive(Clone)]
 pub enum PaletteMode {
     Search,
+    CodeSearch,
+    FileName(crate::workbench::FileNameEdit),
     Rename { id: String },
     RemoteHosts,
     RemoteEdit { index: Option<usize> },
     RemoteFolder { host: remote::Host },
+}
+
+#[derive(Default)]
+pub struct CodeSearch {
+    query: String,
+    regex: bool,
+    case: bool,
+    due: Option<Instant>,
+    job: Option<Arc<AtomicBool>>,
+    generation: u64,
+    results: crate::code_search::Results,
+    error: Option<String>,
+    scroll: ScrollHandle,
 }
 
 #[derive(Default)]
@@ -49,6 +65,8 @@ enum Act {
     Export,
     History,
     Settings,
+    Extensions,
+    Agents,
     Appearance(Appearance),
     Zoom(f32),
     Notify(bool),
@@ -59,6 +77,7 @@ enum Act {
     Browser,
     BrowserSignIn,
     Shortcuts,
+    SearchWorkspace,
     Changes,
     Files,
     RemoteHosts,
@@ -111,6 +130,7 @@ impl Gx {
     // ---------- palette ----------
 
     pub fn open_palette(&mut self, mode: PaletteMode, text: &str) {
+        self.dismiss_file_menu();
         self.browser.release_focus();
         self.term.focused = false;
         self.settings = false;
@@ -119,12 +139,88 @@ impl Gx {
         self.query = Default::default();
         self.query.set_text(text);
         self.query.select_all();
+        let conversations = !matches!(mode, PaletteMode::CodeSearch | PaletteMode::FileName(_));
         self.palette = Some(Palette { mode, selected: 0 });
-        if self.sessions.is_empty() && matches!(self.status, Status::Ready) && !self.busy() {
+        if conversations && self.sessions.is_empty() && matches!(self.status, Status::Ready) && !self.busy() {
             self.refresh_sessions();
         }
         self.caret_on = true;
         self.caret_since = std::time::Instant::now();
+    }
+
+    pub fn open_code_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.on_host(cx, |host, cx| host.open_code_search(window, cx)) {
+            return;
+        }
+        self.chat_focus = 0;
+        window.focus(&self.focus);
+        if self.code_search_open() {
+            self.query.select_all();
+            return;
+        }
+        let query = self.bench.editing_code.then(|| self.bench.file.code.selected_text()).flatten()
+            .filter(|text| !text.trim().is_empty() && !text.contains(['\r', '\n']) && text.len() <= 512)
+            .unwrap_or(&self.code_search.query)
+            .to_string();
+        self.open_palette(PaletteMode::CodeSearch, &query);
+        self.queue_code_search();
+    }
+
+    fn code_search_open(&self) -> bool {
+        matches!(self.palette.as_ref().map(|p| &p.mode), Some(PaletteMode::CodeSearch))
+    }
+
+    pub fn queue_code_search(&mut self) {
+        let search = &mut self.code_search;
+        if let Some(job) = &search.job {
+            job.store(true, Ordering::Relaxed);
+        }
+        search.query.clone_from(&self.query.text);
+        search.generation += 1;
+        search.results = Default::default();
+        search.error = None;
+        search.due = (!search.query.trim().is_empty()).then(|| Instant::now() + Duration::from_millis(160));
+        search.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        if let Some(p) = &mut self.palette {
+            p.selected = 0;
+        }
+    }
+
+    pub fn tick_code_search(&mut self, cx: &mut Context<Self>) {
+        if !self.code_search_open() {
+            if let Some(job) = &self.code_search.job {
+                job.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        let search = &mut self.code_search;
+        if search.job.is_some() || !search.due.is_some_and(|due| Instant::now() >= due) {
+            return;
+        }
+        search.due = None;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        search.job = Some(cancelled.clone());
+        let generation = search.generation;
+        let (query, regex, case) = (search.query.clone(), search.regex, search.case);
+        let (root, host) = (self.workspace.clone(), self.remote_host.clone());
+        cx.spawn(async move |this, cx| {
+            let (path, remote) = (root.clone(), host.clone());
+            let result = cx.background_executor().spawn(async move {
+                crate::code_search::search(&path, remote.as_ref(), &query, regex, case, &cancelled)
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.code_search.job = None;
+                if this.code_search_open() && this.code_search.generation == generation
+                    && this.workspace == root && this.remote_host == host
+                {
+                    match result {
+                        Ok(results) => this.code_search.results = results,
+                        Err(error) => this.code_search.error = Some(error),
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     pub fn open_remote_hosts(&mut self, cx: &mut Context<Self>) {
@@ -324,6 +420,7 @@ impl Gx {
         cmd("Keyboard shortcuts…", "", Act::Shortcuts);
         cmd("Changes", &crate::keymap::hint("ToggleChanges"), Act::Changes);
         cmd("Files", &crate::keymap::hint("ToggleFiles"), Act::Files);
+        cmd("Search workspace…", &crate::keymap::hint("SearchWorkspace"), Act::SearchWorkspace);
         cmd("Remote Hosts…", "SSH & Tailscale", Act::RemoteHosts);
         if let Some(host) = self.active_remote_shell() {
             cmd(&format!("New SSH shell on {}", host.target()), "Terminal", Act::RemoteShell(host));
@@ -335,6 +432,8 @@ impl Gx {
             cmd("Export conversation as Markdown…", &crate::keymap::hint("ExportConversation"), Act::Export);
         }
         cmd("Settings", &crate::keymap::hint("OpenSettings"), Act::Settings);
+        cmd("Extensions…", &crate::keymap::hint("OpenExtensions"), Act::Extensions);
+        cmd("Browse agents…", "", Act::Agents);
         cmd("Edit MCP servers…", "", Act::EditMcp);
         for a in Appearance::all() {
             if a != self.appearance {
@@ -396,14 +495,35 @@ impl Gx {
     }
 
     pub fn move_palette(&mut self, down: bool) {
-        let n = self.filtered().len().max(1);
+        if matches!(self.palette.as_ref().map(|p| &p.mode), Some(PaletteMode::FileName(_))) {
+            return;
+        }
+        let code_search = self.code_search_open();
+        let n = if code_search { self.code_search.results.hits.len() } else { self.filtered().len() }.max(1);
         if let Some(p) = self.palette.as_mut() {
             p.selected = if down { (p.selected + 1) % n } else { (p.selected + n - 1) % n };
+            if code_search && !self.code_search.results.hits.is_empty() {
+                self.code_search.scroll.scroll_to_item(p.selected);
+            }
         }
     }
 
-    pub fn run_palette(&mut self, ix: Option<usize>, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn run_palette(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.palette.as_ref() else { return };
+        if let PaletteMode::FileName(edit) = &p.mode {
+            self.submit_file_name(edit.clone(), cx);
+            return;
+        }
+        if matches!(p.mode, PaletteMode::CodeSearch) {
+            if let Some(hit) = self.code_search.results.hits.get(ix.unwrap_or(p.selected)).cloned() {
+                if self.view_search_hit(hit, cx) {
+                    self.palette = None;
+                } else {
+                    self.code_search.error = Some("Finish saving the current file before opening another match.".into());
+                }
+            }
+            return;
+        }
         if let PaletteMode::Rename { id } = p.mode.clone() {
             self.palette = None;
             self.rename(&id, self.query.text.trim().to_string());
@@ -434,6 +554,8 @@ impl Gx {
             Act::Export => self.export(cx),
             Act::History => self.toggle_sidebar(),
             Act::Settings => self.open_settings(),
+            Act::Extensions => self.open_extensions(cx),
+            Act::Agents => self.open_agent_registry(cx),
             Act::RemoteHosts => self.open_remote_hosts(cx),
             Act::ConnectHost(index) => {
                 if let Err(error) = self.select_remote_host(self.remote.hosts[index].clone(), cx) {
@@ -460,6 +582,7 @@ impl Gx {
                 self.browser.show_sign_in();
             }
             Act::Shortcuts => self.open_shortcuts(),
+            Act::SearchWorkspace => self.open_code_search(window, cx),
             Act::Changes => self.open_workbench(crate::workbench::Tab::Changes, cx),
             Act::Files => self.open_workbench(crate::workbench::Tab::Files, cx),
             Act::Appearance(a) => self.set_appearance(a, cx),
@@ -475,17 +598,25 @@ impl Gx {
         let Some(p) = &self.palette else { return div().into_any_element() };
         let renaming = matches!(p.mode, PaletteMode::Rename { .. });
         let remote_hosts = matches!(p.mode, PaletteMode::RemoteHosts);
+        let code_search = matches!(p.mode, PaletteMode::CodeSearch);
         let placeholder = match p.mode {
             PaletteMode::Rename { .. } => "Name this conversation",
             PaletteMode::RemoteHosts => "Search remote hosts",
             PaletteMode::RemoteEdit { .. } => "user@host[:port] [local:remote]",
             PaletteMode::RemoteFolder { .. } => "Remote folder path, e.g. ~/projects/my-app",
             PaletteMode::Search => "Search conversations and actions",
+            PaletteMode::CodeSearch => "Search code in this workspace",
+            PaletteMode::FileName(ref edit) => edit.title(),
+        };
+        let width = if code_search {
+            640_f32.min((self.window_size.0 / self.zoom - 40.).max(0.))
+        } else {
+            560.
         };
         let field = PromptElement {
             view: cx.entity(),
             placeholder: placeholder.into(),
-            width: px(500.),
+            width: px((width - 60.).max(0.)),
             caret_on: self.caret_on,
             caret: rgb(ACCENT).into(),
             selection: rgba(0x4a6cf733).into(),
@@ -497,7 +628,7 @@ impl Gx {
         };
         let mut card = div()
             .id("palette")
-            .w(px(560.))
+            .w(px(width))
             .flex()
             .flex_col()
             .rounded_xl()
@@ -519,7 +650,24 @@ impl Gx {
                     .text_color(rgb(INK))
                     .child(field),
             );
-        if renaming {
+        if code_search {
+            card = card.child(self.render_code_search(p.selected, cx));
+        } else if let PaletteMode::FileName(edit) = &p.mode {
+            card = card.child(div().flex().items_center().gap_2().px_4().pb_3().text_size(px(12.))
+                .child(div().flex_1().min_w_0().text_color(rgb(DANGER))
+                    .child(self.bench.file_error.clone().unwrap_or_default()))
+                .child(menu_row("file-name-cancel".into(), false).child("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.palette = None;
+                        cx.notify();
+                    })))
+                .child(menu_row("file-name-submit".into(), false)
+                    .child(if self.bench.file_busy { "Working…" } else { edit.title() })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.run_palette(None, window, cx);
+                        cx.notify();
+                    }))));
+        } else if renaming {
             card = card.child(
                 div()
                     .px(px(20.))
@@ -637,14 +785,78 @@ impl Gx {
                 }
             }
         }
-        self.overlay(fade_in(card, "palette-in".into()).into_any_element(), 110.)
+        self.overlay(fade_in(card, "palette-in".into()).into_any_element(), Some(110.))
+    }
+
+    fn render_code_search(&self, selected: usize, cx: &mut Context<Self>) -> gpui::Div {
+        let search = &self.code_search;
+        let toolbar = div().flex().items_center().justify_between().gap_2().px_4().pb_2()
+            .text_size(px(11.)).text_color(rgb(MUTED))
+            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(self.place.clone()))
+            .child(div().flex().flex_none().gap_1()
+                .child(segment("search-match-case".into(), "Match case", search.case).on_click(cx.listener(|this, _, _, cx| {
+                    this.code_search.case = !this.code_search.case;
+                    this.queue_code_search();
+                    cx.notify();
+                })))
+                .child(segment("search-regex".into(), "Regex", search.regex).on_click(cx.listener(|this, _, _, cx| {
+                    this.code_search.regex = !this.code_search.regex;
+                    this.queue_code_search();
+                    cx.notify();
+                }))));
+
+        let mut list = div().id("workspace-search-results").flex().flex_col().gap_0p5().p_1p5()
+            .max_h(px((self.window_size.1 / self.zoom - 255.).clamp(80., 395.)))
+            .overflow_y_scroll().track_scroll(&search.scroll);
+        for (i, hit) in search.results.hits.iter().enumerate() {
+            list = list.child(
+                menu_row(ElementId::NamedInteger("workspace-match".into(), i as u64), i == selected)
+                    .flex().flex_col().items_start().gap_0p5().px_3().py_1p5()
+                    .child(div().w_full().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .font_family(crate::platform::MONO_FONT).text_size(px(12.)).text_color(rgb(BODY))
+                        .child(hit.preview.clone()))
+                    .child(div().w_full().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .text_size(px(11.)).text_color(rgb(MUTED)).child(format!("{}:{}", hit.path, hit.line)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.run_palette(Some(i), window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        let status = if let Some(error) = &search.error {
+            Some(error.clone())
+        } else if search.query.trim().is_empty() {
+            None
+        } else if search.job.is_some() || search.due.is_some() {
+            Some("Searching…".to_string())
+        } else if search.results.limited {
+            Some(format!("Showing the first {} matching lines. Refine your search for more.", search.results.hits.len()))
+        } else if search.results.hits.is_empty() {
+            Some("No matching lines".to_string())
+        } else {
+            None
+        };
+
+        div().flex().flex_col().child(toolbar)
+            .when(!search.results.hits.is_empty(), |d| d.child(list))
+            .when_some(status, |d, status| d.child(
+                div().px_4().pb_3().text_size(px(11.)).text_color(rgb(if search.error.is_some() { DANGER } else { MUTED }))
+                    .max_h(px(96.)).overflow_hidden().child(status),
+            ))
     }
 
     // ---------- settings ----------
 
     pub fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
-        let label = |t: &str| div().w(px(130.)).flex_none().text_color(rgb(MUTED)).child(t.to_string());
-        let line = || div().flex().items_center().min_h(px(34.)).gap_3();
+        if self.exts.open {
+            return self.render_extensions(cx);
+        }
+        if self.agent_reg.open {
+            return self.render_agent_registry(cx);
+        }
+        let width = 620_f32.min((self.window_size.0 / self.zoom - 40.).max(0.));
+        let padding = if width < 420. { 16. } else { 24. };
+        let content_width = (width - 2. * padding - 2.).max(0.);
 
         let size = div()
             .flex()
@@ -668,7 +880,7 @@ impl Gx {
                 this.set_notify(false);
                 cx.notify();
             })));
-        let mut agents = div().flex().gap_1();
+        let mut agents = div().flex().flex_wrap().gap_1();
         for a in Agent::all() {
             let selected = a.id() == self.agent.id();
             agents = agents.child(segment(ElementId::Name(format!("agent-{}", a.id()).into()), a.label(), selected).on_click(
@@ -697,73 +909,94 @@ impl Gx {
             None => "Shows after the first reply".into(),
         };
 
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .px(px(padding))
+            .h(px(46.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(INK))
+                    .child("Settings"),
+            )
+            .child(
+                self.topbar_icon("settings-close", "icons/close.svg", false, false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings = false;
+                        cx.notify();
+                    })),
+            );
+        let body = div()
+            .id("settings-body")
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(padding))
+            .pt(px(4.))
+            .pb(px(20.))
+            .child(settings_heading("Appearance").mb_2())
+            .child(self.render_theme_settings(content_width, cx))
+            .child(settings_row("Text size").mt_2().child(size))
+            .child(settings_section().child(settings_heading("General"))
+                .child(settings_row("Notify when done").child(notify))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(MUTED))
+                        .child("Notifications appear when a reply finishes or needs your OK while gx is in the background."),
+                )
+                .child(settings_row("Agent").child(agents))
+                .child(settings_row("Folder").child(folder))
+                .child(
+                    settings_row("Keyboard shortcuts").child(
+                        div()
+                            .id("settings-shortcuts")
+                            .text_color(rgb(ACCENT))
+                            .hover(|s| s.text_color(rgb(INK)))
+                            .cursor_pointer()
+                            .child("Customize…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_shortcuts();
+                                cx.notify();
+                            })),
+                    ),
+                )
+                .child(settings_row("Context used").child(div().text_color(rgb(BODY)).child(context))))
+            .child(self.render_editor_settings(cx))
+            .child(self.render_mcp_settings(cx));
+
         let card = div()
             .id("settings")
-            .w(px(460.))
-            // Never taller than the window: the rest scrolls.
-            .max_h(gpui::px((self.window_size.1 - 140. * self.zoom - 24.).max(200.)))
-            .overflow_y_scroll()
+            .w(px(width))
+            .max_h(gpui::px((self.window_size.1 - 48.).max(0.)))
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .gap_1()
-            .p(px(20.))
             .rounded_xl()
             .bg(rgb(0xffffff))
             .border_1()
-            .border_color(rgba(0x00000012))
+            .border_color(rgba(0x00000013))
             .shadow_lg()
             .occlude()
-            .text_size(px(12.5))
+            .text_size(px(11.5))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.settings = false;
                 cx.notify();
             }))
-            .child(div().pb_2().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).child("Settings"))
-            .child(div().flex().items_start().gap_3().py_1p5().child(label("Theme").pt_1p5()).child(self.render_theme_settings(cx)))
-            .child(line().child(label("Text size")).child(size))
-            .child(line().child(label("Notify when done")).child(notify))
-            .child(line().child(label("Agent")).child(agents))
-            .child(line().child(label("Folder")).child(folder))
-            .child(
-                line().child(label("Keyboard shortcuts")).child(
-                    div()
-                        .id("settings-shortcuts")
-                        .text_color(rgb(BODY))
-                        .hover(|s| s.text_color(rgb(INK)))
-                        .cursor_pointer()
-                        .child("Customize…")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_shortcuts();
-                            cx.notify();
-                        })),
-                ),
-            )
-            .child(line().child(label("Context used")).child(div().text_color(rgb(BODY)).child(context)))
-            .child(self.render_editor_settings(cx))
-            .child(self.render_mcp_settings(cx))
-            .child(
-                div()
-                    .pt_2()
-                    .text_size(px(11.))
-                    .text_color(rgb(FAINT))
-                    .child("Notifications show when gx is in the background and a reply finishes or needs your OK."),
-            );
-        self.overlay(fade_in(card, "settings-in".into()).into_any_element(), 140.)
+            .child(header)
+            .child(body);
+        self.overlay(fade_in(card, "settings-in".into()).into_any_element(), None)
     }
 
     fn render_editor_settings(&self, cx: &mut Context<Self>) -> gpui::Div {
         use crate::workbench::{AutoSave, Indentation};
 
         let settings = self.editor_settings;
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .pt_3()
-            .mt_2()
-            .border_t_1()
-            .border_color(rgba(0x0000000d))
-            .child(div().text_color(rgb(INK)).font_weight(FontWeight::MEDIUM).child("Editor"))
+        settings_section()
+            .child(settings_heading("Editor"))
             .child(editor_setting_row("auto-save", "Auto Save", settings.auto_save, &[
                 ("When leaving file", AutoSave::OnNavigation),
                 ("After 1 second", AutoSave::AfterDelay),
@@ -777,16 +1010,24 @@ impl Gx {
             .child(editor_setting_row("line-numbers", "Line numbers", settings.line_numbers, &[
                 ("On", true), ("Off", false),
             ], cx, |s, value| s.line_numbers = value))
+            .child(editor_setting_row("word-wrap", "Word wrap", settings.word_wrap, &[
+                ("On", true), ("Off", false),
+            ], cx, |s, value| s.word_wrap = value))
             .child(editor_setting_row("auto-pairs", "Auto-close pairs", settings.auto_pairs, &[
                 ("On", true), ("Off", false),
             ], cx, |s, value| s.auto_pairs = value))
     }
 
     pub fn open_settings(&mut self) {
+        self.dismiss_file_menu();
         self.browser.release_focus();
         self.term.focused = false;
         self.reload_mcp();
         self.settings = true;
+        self.exts.open = false;
+        self.ext_panels.focused = false;
+        self.ext_panels.refresh_installed();
+        self.agent_reg.open = false;
         self.palette = None;
     }
 
@@ -804,14 +1045,14 @@ impl Gx {
         self.flash = Some("Save the file, then reopen settings to see your servers".into());
     }
 
-    fn render_mcp_settings(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut col = div().flex().flex_col().gap_1().pt_3().mt_2().border_t_1().border_color(rgba(0x0000000d));
+    pub(crate) fn render_mcp_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut col = settings_section();
         col = col.child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(div().text_color(rgb(INK)).font_weight(FontWeight::MEDIUM).child("Tools (MCP servers)"))
+                .child(settings_heading("Tools (MCP servers)"))
                 .child(
                     div()
                         .id("edit-mcp")
@@ -952,6 +1193,15 @@ impl Gx {
                     }))
                     .into_any_element()
             };
+            let open = (server.source == mcp::Source::Global && self.ext_panels.installed.contains_key(&server.name)).then(|| {
+                let id = server.name.clone();
+                segment(ElementId::NamedInteger("mcp-open".into(), i as u64), "Open", false)
+                    .text_color(rgb(ACCENT))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_ext_from_card(&id);
+                        cx.notify();
+                    }))
+            });
             col = col.child(
                 div()
                     .flex()
@@ -975,6 +1225,7 @@ impl Gx {
                                     .child(detail),
                             ),
                     )
+                    .children(open)
                     .child(control),
             );
         }
@@ -1059,6 +1310,7 @@ impl Gx {
     pub fn delete_session(&mut self, id: String) {
         self.confirm_delete = None;
         if self.can_delete_sessions {
+            self.cancel_session_refresh();
             self.request("session/delete", json!({"sessionId": id}), Pending::Delete);
         } else {
             self.hidden.push(id.clone());
@@ -1147,12 +1399,11 @@ impl Gx {
     }
 }
 
-/// A centred card over a faint scrim, `top` points from the top.
 impl Gx {
     /// A card over the window, dimming what's behind. In a split window it
     /// still sits in the middle of the window (it acts on this pane), drawn
     /// above every pane rather than clipped to this one.
-    pub(crate) fn overlay(&self, card: AnyElement, top: f32) -> AnyElement {
+    pub(crate) fn overlay(&self, card: AnyElement, top: Option<f32>) -> AnyElement {
         let (x, y) = (f32::from(self.pane.origin.x), f32::from(self.pane.origin.y));
         let (w, h) = self.window_size;
         let scrim = div()
@@ -1163,9 +1414,10 @@ impl Gx {
             .h(gpui::px(h))
             .flex()
             .justify_center()
-            .items_start()
-            .pt(px(top))
-            .bg(rgba(0x0000000a))
+            .map(|d| match top {
+                Some(top) => d.items_start().pt(px(top)).bg(rgba(0x0000000a)),
+                None => d.items_center().occlude().bg(gpui::rgba(0x00000029)),
+            })
             .child(card);
         // A split pane is clipped to its own area; deferred, the card
         // escapes that and sits over the whole window.
@@ -1237,16 +1489,39 @@ fn editor_setting_row<T: Copy + PartialEq + 'static>(
                 }
             })));
     }
-    div().flex().items_center().min_h(px(34.)).gap_3()
-        .child(div().w(px(130.)).flex_none().text_color(rgb(MUTED)).child(label))
-        .child(choices)
+    settings_row(label).child(choices)
+}
+
+fn settings_row(label: &'static str) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .min_h(px(28.))
+        .gap_3()
+        .child(div().w(px(138.)).flex_none().text_color(rgb(BODY)).child(label))
+}
+
+fn settings_section() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .mt(px(18.))
+}
+
+fn settings_heading(label: &'static str) -> gpui::Div {
+    div()
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(BODY))
+        .child(label)
 }
 
 fn segment(id: ElementId, label: &str, active: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .px_2p5()
-        .py_1()
+        .px(px(8.))
+        .py(px(3.))
         .rounded_md()
         .text_color(rgb(if active { INK } else { MUTED }))
         .when(active, |d| d.bg(rgb(HOVER_BG)))
@@ -1274,6 +1549,10 @@ pub fn menus() -> Vec<Menu> {
         Menu {
             name: "gx".into(),
             items: vec![
+                #[cfg(all(target_os = "macos", feature = "macos-updates"))]
+                MenuItem::action("Check for Updates…", CheckForUpdates),
+                #[cfg(all(target_os = "macos", feature = "macos-updates"))]
+                MenuItem::separator(),
                 MenuItem::action("Settings…", OpenSettings),
                 MenuItem::action("Keyboard Shortcuts…", OpenShortcuts),
                 MenuItem::separator(),
