@@ -127,6 +127,12 @@ def macos(binary, output, version, arch, *, strip_symbols, with_updater=True):
         run("ditto", "-x", "-k", portable, output)
         if not app.is_dir():
             raise SystemExit(f"{portable.name} did not contain gx.app")
+        if not os.environ.get("GX_MACOS_SIGN_APP_IDENTITY"):
+            # Unsigned vpk adds UpdateMac after our ad-hoc seal, breaking it; seal again.
+            # (Its Portable.zip and update package keep the broken seal: real
+            # releases must be signed with a Developer ID identity.)
+            run("codesign", "--force", "--deep", "--sign", "-", app)
+        run("codesign", "--verify", "--deep", "--strict", app)
     else:
         archive = output / f"gx-{version}-macos-{arch}.tar.gz"
         with tarfile.open(archive, "w:gz") as file:
