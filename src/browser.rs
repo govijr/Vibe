@@ -3,6 +3,7 @@
 //! through to it. The same on macOS, Linux and Windows.
 
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -49,11 +50,176 @@ pub struct Tab {
     metrics: Option<(i64, i64, f32)>,
     casting: bool,
     pub page_errors: Vec<String>,
+    /// Console messages, uncaught errors and browser warnings, newest last.
+    console: VecDeque<LogLine>,
+    /// Requests the page made, newest last.
+    network: VecDeque<Request>,
+    /// Numbers console lines and requests in arrival order, so a tool can
+    /// ask for what's new since some moment.
+    next_seq: u64,
+    /// The newest line or request browser_console / browser_network returned.
+    console_read: u64,
+    network_read: u64,
     main_frame: String,
     loader: String,
     navigation_epoch: u64,
     dialog: Option<Dialog>,
     closed: bool,
+}
+
+/// The most console lines and requests a tab keeps.
+const LOG_KEEP: usize = 300;
+
+struct LogLine {
+    seq: u64,
+    /// error, warning, info, log or debug.
+    level: &'static str,
+    text: String,
+    /// Where it came from: console, exception, network, security…
+    source: String,
+}
+
+struct Request {
+    seq: u64,
+    id: String,
+    method: String,
+    url: String,
+    kind: String,
+    status: Option<i64>,
+    mime: String,
+    /// Why it failed, for requests that never got a response.
+    error: Option<String>,
+    started: f64,
+    ended: Option<f64>,
+    bytes: Option<f64>,
+}
+
+impl Request {
+    fn failed(&self) -> bool {
+        self.error.is_some() || self.status.is_some_and(|s| s >= 400)
+    }
+
+    fn line(&self) -> String {
+        let outcome = match (&self.error, self.status) {
+            (Some(e), _) => format!("FAILED {e}"),
+            (None, Some(s)) => s.to_string(),
+            (None, None) => "pending".into(),
+        };
+        let mut line = format!("#{} {} {} → {}", self.seq, self.method, cut(&self.url, 160), outcome);
+        if !self.kind.is_empty() {
+            line.push_str(&format!(" [{}]", self.kind));
+        }
+        if let Some(end) = self.ended {
+            line.push_str(&format!(" {:.0} ms", (end - self.started) * 1000.0));
+        }
+        if let Some(b) = self.bytes.filter(|b| *b > 0.0) {
+            line.push_str(&format!(" {}", human_bytes(b)));
+        }
+        line
+    }
+}
+
+fn cut(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
+}
+
+fn human_bytes(b: f64) -> String {
+    if b < 1024.0 { format!("{b:.0} B") } else if b < 1024.0 * 1024.0 { format!("{:.1} KB", b / 1024.0) } else { format!("{:.1} MB", b / 1024.0 / 1024.0) }
+}
+
+fn push_log(tab: &mut Tab, level: &'static str, source: &str, text: String) {
+    tab.next_seq += 1;
+    tab.console.push_back(LogLine { seq: tab.next_seq, level, text, source: source.to_string() });
+    while tab.console.len() > LOG_KEEP {
+        tab.console.pop_front();
+    }
+}
+
+/// Record console, log and network events for the agent's tools.
+fn record(tab: &mut Tab, method: &str, p: &Value) {
+    match method {
+        "Runtime.consoleAPICalled" => {
+            let level = match p["type"].as_str().unwrap_or_default() {
+                "error" | "assert" => "error",
+                "warning" => "warning",
+                "debug" => "debug",
+                "info" => "info",
+                _ => "log",
+            };
+            let text: Vec<String> = p["args"].as_array().map(|a| a.iter().map(remote_text).collect()).unwrap_or_default();
+            push_log(tab, level, "console", cut(&text.join(" "), 2000));
+        }
+        "Runtime.exceptionThrown" => {
+            let d = &p["exceptionDetails"];
+            let text = d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("Uncaught error");
+            push_log(tab, "error", "exception", cut(text, 2000));
+        }
+        "Log.entryAdded" => {
+            let e = &p["entry"];
+            let level = match e["level"].as_str().unwrap_or_default() {
+                "error" => "error",
+                "warning" => "warning",
+                "verbose" => "debug",
+                _ => "info",
+            };
+            let mut text = e["text"].as_str().unwrap_or_default().to_string();
+            if let Some(url) = e["url"].as_str().filter(|u| !u.is_empty() && !text.contains(*u)) {
+                text = format!("{text} ({url})");
+            }
+            push_log(tab, level, e["source"].as_str().unwrap_or("browser"), cut(&text, 2000));
+        }
+        "Network.requestWillBeSent" => {
+            let id = p["requestId"].as_str().unwrap_or_default().to_string();
+            let r = &p["request"];
+            let url = r["url"].as_str().unwrap_or_default();
+            if url.starts_with("data:") {
+                return;
+            }
+            tab.next_seq += 1;
+            // A redirect reuses the request id; the old hop is kept as its own line.
+            if let Some(prev) = tab.network.iter_mut().rev().find(|q| q.id == id && q.status.is_none()) {
+                prev.status = p["redirectResponse"]["status"].as_i64();
+                prev.ended = p["timestamp"].as_f64();
+                prev.id.clear();
+            }
+            tab.network.push_back(Request {
+                seq: tab.next_seq,
+                id,
+                method: r["method"].as_str().unwrap_or("GET").to_string(),
+                url: url.to_string(),
+                kind: p["type"].as_str().unwrap_or_default().to_string(),
+                status: None,
+                mime: String::new(),
+                error: None,
+                started: p["timestamp"].as_f64().unwrap_or_default(),
+                ended: None,
+                bytes: None,
+            });
+            while tab.network.len() > LOG_KEEP {
+                tab.network.pop_front();
+            }
+        }
+        "Network.responseReceived" | "Network.loadingFinished" | "Network.loadingFailed" => {
+            let id = p["requestId"].as_str().unwrap_or_default();
+            let Some(q) = tab.network.iter_mut().rev().find(|q| q.id == id) else { return };
+            match method {
+                "Network.responseReceived" => {
+                    q.status = p["response"]["status"].as_i64();
+                    q.mime = p["response"]["mimeType"].as_str().unwrap_or_default().to_string();
+                }
+                "Network.loadingFinished" => {
+                    q.ended = p["timestamp"].as_f64();
+                    q.bytes = p["encodedDataLength"].as_f64();
+                }
+                _ => {
+                    q.ended = p["timestamp"].as_f64();
+                    let why = p["errorText"].as_str().unwrap_or("failed");
+                    q.error = Some(if p["canceled"].as_bool() == Some(true) { format!("{why} (canceled)") } else { why.to_string() });
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 struct Dialog {
@@ -233,7 +399,7 @@ fn base64_bytes(b64: &str) -> Option<Vec<u8>> {
 }
 
 /// Make a CDP mouse event for a page drawn at `origin`.
-fn mouse_event(origin: gpui::Point<Pixels>, held: Option<MouseButton>, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) -> Value {
+pub(crate) fn mouse_event(origin: gpui::Point<Pixels>, held: Option<MouseButton>, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) -> Value {
     let (x, y) = (f64::from(pos.x - origin.x), f64::from(pos.y - origin.y));
     let name = |b: Option<MouseButton>| match b {
         Some(MouseButton::Left) => "left",
@@ -250,7 +416,12 @@ fn mouse_event(origin: gpui::Point<Pixels>, held: Option<MouseButton>, kind: &st
     json!({"type": kind, "x": x, "y": y, "button": name(button), "buttons": buttons, "clickCount": clicks, "modifiers": cdp::modifier_bits(m)})
 }
 
-fn send_wheel(page: &Page, origin: gpui::Point<Pixels>, ev: &ScrollWheelEvent) {
+/// Send a mouse event to a page drawn at `origin`.
+pub(crate) fn send_mouse(page: &Page, origin: gpui::Point<Pixels>, held: Option<MouseButton>, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) {
+    page.send("Input.dispatchMouseEvent", mouse_event(origin, held, kind, pos, button, clicks, m));
+}
+
+pub(crate) fn send_wheel(page: &Page, origin: gpui::Point<Pixels>, ev: &ScrollWheelEvent) {
     let d = ev.delta.pixel_delta(px(40.));
     let (x, y) = (f64::from(ev.position.x - origin.x), f64::from(ev.position.y - origin.y));
     page.send(
@@ -260,7 +431,7 @@ fn send_wheel(page: &Page, origin: gpui::Point<Pixels>, ev: &ScrollWheelEvent) {
 }
 
 /// Keep a streamed page's viewport matched to where it's drawn, and its frames coming.
-fn fit(page: &Page, bounds: Bounds<Pixels>, scale: f32, metrics: &mut Option<(i64, i64, f32)>, casting: &mut bool) {
+pub(crate) fn fit(page: &Page, bounds: Bounds<Pixels>, scale: f32, metrics: &mut Option<(i64, i64, f32)>, casting: &mut bool) {
     let (w, h) = (f32::from(bounds.size.width).round() as i64, f32::from(bounds.size.height).round() as i64);
     if w < 2 || h < 2 {
         return;
@@ -290,6 +461,15 @@ struct Job {
     wait: Option<Instant>,
     desc: String,
     deadline: Instant,
+    /// The page as it was when the action began, to report what it changed.
+    before: Marks,
+}
+
+/// Where a tab's logs stood, and its title, at some moment.
+#[derive(Clone, Default)]
+struct Marks {
+    seq: u64,
+    title: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -302,6 +482,7 @@ enum JobKind {
 struct Settling {
     reply: mpsc::Sender<Result<String, String>>,
     text: String,
+    before: Marks,
     /// Answer no sooner than this, in case a navigation is about to start.
     earliest: Instant,
     latest: Instant,
@@ -339,6 +520,9 @@ fn selection_script(cut: bool) -> String {
 
 fn configure_page(page: &Page) {
     page.send("Runtime.enable", json!({}));
+    page.send("Log.enable", json!({}));
+    // Buffers keep recent response bodies for browser_network's details.
+    page.send("Network.enable", json!({"maxTotalBufferSize": 20_000_000, "maxResourceBufferSize": 5_000_000}));
     page.send("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
     page.send("Page.addScriptToEvaluateOnNewDocument", json!({"source": CONTEXT_HOOK}));
     page.send("Runtime.evaluate", json!({"expression": CONTEXT_HOOK}));
@@ -348,10 +532,14 @@ fn configure_page(page: &Page) {
 }
 
 fn tab_events(tab: &mut Tab, popups: &mut Vec<mpsc::Receiver<Result<Page, StartError>>>) -> Vec<Event> {
+    let Some(arrived) = tab.page.as_ref().map(Page::events) else { return Vec::new() };
+    for (method, p) in &arrived {
+        record(tab, method, p);
+    }
     let Some(page) = &tab.page else { return Vec::new() };
     let target = page.target.clone();
     let mut events = Vec::new();
-    for (method, p) in page.events() {
+    for (method, p) in arrived {
         let main = p["frameId"].as_str() == Some(&tab.main_frame);
         match method.as_str() {
             "Page.frameStartedNavigating" if main => tab.navigation_epoch += 1,
@@ -425,6 +613,32 @@ fn tab_events(tab: &mut Tab, popups: &mut Vec<mpsc::Receiver<Result<Page, StartE
 }
 
 impl Browser {
+    /// The page's last picture, for the workspace switcher's thumbnails.
+    pub fn snapshot(&self) -> Option<Arc<RenderImage>> {
+        self.tab.frame.clone()
+    }
+
+    /// Pick up the page's and DevTools' newest frames, and nothing else; the
+    /// window calls this as soon as a frame is decoded. Returns true when
+    /// there's a new picture to draw.
+    pub fn take_frames(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(f) = self.tab.page.as_ref().and_then(Page::take_frame) {
+            if let Some(old) = self.tab.frame.replace(f.image) {
+                self.retired.push(old);
+            }
+            changed = true;
+        }
+        let d = &mut self.devtools;
+        if let Some(f) = d.page.as_ref().and_then(Page::take_frame) {
+            if let Some(old) = d.frame.replace(f.image) {
+                d.retired.push(old);
+            }
+            changed = true;
+        }
+        changed
+    }
+
     /// Apply what the page reported. Returns true when something changed.
     pub fn drain(&mut self) -> bool {
         let mut changed = self.poll_start();
@@ -566,14 +780,16 @@ impl Browser {
         }
         self.step_jobs(now);
         let (loading, url) = (self.tab.loading, self.tab.url.clone());
-        self.settling.retain(|s| {
+        let mut settling = std::mem::take(&mut self.settling);
+        settling.retain(|s| {
             let done = (now >= s.earliest && !loading) || now >= s.latest;
             if done {
                 let suffix = if loading { format!("\nStill loading {url}") } else { format!("\nNow at {url}") };
-                let _ = s.reply.send(Ok(format!("{}{suffix}", s.text)));
+                let _ = s.reply.send(Ok(format!("{}{suffix}{}", s.text, self.changes_since(&s.before))));
             }
             !done
         });
+        self.settling.extend(settling);
         if let Some(active) = self.active_call.take() {
             match active.result.try_recv() {
                 Ok(result) => { let _ = active.reply.send(result); }
@@ -635,9 +851,16 @@ impl Browser {
                         wait: None,
                         desc: String::new(),
                         deadline: now + Duration::from_secs(30),
+                        before: self.marks(),
                     };
                     self.start_job(job, now);
                 }
+                "browser_console" => {
+                    let _ = reply.send(Ok(self.console_tool(&args)));
+                }
+                "browser_network" => self.network_tool(&args, reply),
+                "browser_screenshot" => self.screenshot_tool(&args, reply),
+                "browser_eval" => self.eval_tool(&args, reply),
                 "browser_navigate" => {
                     match args["action"].as_str() {
                         Some(action @ ("back" | "forward" | "reload")) => self.navigate(action, "", Some(reply)),
@@ -677,6 +900,220 @@ impl Browser {
         changed
     }
 
+
+    fn marks(&self) -> Marks {
+        Marks { seq: self.tab.next_seq, title: self.tab.title.clone() }
+    }
+
+    /// What an action did besides its own result: errors it logged, requests
+    /// that failed, a dialog it opened, a new title. Empty when nothing did.
+    fn changes_since(&self, before: &Marks) -> String {
+        let tab = &self.tab;
+        let mut out = String::new();
+        let logged: Vec<&LogLine> = tab.console.iter().filter(|l| l.seq > before.seq && matches!(l.level, "error" | "warning")).collect();
+        if !logged.is_empty() {
+            out.push_str("\nPage errors and warnings since:");
+            for l in logged.iter().rev().take(5).rev() {
+                out.push_str(&format!("\n  {} [{}] {}", l.level, l.source, cut(&l.text, 300)));
+            }
+            if logged.len() > 5 {
+                out.push_str(&format!("\n  …and {} more (browser_console)", logged.len() - 5));
+            }
+        }
+        let requests: Vec<&Request> = tab.network.iter().filter(|q| q.seq > before.seq).collect();
+        let failed: Vec<&&Request> = requests.iter().filter(|q| q.failed()).collect();
+        if !requests.is_empty() {
+            let pending = requests.iter().filter(|q| q.status.is_none() && q.error.is_none()).count();
+            out.push_str(&format!("\n{} request{} since", requests.len(), if requests.len() == 1 { "" } else { "s" }));
+            if !failed.is_empty() {
+                out.push_str(&format!(", {} failed", failed.len()));
+            }
+            if pending > 0 {
+                out.push_str(&format!(", {pending} still pending"));
+            }
+            for q in failed.iter().take(5) {
+                out.push_str(&format!("\n  {}", q.line()));
+            }
+        }
+        if tab.title != before.title && !tab.title.is_empty() {
+            out.push_str(&format!("\nTitle is now \"{}\"", tab.title));
+        }
+        if let Some(d) = &tab.dialog {
+            out.push_str(&format!("\nA {} dialog is open, waiting for the user: {}", d.kind, cut(&d.message, 300)));
+        }
+        out
+    }
+
+    /// browser_console: the page's console, uncaught errors and browser warnings.
+    fn console_tool(&mut self, args: &Value) -> String {
+        let tab = &mut self.tab;
+        let level = args["level"].as_str().unwrap_or("all");
+        let since = if args["only_new"].as_bool() == Some(true) { tab.console_read } else { 0 };
+        let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 300) as usize;
+        let wanted = |l: &&LogLine| match level {
+            "error" => l.level == "error",
+            "warning" => matches!(l.level, "error" | "warning"),
+            _ => true,
+        };
+        let lines: Vec<&LogLine> = tab.console.iter().filter(|l| l.seq > since).filter(wanted).collect();
+        if let Some(last) = tab.console.back() {
+            tab.console_read = last.seq;
+        }
+        if lines.is_empty() {
+            return if since > 0 { "Nothing new in the console".into() } else { "The console is empty".into() };
+        }
+        let skipped = lines.len().saturating_sub(limit);
+        let mut out = if skipped > 0 { format!("({skipped} older lines not shown)\n") } else { String::new() };
+        for l in &lines[skipped..] {
+            out.push_str(&format!("{} [{}] {}\n", l.level, l.source, l.text));
+        }
+        out.trim_end().to_string()
+    }
+
+    /// browser_network: the page's requests, or one request with its response body.
+    fn network_tool(&mut self, args: &Value, reply: Reply) {
+        let tab = &mut self.tab;
+        if let Some(n) = args["id"].as_u64() {
+            let Some(q) = tab.network.iter().find(|q| q.seq == n) else {
+                let _ = reply.send(Err(format!("No request #{n}; it may be too old. List requests with browser_network first.")));
+                return;
+            };
+            let head = format!("{}\nType: {} {}", q.line(), q.kind, q.mime);
+            let (Some(page), false) = (&tab.page, q.id.is_empty()) else {
+                let _ = reply.send(Ok(format!("{head}\n(no body: redirected)")));
+                return;
+            };
+            let textual = q.mime.is_empty() || ["json", "text", "javascript", "xml", "html", "css", "form"].iter().any(|t| q.mime.contains(t));
+            if !textual || q.ended.is_none() {
+                let note = if q.ended.is_none() { "(still loading)" } else { "(body not shown: binary)" };
+                let _ = reply.send(Ok(format!("{head}\n{note}")));
+                return;
+            }
+            let max = args["max_chars"].as_u64().unwrap_or(20_000).clamp(200, 200_000) as usize;
+            page.call("Network.getResponseBody", json!({"requestId": q.id}), move |r| {
+                let body = match r {
+                    Ok(v) if v["base64Encoded"].as_bool() == Some(true) => base64_bytes(v["body"].as_str().unwrap_or_default())
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .unwrap_or_else(|| "(binary body)".into()),
+                    Ok(v) => v["body"].as_str().unwrap_or_default().to_string(),
+                    Err(e) => format!("(body unavailable: {e})"),
+                };
+                let _ = reply.send(Ok(format!("{head}\n\n{}", cut(&body, max))));
+            });
+            return;
+        }
+        let filter = args["filter"].as_str().unwrap_or_default().to_lowercase();
+        let failed_only = args["failed_only"].as_bool() == Some(true);
+        let since = if args["only_new"].as_bool() == Some(true) { tab.network_read } else { 0 };
+        let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 300) as usize;
+        let lines: Vec<String> = tab
+            .network
+            .iter()
+            .filter(|q| q.seq > since && (!failed_only || q.failed()) && (filter.is_empty() || q.url.to_lowercase().contains(&filter)))
+            .map(Request::line)
+            .collect();
+        if let Some(last) = tab.network.back() {
+            tab.network_read = last.seq;
+        }
+        let _ = reply.send(Ok(if lines.is_empty() {
+            "No matching requests".into()
+        } else {
+            let skipped = lines.len().saturating_sub(limit);
+            let mut out = if skipped > 0 { format!("({skipped} older requests not shown)\n") } else { String::new() };
+            out.push_str(&lines[skipped..].join("\n"));
+            out.push_str("\n(browser_network with id shows one request's response body)");
+            out
+        }));
+    }
+
+    /// browser_screenshot: the visible page, the whole page, or one element, as an image.
+    fn screenshot_tool(&self, args: &Value, reply: Reply) {
+        let Some(page) = &self.tab.page else {
+            let _ = reply.send(Err("No page is open".into()));
+            return;
+        };
+        let element = args["ref"].as_u64().unwrap_or(0);
+        let full = args["full_page"].as_bool() == Some(true);
+        // Finds the area in CSS pixels, scrolling an element into view first.
+        let script = format!(
+            "(() => {{ const n = {element}; let x = scrollX, y = scrollY, w = innerWidth, h = innerHeight; \
+             if (n) {{ const e = window.__gxRefs?.byId.get(n)?.ref.deref(); \
+               if (!e || !e.isConnected) return {{error: 'Ref ' + n + ' is gone; call browser_find again'}}; \
+               e.scrollIntoView({{block: 'nearest', inline: 'nearest'}}); const r = e.getBoundingClientRect(); \
+               x = r.x + scrollX; y = r.y + scrollY; w = r.width; h = r.height; }} \
+             else if ({full}) {{ const d = document.documentElement; x = 0; y = 0; w = Math.max(d.scrollWidth, innerWidth); h = Math.max(d.scrollHeight, innerHeight); }} \
+             return {{x, y, w, h, dpr: devicePixelRatio}}; }})()"
+        );
+        let handle = page.handle();
+        page.eval(&script, move |raw| {
+            let area: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            if let Value::String(e) = &area {
+                let _ = reply.send(Err(e.clone()));
+                return;
+            }
+            if let Some(e) = area["error"].as_str() {
+                let _ = reply.send(Err(e.to_string()));
+                return;
+            }
+            let (x, y) = (area["x"].as_f64().unwrap_or(0.0), area["y"].as_f64().unwrap_or(0.0));
+            let (w, h) = (area["w"].as_f64().unwrap_or(0.0).max(1.0), area["h"].as_f64().unwrap_or(0.0).clamp(1.0, 12_000.0));
+            // CSS pixels, at most 1600 wide: legible, and cheap for the model to
+            // look at. Chromium multiplies the clip's scale by the display's.
+            let dpr = area["dpr"].as_f64().filter(|d| *d > 0.0).unwrap_or(1.0);
+            let scale = (1600.0 / w).min(1.0) / dpr;
+            let params = json!({
+                "format": "jpeg",
+                "quality": 80,
+                "clip": {"x": x, "y": y, "width": w, "height": h, "scale": scale},
+                "captureBeyondViewport": full,
+                "fromSurface": true,
+            });
+            handle.call("Page.captureScreenshot", params, move |r| {
+                let _ = reply.send(match r {
+                    Ok(v) => Ok(browser_mcp::image_reply(
+                        "image/jpeg",
+                        v["data"].as_str().unwrap_or_default(),
+                        &format!("Screenshot, {:.0}×{:.0} CSS pixels{}", w, h, if element > 0 { format!(" of ref {element}") } else { String::new() }),
+                    )),
+                    Err(e) => Err(format!("Couldn't take the screenshot: {e}")),
+                });
+            });
+        });
+    }
+
+    /// browser_eval: run an expression, waiting up to 20 s if it's a promise.
+    fn eval_tool(&self, args: &Value, reply: Reply) {
+        let Some(page) = &self.tab.page else {
+            let _ = reply.send(Err("No page is open".into()));
+            return;
+        };
+        let expression = Value::from(args["expression"].as_str().unwrap_or_default());
+        let script = format!(
+            "(async () => {{ const r = await Promise.race([(0, eval)({expression}), \
+             new Promise((_, no) => setTimeout(() => no(new Error('the promise took over 20 s')), 20000))]); \
+             if (r === undefined) return 'undefined'; \
+             if (r instanceof Node) return r.outerHTML ? r.outerHTML.slice(0, 5000) : String(r); \
+             return typeof r === 'string' ? r : JSON.stringify(r, null, 2); }})()"
+        );
+        page.call(
+            "Runtime.evaluate",
+            json!({"expression": script, "awaitPromise": true, "returnByValue": true, "userGesture": true}),
+            move |r| {
+                let _ = reply.send(match r {
+                    Ok(v) if v.get("exceptionDetails").is_some() => {
+                        let d = &v["exceptionDetails"];
+                        Err(format!("Error: {}", d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("the script failed")))
+                    }
+                    Ok(v) => Ok(match &v["result"]["value"] {
+                        Value::String(s) => s.clone(),
+                        Value::Null => "null".into(),
+                        other => other.to_string(),
+                    }),
+                    Err(e) => Err(format!("Error: {e}")),
+                });
+            },
+        );
+    }
 
     pub fn show_sign_in(&mut self) {
         self.notice = Some("Sign in here, then choose Resume agent. This sign-in is shared by this conversation's tabs.".into());
@@ -1010,7 +1447,7 @@ impl Browser {
                 if a.as_str() == Some("fallback") {
                     text.push_str(" (the page didn't take a real click, so gx sent script events instead)");
                 }
-                self.settle(reply, text, now);
+                self.settle(reply, text, job.before.clone(), now);
             }
             // The field has focus and is empty: type for real.
             (JobKind::Type, 0, _) => {
@@ -1037,9 +1474,9 @@ impl Browser {
                     if let Some(page) = &self.tab.page {
                         cdp::press(page, 0, &cdp::key_def("Enter", false).unwrap());
                     }
-                    self.settle(reply, format!("{text} and pressed Enter"), now);
+                    self.settle(reply, format!("{text} and pressed Enter"), job.before.clone(), now);
                 } else {
-                    let _ = reply.send(Ok(text));
+                    let _ = reply.send(Ok(format!("{text}{}", self.changes_since(&job.before))));
                 }
             }
             (JobKind::Press, _, _) => {
@@ -1048,7 +1485,7 @@ impl Browser {
                     (Ok((bits, def)), Some(page)) => {
                         cdp::press(page, bits, &def);
                         let at = a["desc"].as_str().map(|d| format!(" in {d}")).unwrap_or_default();
-                        self.settle(reply, format!("Pressed {key}{at}"), now);
+                        self.settle(reply, format!("Pressed {key}{at}"), job.before.clone(), now);
                     }
                     (Err(e), _) => {
                         let _ = reply.send(Err(e));
@@ -1075,10 +1512,11 @@ impl Browser {
     }
 
     /// Answer after a moment, once any page load the action set off is done.
-    fn settle(&mut self, reply: Reply, text: String, now: Instant) {
+    fn settle(&mut self, reply: Reply, text: String, before: Marks, now: Instant) {
         self.settling.push(Settling {
             reply,
             text,
+            before,
             earliest: now + Duration::from_millis(700),
             latest: now + Duration::from_secs(15),
         });
@@ -2224,7 +2662,7 @@ impl Gx {
 }
 
 /// A key press as a shortcut: the same key, typing nothing.
-fn shortcut(mut def: cdp::KeyDef) -> cdp::KeyDef {
+pub(crate) fn shortcut(mut def: cdp::KeyDef) -> cdp::KeyDef {
     def.text = None;
     def
 }
@@ -2242,6 +2680,83 @@ pub fn deliver_copied(gx: &mut Gx, cx: &mut Context<Gx>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The debugging tools against a real Chromium: console, network with a
+    /// response body, what an action changed, awaited eval and screenshots.
+    #[test]
+    #[ignore]
+    fn agent_debug_tools_on_a_real_page() {
+        use base64::Engine;
+        let _turn = cdp::live_test();
+        let mut b = Browser::default();
+        let call = |b: &mut Browser, tool: &str, args: Value| -> Result<String, String> {
+            let (tx, rx) = mpsc::channel();
+            b.enqueue(vec![Call { tool: tool.into(), args, reply: tx, cancelled: Arc::new(AtomicBool::new(false)) }]);
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                b.ensure_at(2.);
+                b.drain();
+                b.service();
+                if let Ok(r) = rx.try_recv() {
+                    return r;
+                }
+                assert!(Instant::now() < end, "{tool} didn't answer");
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        };
+        let html = "<h1 id=h>Hi</h1><button style='width:120px;height:40px' onclick=\"console.warn('clicked warn'); \
+                    fetch('/api/data?x=1').then(r => r.text()).then(t => h.dataset.got = t.length); \
+                    fetch('http://127.0.0.1:9/nope').catch(() => {})\">Go</button><script>console.log('hello log')</script>";
+        let site = TestSite::new(html);
+        call(&mut b, "browser_open", json!({"url": site.url})).unwrap();
+
+        let console = call(&mut b, "browser_console", json!({})).unwrap();
+        assert!(console.contains("log [console] hello log"), "{console}");
+        assert_eq!(call(&mut b, "browser_console", json!({"only_new": true})).unwrap(), "Nothing new in the console");
+
+        let found = call(&mut b, "browser_find", json!({})).unwrap();
+        let go: u64 = found.lines().find(|l| l.contains("Go")).map(|l| l[1..l.find(']').unwrap()].parse().unwrap()).unwrap();
+        let clicked = call(&mut b, "browser_click", json!({"ref": go})).unwrap();
+        println!("{clicked}");
+        assert!(clicked.contains("Page errors and warnings since:") && clicked.contains("clicked warn"), "{clicked}");
+        assert!(clicked.contains("127.0.0.1:9/nope") && clicked.contains("FAILED"), "{clicked}");
+
+        let warned = call(&mut b, "browser_console", json!({"only_new": true, "level": "warning"})).unwrap();
+        assert!(warned.contains("warning [console] clicked warn"), "{warned}");
+
+        let api = call(&mut b, "browser_network", json!({"filter": "/api/data"})).unwrap();
+        println!("{api}");
+        let line = api.lines().find(|l| l.contains("/api/data?x=1")).unwrap_or_else(|| panic!("{api}"));
+        assert!(line.contains("→ 200"), "{line}");
+        let id: u64 = line[1..line.find(' ').unwrap()].parse().unwrap();
+        let body = call(&mut b, "browser_network", json!({"id": id})).unwrap();
+        assert!(body.contains("<h1 id=h>Hi</h1>"), "{body}");
+        let failed = call(&mut b, "browser_network", json!({"failed_only": true})).unwrap();
+        assert!(failed.contains("127.0.0.1:9/nope") && !failed.contains("/api/data"), "{failed}");
+
+        let awaited = call(&mut b, "browser_eval", json!({"expression": "new Promise(r => setTimeout(() => r(6 * 7), 50))"})).unwrap();
+        assert_eq!(awaited, "42");
+        let element = call(&mut b, "browser_eval", json!({"expression": "document.querySelector('h1')"})).unwrap();
+        assert!(element.starts_with("<h1"), "{element}");
+        let thrown = call(&mut b, "browser_eval", json!({"expression": "Promise.reject(new Error('nope'))"}));
+        assert!(thrown.as_ref().is_err_and(|e| e.contains("nope")), "{thrown:?}");
+
+        let size = |shot: &str| {
+            let (mime, caption, data) = browser_mcp::parse_image_reply(shot).unwrap_or_else(|| panic!("not an image: {shot:.200}"));
+            assert_eq!(mime, "image/jpeg");
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+            let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).unwrap();
+            println!("{caption}: {}x{}", img.width(), img.height());
+            (img.width(), img.height())
+        };
+        let (w, h) = size(&call(&mut b, "browser_screenshot", json!({})).unwrap());
+        assert!(w > 200 && w <= 1600 && h > 100, "{w}x{h}");
+        let (bw, bh) = size(&call(&mut b, "browser_screenshot", json!({"ref": go})).unwrap());
+        assert!((110..=130).contains(&bw) && (30..=50).contains(&bh), "button shot {bw}x{bh}");
+        assert!(call(&mut b, "browser_screenshot", json!({"ref": 99999})).is_err());
+        b.tab.page = None;
+        cdp::shutdown();
+    }
 
     struct TestSite {
         url: String,

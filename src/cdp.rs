@@ -143,6 +143,8 @@ impl Conn {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        // Wake the writing thread so it sees `closed` and lets go of the socket.
+        let _ = self.out.lock().unwrap().send(String::new());
         let pending: Vec<Callback> = self.pending.lock().unwrap().drain().map(|(_, cb)| cb).collect();
         for cb in pending {
             cb(Err("The browser has stopped".into()));
@@ -442,8 +444,12 @@ fn connect_existing(port_file: &Path, child: Option<Child>) -> Result<Chrome, St
     let path = lines.next().ok_or("no path yet")?.trim().to_string();
     let stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500)).map_err(|e| e.to_string())?;
     let _ = stream.set_nodelay(true);
+    let write_stream = stream.try_clone().map_err(|e| e.to_string())?;
     let (ws, _) = tungstenite::client(format!("ws://127.0.0.1:{port}{path}"), stream).map_err(|e| e.to_string())?;
-    ws.get_ref().set_read_timeout(Some(Duration::from_millis(4))).map_err(|e| e.to_string())?;
+    // The timeout only lets the reader notice the connection closing; reads
+    // no longer hold up writes.
+    ws.get_ref().set_read_timeout(Some(Duration::from_millis(100))).map_err(|e| e.to_string())?;
+    let writer = WebSocket::from_raw_socket(write_stream, tungstenite::protocol::Role::Client, None);
     let (tx, rx) = mpsc::channel::<String>();
     let conn = Arc::new(Conn {
         out: Mutex::new(tx),
@@ -457,7 +463,9 @@ fn connect_existing(port_file: &Path, child: Option<Child>) -> Result<Chrome, St
         closed: AtomicBool::new(false),
     });
     let c = conn.clone();
-    thread::Builder::new().name("gx-cdp".into()).spawn(move || pump(ws, rx, &c)).map_err(|e| e.to_string())?;
+    thread::Builder::new().name("gx-cdp".into()).spawn(move || read_loop(ws, &c)).map_err(|e| e.to_string())?;
+    let c = conn.clone();
+    thread::Builder::new().name("gx-cdp-write".into()).spawn(move || write_loop(writer, rx, &c)).map_err(|e| e.to_string())?;
     let c = conn.clone();
     thread::Builder::new().name("gx-cdp-frames".into()).spawn(move || decode_frames(&c)).map_err(|e| e.to_string())?;
     let version = call_blocking(&conn, None, "Browser.getVersion", json!({}))?;
@@ -467,28 +475,37 @@ fn connect_existing(port_file: &Path, child: Option<Child>) -> Result<Chrome, St
     Ok(Chrome { conn, child: Mutex::new(child), user_agent, port })
 }
 
-/// The connection's thread: write what's queued, read what's arrived.
-fn pump(mut ws: WebSocket<TcpStream>, rx: mpsc::Receiver<String>, conn: &Conn) {
-    loop {
-        let mut wrote = false;
-        loop {
-            match rx.try_recv() {
-                Ok(text) => {
-                    if ws.write(Message::text(text)).is_err() {
-                        conn.close();
-                        return;
-                    }
-                    wrote = true;
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    conn.close();
-                    return;
-                }
+/// The connection's writing thread. Each command goes out as soon as it's
+/// queued (clicks, keys and scrolling included), even while a big frame is
+/// still arriving on the reading thread. Two WebSocket halves on one socket
+/// are safe because each only does one direction; Chromium never pings, so
+/// the reader never has a pong of its own to write.
+fn write_loop(mut ws: WebSocket<TcpStream>, rx: mpsc::Receiver<String>, conn: &Conn) {
+    while let Ok(text) = rx.recv() {
+        if conn.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        if ws.write(Message::text(text)).is_err() {
+            break;
+        }
+        // Send whatever else is already queued in the same flush.
+        while let Ok(text) = rx.try_recv() {
+            if ws.write(Message::text(text)).is_err() {
+                conn.close();
+                return;
             }
         }
-        if wrote && ws.flush().is_err() {
-            conn.close();
+        if ws.flush().is_err() {
+            break;
+        }
+    }
+    conn.close();
+}
+
+/// The connection's reading thread: hand each message to `Conn::handle`.
+fn read_loop(mut ws: WebSocket<TcpStream>, conn: &Conn) {
+    loop {
+        if conn.closed.load(Ordering::Relaxed) {
             return;
         }
         match ws.read() {
@@ -531,20 +548,40 @@ fn decode_frames(conn: &Conn) {
         let (session, data, ack) = next;
         if let Some(image) = decode_jpeg(&data) {
             conn.frames.lock().unwrap().insert(session.clone(), Frame { image: Arc::new(image) });
+            wake_for_frame();
         }
         // Acking last paces Chromium to how fast frames can be shown.
         conn.send(Some(&session), "Page.screencastFrameAck", json!({"sessionId": ack}), None);
     }
 }
 
+/// JPEG straight to the BGRA gpui draws, with no RGBA buffer or swizzle pass
+/// in between (about 10% faster than going through `image`).
 fn decode_jpeg(b64: &str) -> Option<RenderImage> {
+    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
     let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-    let mut rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).ok()?.into_rgba8();
-    // gpui wants BGRA.
-    for px in rgba.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
-    Some(RenderImage::new(vec![image::Frame::new(rgba)]))
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(&bytes), options);
+    let bgra = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let buffer = image::RgbaImage::from_raw(u32::from(info.width), u32::from(info.height), bgra)?;
+    Some(RenderImage::new(vec![image::Frame::new(buffer)]))
+}
+
+/// Windows to wake when a frame is ready to draw, so it shows on the next
+/// display refresh instead of waiting for the UI's 16 ms tick.
+static FRAME_WAKERS: Mutex<Vec<async_channel::Sender<()>>> = Mutex::new(Vec::new());
+
+/// A channel that gets a message whenever any page has a new frame. Several
+/// frames before the receiver looks count as one.
+pub fn frame_signal() -> async_channel::Receiver<()> {
+    let (tx, rx) = async_channel::bounded(1);
+    FRAME_WAKERS.lock().unwrap().push(tx);
+    rx
+}
+
+fn wake_for_frame() {
+    FRAME_WAKERS.lock().unwrap().retain(|tx| !matches!(tx.try_send(()), Err(async_channel::TrySendError::Closed(_))));
 }
 
 // ---------- finding a browser ----------
@@ -834,6 +871,23 @@ pub fn press(page: &Page, bits: i64, def: &KeyDef) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Frames come out in gpui's byte order (BGRA), at the JPEG's size.
+    #[test]
+    fn frames_decode_to_bgra() {
+        let pixels = image::RgbImage::from_pixel(48, 32, image::Rgb([230, 20, 10]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95).encode_image(&pixels).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+        let image = decode_jpeg(&b64).expect("decodes");
+        let size = image.size(0);
+        assert_eq!((size.width.0, size.height.0), (48, 32));
+        let bytes = image.as_bytes(0).unwrap();
+        assert_eq!(bytes.len(), 48 * 32 * 4);
+        let (b, g, r, a) = (bytes[0], bytes[1], bytes[2], bytes[3]);
+        assert!(r > 200 && g < 50 && b < 50 && a == 255, "got b={b} g={g} r={r} a={a}");
+        assert!(decode_jpeg("bm90IGEganBlZw==").is_none(), "garbage is rejected, not drawn");
+    }
 
     #[test]
     fn combos() {

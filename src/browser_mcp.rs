@@ -327,7 +327,13 @@ fn handle_authorized(msg: &Value, inbox: &Mutex<VecDeque<Call>>, authorization: 
                     Err("gx didn't answer in time".into())
                 });
                 Ok(match outcome {
-                    Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
+                    Ok(text) => match parse_image_reply(&text) {
+                        Some((mime, caption, data)) => json!({"content": [
+                            {"type": "image", "data": data, "mimeType": mime},
+                            {"type": "text", "text": caption},
+                        ]}),
+                        None => json!({"content": [{"type": "text", "text": text}]}),
+                    },
                     Err(text) => json!({"content": [{"type": "text", "text": text}], "isError": true}),
                 })
             }
@@ -400,7 +406,7 @@ pub fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "gx_search_tools",
-            "description": "Find gx tools for a task. Returns up to three matching tool schemas. Available capabilities include browser navigation, reading, finding controls, clicking, typing, keys and JavaScript, terminal commands and output, the project's Run button, and (when the user turns on computer use) seeing and operating other Mac apps with desktop_* tools.",
+            "description": "Find gx tools for a task. Returns up to three matching tool schemas. Available capabilities include browser navigation, reading, finding controls, clicking, typing, keys, JavaScript, screenshots, the page's console and its network requests, terminal commands and output, the project's Run button, and (when the user turns on computer use) seeing and operating other Mac apps with desktop_* tools.",
             "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Task or tool name, e.g. browser click, read terminal output, configure run"}}, "required": ["query"]}
         }),
         json!({
@@ -566,10 +572,63 @@ fn catalog() -> Vec<Value> {
         }),
         json!({
             "name": "browser_eval",
-            "description": "Run a JavaScript expression in the page and return its result as text (objects as JSON). Promises are not awaited.",
+            "description": "Run a JavaScript expression in the page and return its result as text (objects as JSON, elements as HTML). Promises are awaited, for up to 20 seconds.",
             "inputSchema": obj(json!({"expression": {"type": "string"}}), &["expression"]),
         }),
+        json!({
+            "name": "browser_console",
+            "description": "Read the page's console: console.log/warn/error output, uncaught errors and rejected promises, and the browser's own warnings (CSP, failed loads, deprecations). Use it to debug the page, especially a local dev server.",
+            "inputSchema": obj(
+                json!({
+                    "level": {"type": "string", "enum": ["all", "warning", "error"], "description": "all (default), warning (warnings and errors) or error"},
+                    "only_new": {"type": "boolean", "description": "Only lines since the last browser_console call"},
+                    "limit": {"type": "integer", "description": "Most lines to return, newest kept (default 50)"}
+                }),
+                &[],
+            ),
+        }),
+        json!({
+            "name": "browser_network",
+            "description": "List the page's network requests (method, URL, status, type, time, size), newest last, each with an #id; or, with id, show one request's response body. Use it to debug API calls and failed loads.",
+            "inputSchema": obj(
+                json!({
+                    "filter": {"type": "string", "description": "Only URLs containing this, e.g. /api/"},
+                    "failed_only": {"type": "boolean", "description": "Only failed requests and HTTP errors (status 400+)"},
+                    "only_new": {"type": "boolean", "description": "Only requests since the last browser_network call"},
+                    "limit": {"type": "integer", "description": "Most requests to list (default 50)"},
+                    "id": {"type": "integer", "description": "A request's #id: show its details and response body"},
+                    "max_chars": {"type": "integer", "description": "Longest body to return (default 20000)"}
+                }),
+                &[],
+            ),
+        }),
+        json!({
+            "name": "browser_screenshot",
+            "description": "See the page as an image: what's visible now, the whole page, or one element by its browser_find ref. Use it to check layout, styling and anything the text doesn't show.",
+            "inputSchema": obj(
+                json!({
+                    "ref": {"type": "integer", "description": "Only this element (scrolled into view)"},
+                    "full_page": {"type": "boolean", "description": "The whole page, not just what's visible"}
+                }),
+                &[],
+            ),
+        }),
     ]
+}
+
+/// Marks a tool answer that is an image rather than text.
+const IMAGE_MARK: &str = "\u{1}gx-image\n";
+
+/// A tool answer carrying an image (base64) and a line about it; the MCP
+/// reply turns it into image content.
+pub fn image_reply(mime: &str, base64: &str, caption: &str) -> String {
+    format!("{IMAGE_MARK}{mime}\n{}\n{base64}", caption.replace('\n', " "))
+}
+
+/// (mime type, caption, base64 data) for an `image_reply`.
+pub fn parse_image_reply(text: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = text.strip_prefix(IMAGE_MARK)?.splitn(3, '\n');
+    Some((parts.next()?, parts.next()?, parts.next()?))
 }
 
 /// The page-side code for the browser tools; see the file's header.
@@ -615,6 +674,13 @@ pub fn decode(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_replies_round_trip() {
+        let text = image_reply("image/jpeg", "QUJD", "Screenshot\nof the page");
+        assert_eq!(parse_image_reply(&text), Some(("image/jpeg", "Screenshot of the page", "QUJD")));
+        assert_eq!(parse_image_reply("Clicked [3] button"), None);
+    }
 
     #[test]
     fn protocol() {
