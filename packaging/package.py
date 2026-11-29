@@ -13,10 +13,13 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 APP_ID = "dev.gx.app"
+# Velopack identifies the install by this id (e.g. %LocalAppData%\gx on Windows).
+PACK_ID = "gx"
 
 
 def run(*args):
@@ -28,21 +31,71 @@ def copy(source, destination):
     shutil.copy2(source, destination)
 
 
-def macos(binary, output, version, arch):
+def velopack(system, arch, version, pack_dir, main_exe, output, icon=None, extra=()):
+    """Run `vpk pack`, producing the installer and the update feed for one channel.
+
+    Each OS/architecture pair gets its own channel (e.g. osx-arm64), so all of them
+    can share one GitHub release and every install only sees its own builds.
+    """
+    vpk = shutil.which("vpk")
+    if not vpk:
+        raise SystemExit("vpk was not found; install it with `dotnet tool install -g vpk`, or package with --no-updater")
+    os_name = {"Darwin": "osx", "Linux": "linux", "Windows": "win"}[system]
+    channel = f"{os_name}-{arch}"
+    releases = output / "velopack"
+    releases.mkdir(parents=True, exist_ok=True)
+    command = [
+        vpk, "pack",
+        "--packId", PACK_ID, "--packVersion", version, "--packTitle", "gx",
+        "--packAuthors", "gx contributors",
+        "--packDir", pack_dir, "--mainExe", main_exe,
+        "--channel", channel, "--runtime", channel,
+        "--outputDir", releases,
+    ]
+    if icon:
+        command += ["--icon", icon]
+    notes = os.environ.get("GX_RELEASE_NOTES")
+    if notes:
+        command += ["--releaseNotes", notes]
+    started = time.time() - 1
+    run(*command, *extra)
+    # Earlier releases may sit here too (vpk uses them to build delta packages).
+    created = sorted(path for path in releases.iterdir()
+                     if path.is_file() and channel in path.name and path.stat().st_mtime >= started)
+    if not created:
+        raise SystemExit(f"vpk pack produced no files for channel {channel} in {releases}")
+    return channel, created
+
+
+def environment_flags(pairs):
+    """Optional signing flags, filled from the environment only when set."""
+    flags = []
+    for variable, flag in pairs:
+        value = os.environ.get(variable)
+        if value:
+            flags += [flag, value]
+    return flags
+
+
+def macos(binary, output, version, arch, *, strip_symbols, with_updater=True):
     app = output / "gx.app"
     if app.exists():
         shutil.rmtree(app)
     contents = app / "Contents"
-    copy(binary, contents / "MacOS/gx")
+    executable = contents / "MacOS/gx"
+    copy(binary, executable)
+    if strip_symbols:
+        run("xcrun", "strip", "-x", executable)
     resources = contents / "Resources"
     resources.mkdir(parents=True)
+    icon = resources / "gx.icns"
     with tempfile.TemporaryDirectory(suffix=".iconset", dir=output) as temp:
         iconset = Path(temp)
         for size in [16, 32, 128, 256, 512]:
             for scale in [1, 2]:
                 suffix = "@2x" if scale == 2 else ""
                 run("sips", "-z", size * scale, size * scale, ROOT / "packaging/icon-1024.png", "--out", iconset / f"icon_{size}x{size}{suffix}.png")
-        run("iconutil", "-c", "icns", iconset, "-o", resources / "gx.icns")
+        run("iconutil", "-c", "icns", iconset, "-o", icon)
     info = {
         "CFBundleName": "gx", "CFBundleDisplayName": "gx",
         "CFBundleIdentifier": APP_ID, "CFBundleExecutable": "gx",
@@ -55,19 +108,50 @@ def macos(binary, output, version, arch):
         plistlib.dump(info, file)
     run("codesign", "--force", "--sign", "-", app)
     run("codesign", "--verify", "--deep", "--strict", app)
-    archive = output / f"gx-{version}-macos-{arch}.tar.gz"
-    with tarfile.open(archive, "w:gz") as file:
-        file.add(app, arcname="gx.app")
+    packages = []
+    if with_updater:
+        # vpk adds its updater to the bundle and signs it (and notarizes, when configured).
+        signing = environment_flags([
+            ("GX_MACOS_SIGN_APP_IDENTITY", "--signAppIdentity"),
+            ("GX_MACOS_SIGN_INSTALL_IDENTITY", "--signInstallIdentity"),
+            ("GX_MACOS_NOTARY_PROFILE", "--notaryProfile"),
+            ("GX_MACOS_KEYCHAIN", "--keychain"),
+        ])
+        channel, created = velopack("Darwin", arch, version, app, "gx", output, icon, signing)
+        packages += created
+        portable = next((path for path in created if path.name.endswith("Portable.zip")), None)
+        if portable is None:
+            raise SystemExit(f"vpk pack produced no portable zip for {channel}")
+        # The DMG carries the same self-updating app as the portable zip.
+        shutil.rmtree(app)
+        run("ditto", "-x", "-k", portable, output)
+        if not app.is_dir():
+            raise SystemExit(f"{portable.name} did not contain gx.app")
+    else:
+        archive = output / f"gx-{version}-macos-{arch}.tar.gz"
+        with tarfile.open(archive, "w:gz") as file:
+            file.add(app, arcname="gx.app")
+        packages.append(archive)
     dmg = output / f"gx-{version}-macos-{arch}.dmg"
     with tempfile.TemporaryDirectory(dir=output) as temp:
         stage = Path(temp)
         shutil.copytree(app, stage / "gx.app", symlinks=True)
         (stage / "Applications").symlink_to("/Applications")
         run("hdiutil", "create", "-ov", "-volname", "gx", "-srcfolder", stage, "-format", "UDZO", dmg)
-    return [archive, dmg]
+    packages.append(dmg)
+    return packages
 
 
-def linux(binary, output, version, arch):
+def linux(binary, output, version, arch, *, with_updater=True):
+    packages = []
+    if with_updater:
+        # The AppImage is the self-updating Linux build; the .deb and tarball are not.
+        with tempfile.TemporaryDirectory(dir=output) as temp:
+            stage = Path(temp)
+            copy(binary, stage / "gx")
+            _, created = velopack("Linux", arch, version, stage, "gx", output,
+                                  ROOT / "packaging/icon-1024.png", ["--categories", "Development"])
+            packages += created
     with tempfile.TemporaryDirectory(dir=output) as temp:
         stage = Path(temp)
         copy(binary, stage / "usr/bin/gx")
@@ -77,7 +161,7 @@ def linux(binary, output, version, arch):
         with tarfile.open(archive, "w:gz") as file:
             file.add(stage / "usr", arcname="usr")
         # Generate an installable Debian/Ubuntu package when the native tool is available.
-        packages = [archive]
+        packages.append(archive)
         if shutil.which("dpkg-deb"):
             deb_arch = {"x64": "amd64", "arm64": "arm64"}[arch]
             control = stage / "DEBIAN/control"
@@ -109,36 +193,47 @@ def linux(binary, output, version, arch):
         return packages
 
 
-def windows(binary, output, version, arch):
-    archive = output / f"gx-{version}-windows-{arch}.zip"
-    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as file:
-        file.write(binary, "gx/gx.exe")
-        file.write(ROOT / "docs/platforms.md", "gx/platforms.md")
-    roots = [Path(os.environ.get(key, default)) for key, default in [("ProgramFiles(x86)", r"C:\Program Files (x86)"), ("ProgramFiles", r"C:\Program Files")]]
-    compilers = sorted((path for root in roots for path in root.glob("Inno Setup */ISCC.exe")), reverse=True)
-    compiler = shutil.which("ISCC.exe") or (str(compilers[0]) if compilers else None)
-    if not compiler:
-        raise SystemExit(f"Portable ZIP created at {archive}; install Inno Setup 6 to also build the installer")
-    run(compiler, f"/DAppVersion={version}", f"/DAppArch={arch}", f"/DBinaryPath={binary}", f"/O{output}", ROOT / "packaging/windows.iss")
-    return [archive, output / f"gx-{version}-windows-{arch}-setup.exe"]
+def windows(binary, output, version, arch, *, with_updater=True):
+    if not with_updater:
+        archive = output / f"gx-{version}-windows-{arch}.zip"
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as file:
+            file.write(binary, "gx/gx.exe")
+            file.write(ROOT / "docs/platforms.md", "gx/platforms.md")
+        return [archive]
+    # Velopack's Setup.exe installs per user into %LocalAppData%\gx with Start menu
+    # and desktop shortcuts; its Portable.zip updates itself in place.
+    signing = environment_flags([
+        ("GX_WINDOWS_AZURE_SIGN_FILE", "--azureTrustedSignFile"),
+        ("GX_WINDOWS_SIGN_PARAMS", "--signParams"),
+    ])
+    with tempfile.TemporaryDirectory(dir=output) as temp:
+        stage = Path(temp)
+        copy(binary, stage / "gx.exe")
+        _, created = velopack("Windows", arch, version, stage, "gx.exe", output,
+                              extra=["--aumid", APP_ID, "--shortcuts", "StartMenuRoot", *signing])
+    return created
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-build", action="store_true", help="package the existing native executable")
     parser.add_argument("--profile", choices=["release", "debug"], default="release")
+    parser.add_argument("--no-updater", action="store_true", help="skip Velopack (vpk) and build plain archives only")
     args = parser.parse_args()
+    system = platform.system()
+    with_updater = not args.no_updater
     if not args.skip_build:
         command = ["cargo", "build", "--locked"]
         if args.profile == "release":
             command.append("--release")
+            if system == "Darwin":
+                command.extend(["--config", 'profile.release.lto="fat"'])
         run(*command)
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version=1", "--locked"], cwd=ROOT))
     package = next(package for package in metadata["packages"] if package["name"] == "gx")
     target = Path(metadata["target_directory"])
     output = target / "packages"
     output.mkdir(parents=True, exist_ok=True)
-    system = platform.system()
     binary = target / args.profile / ("gx.exe" if system == "Windows" else "gx")
     if not binary.is_file():
         raise SystemExit(f"Missing native binary: {binary}")
@@ -149,7 +244,8 @@ def main():
     build = {"Darwin": macos, "Linux": linux, "Windows": windows}.get(system)
     if not build:
         raise SystemExit(f"Unsupported operating system: {system}")
-    packages = build(binary, output, package["version"], arch)
+    options = {"strip_symbols": args.profile == "release"} if system == "Darwin" else {}
+    packages = build(binary, output, package["version"], arch, with_updater=with_updater, **options)
     checksums = output / f"SHA256SUMS-{system.lower()}-{arch}.txt"
     checksums.write_text("".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in packages), encoding="utf-8")
     print("\n".join(str(path) for path in [*packages, checksums]))

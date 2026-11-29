@@ -139,7 +139,12 @@ mod unix {
         if let Ok(s) = UnixStream::connect(&path) {
             return Ok(s);
         }
-        let exe = std::env::current_exe()?;
+        // Inside an AppImage, current_exe is in a temporary mount that goes away
+        // when gx quits; start the host from the AppImage file itself instead.
+        let exe = match std::env::var_os("APPIMAGE") {
+            Some(appimage) if cfg!(target_os = "linux") => std::path::PathBuf::from(appimage),
+            _ => std::env::current_exe()?,
+        };
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("--pty-host")
             .stdin(std::process::Stdio::null())
