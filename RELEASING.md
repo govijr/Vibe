@@ -20,47 +20,78 @@ Development builds (`cargo run`), the `.deb` and the tarballs are not Velopack
 installs, so they never check for updates. Copies of 0.1.0 predate the updater
 and must be reinstalled once.
 
-## Building a release
+## Publishing a release
 
-Increment the Cargo package version and tag `v<version>`. On each OS:
+1. Bump `version` in `Cargo.toml`, commit, and push to `master`.
+2. Tag that commit `v<version>` and push the tag:
+
+   ```sh
+   git tag v0.2.0 && git push origin v0.2.0
+   ```
+
+The **Desktop builds** workflow then:
+
+- checks the tag matches the Cargo version;
+- on macOS, imports the Developer ID certificate into a temporary keychain,
+  signs and notarizes the app through `vpk pack`, then signs, notarizes and
+  staples the DMG and checks it with Gatekeeper (`spctl`);
+- downloads the previous release per channel so `vpk` can build delta updates;
+- in the `release` job, runs `vpk upload github --merge --publish` for every
+  channel into one **published** release, then attaches the DMGs, `.deb`,
+  tarballs and checksums.
+
+Every desktop job must pass for the release job to run.
+
+To check signing and notarization without publishing, open **Actions >
+Desktop builds > Run workflow** and tick **sign**. The signed DMG appears in that
+run's `gx-macos-*` artifacts.
+
+## macOS signing secrets
+
+Set these repository secrets (Settings > Secrets and variables > Actions, or
+`gh secret set NAME`). Never commit them or paste them into chat.
+
+| Secret | What it is |
+|---|---|
+| `MACOS_CERTIFICATE_P12` | The **Developer ID Application** certificate and its private key, exported from Keychain Access as `.p12`, base64-encoded |
+| `MACOS_CERTIFICATE_PASSWORD` | The password chosen when exporting that `.p12` |
+| `MACOS_SIGN_IDENTITY` | The identity name, e.g. `Developer ID Application: <Name> (<TEAMID>)` (`security find-identity -v -p codesigning` lists it) |
+| `APPLE_API_KEY_P8` | Contents of an App Store Connect API key file (`AuthKey_<id>.p8`) |
+| `APPLE_API_KEY_ID` | That key's ID |
+| `APPLE_API_ISSUER_ID` | The issuer ID shown above the keys list |
+
+Export the certificate: Keychain Access > login > My Certificates > right-click
+**Developer ID Application: ...** > Export, as `.p12` with a password. Then:
 
 ```sh
-python3 packaging/package.py
+base64 -i Certificates.p12 | gh secret set MACOS_CERTIFICATE_P12
+gh secret set APPLE_API_KEY_P8 < AuthKey_XXXXXXXXXX.p8
 ```
 
-Velopack's output lands in `target/packages/velopack`. To get small delta
-updates, first download the previous release into that folder:
+Create the API key in App Store Connect > Users and Access > Integrations >
+App Store Connect API > Team Keys, with the **Developer** role. Apple lets you
+download the `.p8` only once. Delete the local `.p12` and `.p8` copies after
+storing them.
 
-```sh
-vpk download github --repoUrl https://github.com/govijr/agent-phone-v2 --channel <channel> -o target/packages/velopack
-```
+The `.pkg` installer is skipped: it needs a separate **Developer ID Installer**
+certificate. Set `GX_MACOS_SIGN_INSTALL_IDENTITY` to build it.
 
-Then upload each channel to the same release:
+## Local packaging
 
-```sh
-vpk upload github --repoUrl https://github.com/govijr/agent-phone-v2 --token <token> --channel <channel> -o target/packages/velopack --tag v<version> --releaseName "gx <version>" --merge --publish
-```
+`python3 packaging/package.py` builds the packages for the current OS into
+`target/packages` (Velopack's output in `target/packages/velopack`). It passes
+these to `vpk pack` and the DMG step when they are set:
 
-Also attach the DMGs, `.deb`, tarballs and checksum files to that release.
-
-## Signing
-
-`package.py` passes these to `vpk pack` when they are set:
-
-- macOS: `GX_MACOS_SIGN_APP_IDENTITY` (Developer ID Application),
-  `GX_MACOS_SIGN_INSTALL_IDENTITY` (Developer ID Installer),
-  `GX_MACOS_NOTARY_PROFILE` (a `xcrun notarytool store-credentials` profile),
-  `GX_MACOS_KEYCHAIN`.
+- macOS: `GX_MACOS_SIGN_APP_IDENTITY`, `GX_MACOS_NOTARY_PROFILE` (made with
+  `xcrun notarytool store-credentials gx-notary ...`; names need 3+ characters),
+  `GX_MACOS_KEYCHAIN`, `GX_MACOS_SIGN_INSTALL_IDENTITY`.
 - Windows: `GX_WINDOWS_AZURE_SIGN_FILE` (Azure Trusted Signing metadata JSON)
   or `GX_WINDOWS_SIGN_PARAMS` (signtool arguments).
-
-Without them, macOS builds are ad hoc signed and Windows builds are unsigned, so
-Gatekeeper and SmartScreen will warn. Keep certificates, notary credentials and
-the GitHub token in protected GitHub Actions secrets, never in the repository.
+- `GX_PREVIOUS_RELEASES_REPO`: a GitHub repository URL to download the previous
+  release from, for delta updates.
 
 ## Not done yet
 
-The desktop workflow builds and uploads Actions artifacts only. Still to add:
-a tag-triggered release job (download previous release, sign and notarize,
-`vpk upload github`, sign and notarize the DMG), and Developer ID / Windows
-signing credentials.
+Windows builds are not Authenticode signed, so SmartScreen warns on first
+install. Add Azure Trusted Signing (`GX_WINDOWS_AZURE_SIGN_FILE`) to the
+Windows job when an account exists.

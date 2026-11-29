@@ -266,13 +266,29 @@ impl Gx {
             self.run.failed = None;
             self.run.menu = false;
             self.reload_run_config();
-        } else if self.run.scanned.is_none_or(|t| t.elapsed() >= RESCAN) {
+        } else if self.window_active && self.run.scanned.is_none_or(|t| t.elapsed() >= RESCAN) {
             // Pick up a project added since (say a new Vite app in site/).
             self.reload_run_config();
         }
         let names: Vec<String> = self.run.live.keys().cloned().collect();
         for name in names {
             self.tick_target(&name);
+        }
+    }
+
+    /// How soon `tick_run` has something to do: probing a starting server
+    /// for its page, or looking for new projects while the window is in front.
+    pub fn run_next_poll(&self) -> Duration {
+        if self.remote_host.is_some() {
+            return Duration::MAX;
+        }
+        if !self.run.live.is_empty() {
+            return Duration::from_millis(400);
+        }
+        match (self.window_active, self.run.scanned) {
+            (true, Some(t)) => RESCAN.saturating_sub(t.elapsed()),
+            (true, None) => Duration::ZERO,
+            _ => Duration::MAX,
         }
     }
 

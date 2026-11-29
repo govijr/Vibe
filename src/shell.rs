@@ -45,6 +45,8 @@ pub enum ShellEvent {
     ToggleSwitcher,
     /// ⌃Tab / ⌃⇧Tab: step through the open workspaces.
     CycleWorkspace { back: bool },
+    /// The workspace cards, with the current one picked (the button).
+    OpenCards,
     OpenProject(PathBuf),
     SelectMachine(crate::remote::Host),
     OpenRemoteFolder(crate::remote::Host, PathBuf),
@@ -53,6 +55,8 @@ pub enum ShellEvent {
     /// Fill the window with this pane, or put the layout back.
     ToggleZoom,
     ClosePane,
+    /// A new chat in a new worktree that branches from this pane's branch.
+    NewWorktreeChat,
 }
 
 impl EventEmitter<ShellEvent> for Gx {}
@@ -71,6 +75,8 @@ struct View {
     machine: Option<crate::remote::Host>,
     gx: Entity<Gx>,
     _subs: Vec<Subscription>,
+    /// What it last looked like on screen, for its ⌃Tab card.
+    snapshot: Option<std::sync::Arc<gpui::RenderImage>>,
 }
 
 /// A worktree of a project: a checkout of its own, on its own `gx/…` branch.
@@ -260,6 +266,14 @@ pub struct Shell {
     last_saved: String,
     _saver: Vec<Subscription>,
     _save_loop: Option<Task<()>>,
+    /// Picks up pinches and refreshes the panes' snapshots.
+    _watch_loop: Option<Task<()>>,
+    /// Whether the last frame had the switcher or cards over the panes (so
+    /// a snapshot now would show them).
+    overlay_drawn: bool,
+    last_snapshot: Option<std::time::Instant>,
+    /// Replaced snapshots, freed on the next draw.
+    retired: Vec<std::sync::Arc<gpui::RenderImage>>,
 }
 
 const MAX_PROJECTS: usize = 12;
@@ -302,6 +316,10 @@ impl Shell {
             last_saved: String::new(),
             _saver: Vec::new(),
             _save_loop: None,
+            _watch_loop: None,
+            overlay_drawn: false,
+            last_snapshot: None,
+            retired: Vec::new(),
         };
         // GX_FRESH=1 starts without the saved workspaces (and doesn't overwrite them).
         let fresh = std::env::var_os("GX_FRESH").is_some();
@@ -332,6 +350,15 @@ impl Shell {
         if restore && !fresh {
             shell.start_saving(cx);
         }
+        crate::snapshot::watch_pinches();
+        // Woken by a pinch; otherwise once a second for the pane snapshots.
+        let pinches = crate::snapshot::pinch_signal();
+        shell._watch_loop = Some(cx.spawn_in(window, async move |this, cx| loop {
+            let _ = gpui::FutureExt::with_timeout(pinches.recv(), std::time::Duration::from_secs(1), cx.background_executor()).await;
+            if this.update_in(cx, |this, window, cx| this.watch(window, cx)).is_err() {
+                break;
+            }
+        }));
         // Test hooks, like Gx's: GX_SHOW=switcher opens the switcher;
         // GX_SPLIT=row|column opens a second pane.
         if std::env::var("GX_SHOW").as_deref() == Ok("switcher") {
@@ -414,12 +441,22 @@ impl Shell {
                         this.activate_remote(host.clone(), path.clone(), window, cx);
                     }
                     ShellEvent::CycleWorkspace { back } => this.cycle(*back, window, cx),
+                    ShellEvent::OpenCards => {
+                        this.set_focus(id, window, cx);
+                        this.open_cards(window, cx);
+                    }
                     ShellEvent::Split(axis) => this.split(id, *axis, window, cx),
                     ShellEvent::ToggleZoom => {
                         this.set_focus(id, window, cx);
                         this.zoomed = !this.zoomed;
                     }
                     ShellEvent::ClosePane => this.close_pane(id, window, cx),
+                    ShellEvent::NewWorktreeChat => {
+                        this.set_focus(id, window, cx);
+                        if let Some(from) = this.view(id).filter(|v| v.machine.is_none()).map(|v| v.path.clone()) {
+                            this.new_task(project_of(&from), Some(from), None, window, cx);
+                        }
+                    }
                 }
                 cx.notify();
             }),
@@ -430,7 +467,7 @@ impl Shell {
                 }
             }),
         ];
-        self.views.push(View { id, path, machine, gx, _subs: subs });
+        self.views.push(View { id, path, machine, gx, _subs: subs, snapshot: None });
         id
     }
 
@@ -449,6 +486,8 @@ impl Shell {
 
     /// Show view `id` in the focused pane (or focus the pane showing it).
     fn show(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        // The pane's last look, for its card, before it's swapped out.
+        self.snap_panes(window, cx);
         if !self.layout.contains(id) {
             let old = self.focused;
             self.layout.replace(old, id);
@@ -638,14 +677,16 @@ impl Shell {
             let why = (busy && !want_copy).then(|| {
                 format!("Another chat is working in {}, so this one is in its own worktree. Apply it when it's done.", folder_name(&project))
             });
-            self.new_task(project, why, window, cx);
+            self.new_task(project, None, why, window, cx);
         } else {
             self.new_workspace(project, window, cx);
         }
     }
 
-    /// A chat in a new worktree of `project`. `why` is shown in it.
-    fn new_task(&mut self, project: PathBuf, why: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// A chat in a new worktree of `project`, branching from the branch
+    /// `from` (a checkout of it) is on, or the project's own. `why` is shown
+    /// in the new chat.
+    fn new_task(&mut self, project: PathBuf, from: Option<PathBuf>, why: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.working.is_some() {
             return;
         }
@@ -653,7 +694,7 @@ impl Shell {
         self.error = None;
         self.notice = None;
         cx.notify();
-        let task = cx.background_executor().spawn(async move { create_worktree(&project) });
+        let task = cx.background_executor().spawn(async move { create_worktree(&project, from.as_deref().unwrap_or(&project)) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
@@ -669,7 +710,19 @@ impl Shell {
                             });
                         }
                     }
-                    Err(e) => this.error = Some(e),
+                    Err(e) => {
+                        // Started from a pane, the switcher isn't open to show it.
+                        if !this.switcher {
+                            if let Some(v) = this.view(this.focused) {
+                                let msg = format!("Couldn't create a worktree: {e}");
+                                v.gx.update(cx, |g, cx| {
+                                    g.flash = Some(msg);
+                                    cx.notify();
+                                });
+                            }
+                        }
+                        this.error = Some(e);
+                    }
                 }
                 cx.notify();
             })
@@ -980,6 +1033,8 @@ impl Shell {
                 *i = if back { (*i + n - 1) % n } else { (*i + 1) % n };
             }
             None => {
+                // What's on screen now (the cards aren't drawn yet).
+                self.snap_panes(window, cx);
                 let mut order: Vec<u64> = vec![self.focused];
                 for id in self.recent.iter().chain(self.views.iter().map(|v| &v.id)) {
                     if !order.contains(id) && self.view(*id).is_some() {
@@ -993,6 +1048,74 @@ impl Shell {
             }
         }
         cx.notify();
+    }
+
+    /// The cards with the current workspace picked (a pinch, the button).
+    pub(crate) fn open_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cycler.is_some() {
+            return;
+        }
+        self.cycle(false, window, cx);
+        if let Some((_, i)) = self.cycler.as_mut() {
+            *i = 0;
+        }
+    }
+
+    /// Every few frames: a pinch on this window, and fresh snapshots now and then.
+    fn watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pinch) = crate::snapshot::window_number(window).and_then(crate::snapshot::take_pinch) {
+            match pinch {
+                crate::snapshot::Pinch::In => self.open_cards(window, cx),
+                crate::snapshot::Pinch::Out if self.cycler.is_some() => self.cancel_cycler(window, cx),
+                crate::snapshot::Pinch::Out => {}
+            }
+        }
+        let due = self.last_snapshot.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
+        if due && window.is_window_active() {
+            self.snap_panes(window, cx);
+        }
+    }
+
+    /// The panes on screen and where, as drawn.
+    fn pane_rects(&self, window: &Window) -> Vec<(u64, Rect)> {
+        let vp = window.viewport_size();
+        let area = Rect { x: 0., y: 0., w: f32::from(vp.width), h: f32::from(vp.height) };
+        let mut panes = Vec::new();
+        if self.zoomed && self.layout.contains(self.focused) {
+            panes.push((self.focused, area));
+        } else {
+            self.layout.layout(area, &mut Vec::new(), &mut panes, &mut Vec::new());
+        }
+        panes
+    }
+
+    /// Photograph each pane on screen for its card (skipped while the
+    /// switcher or cards cover them). Shrinking happens off the UI thread.
+    fn snap_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_drawn || self.switcher || self.cycler.is_some() {
+            return;
+        }
+        self.last_snapshot = Some(std::time::Instant::now());
+        for (id, r) in self.pane_rects(window) {
+            let Some((w, h, bgra)) = crate::snapshot::capture(window, (r.x, r.y, r.w, r.h)) else { continue };
+            let max_w = (CARD_W * 2.) as u32;
+            cx.spawn(async move |this, cx| {
+                let thumb = cx.background_executor().spawn(async move { crate::snapshot::thumbnail(w, h, bgra, max_w) }).await;
+                let Some(thumb) = thumb else { return };
+                let _ = this.update(cx, |this, cx| {
+                    let image = std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(thumb)]));
+                    if let Some(v) = this.views.iter_mut().find(|v| v.id == id) {
+                        if let Some(old) = v.snapshot.replace(image) {
+                            this.retired.push(old);
+                        }
+                    }
+                    if this.cycler.is_some() {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     /// Switch to the picked card.
@@ -1079,7 +1202,16 @@ impl Shell {
             .border_1()
             .border_color(rgba(0x00000014))
             .shadow_md()
-            .child(card_preview(g));
+            .child(match &v.snapshot {
+                // How it last looked; else a sketch of its conversation.
+                Some(shot) => gpui::img(gpui::ImageSource::Render(shot.clone()))
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Cover)
+                    .into_any_element(),
+                None => card_preview(g),
+            });
         if g.busy() {
             thumb = thumb.child(div().absolute().top(px(7.)).right(px(7.)).size(px(7.)).rounded_full().bg(rgb(ACCENT)));
         }
@@ -1577,6 +1709,10 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for old in self.retired.drain(..) {
+            let _ = window.drop_image(old);
+        }
+        self.overlay_drawn = self.switcher || self.cycler.is_some();
         let vp = window.viewport_size();
         let area = Rect { x: 0., y: 0., w: f32::from(vp.width), h: f32::from(vp.height) };
         let mut panes = Vec::new();
@@ -1594,6 +1730,7 @@ impl Render for Shell {
             let (zoomed, multi) = (self.zoomed, self.shown_ids().len() > 1);
             v.gx.update(cx, |gx, _| {
                 gx.shown = true;
+                crate::wake::poke();
                 gx.pane = gpui::Bounds::new(gpui::point(gpx(r.x), gpx(r.y)), gpui::size(gpx(r.w), gpx(r.h)));
                 gx.pane_focused = focused || count == 1;
                 gx.pane_multi = multi;
@@ -1843,21 +1980,24 @@ fn worktrees_root() -> Option<PathBuf> {
     crate::platform::gx_dir().map(|h| h.join("worktrees"))
 }
 
-fn create_worktree(project: &Path) -> Result<PathBuf, String> {
+fn create_worktree(project: &Path, from: &Path) -> Result<PathBuf, String> {
     let root = worktrees_root().ok_or("No home folder")?;
-    create_worktree_at(project, &root)
+    create_worktree_at(project, from, &root)
 }
 
-fn create_worktree_at(project: &Path, root: &Path) -> Result<PathBuf, String> {
+/// A new worktree of `project` on a new `gx/…` branch that starts where the
+/// checkout `from` is (the project itself, or one of its worktrees).
+fn create_worktree_at(project: &Path, from: &Path, root: &Path) -> Result<PathBuf, String> {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let slug = format!("task-{}", base36(stamp % 36u64.pow(5)));
     let dir = root.join(format!("{}-{}", folder_name(project), base36(hash(&project.to_string_lossy()) % 36u64.pow(4)))).join(&slug);
     std::fs::create_dir_all(dir.parent().unwrap()).map_err(|e| format!("Couldn't create {}: {e}", root.display()))?;
-    git(project, &["rev-parse", "--verify", "HEAD"]).map_err(|_| "This project has no commits yet. Commit once, then tasks can branch from it.".to_string())?;
+    let start = git(from, &["rev-parse", "--verify", "HEAD"])
+        .map_err(|_| "This project has no commits yet. Commit once, then worktrees can branch from it.".to_string())?;
     let branch = format!("gx/{slug}");
-    git(project, &["worktree", "add", "-b", &branch, &dir.to_string_lossy()])?;
+    git(project, &["worktree", "add", "-b", &branch, &dir.to_string_lossy(), start.trim()])?;
     // Remember which branch the worktree came from: that's where Apply puts it.
-    if let Some(base) = current_branch(project) {
+    if let Some(base) = current_branch(from) {
         let _ = git(project, &["config", &format!("branch.{branch}.gxBase"), &base]);
     }
     // Files a fresh checkout lacks but the task needs to run: gx's Run
@@ -1975,8 +2115,8 @@ fn remove_worktree(project: &Path, wt: &Worktree) -> Result<String, String> {
 // ---------- helpers ----------
 
 /// Size of a workspace card's picture.
-const CARD_W: f32 = 184.;
-const CARD_H: f32 = 116.;
+const CARD_W: f32 = 232.;
+const CARD_H: f32 = 146.;
 
 /// A small picture of a workspace: its browser page when that's open,
 /// else the latest exchange of its conversation.
@@ -2149,7 +2289,7 @@ mod tests {
         sh(&project, &["add", "-A"]);
         sh(&project, &["commit", "-qm", "init"]);
 
-        let wt_path = create_worktree_at(&project, &base.join("worktrees"));
+        let wt_path = create_worktree_at(&project, &project, &base.join("worktrees"));
         let wt_path = wt_path.unwrap();
         assert!(wt_path.join(".gx/run.json").is_file(), "untracked run config is copied");
         assert_eq!(project_of(&wt_path), project);
@@ -2217,7 +2357,7 @@ mod tests {
         sh(&project, &["add", "-A"]);
         sh(&project, &["commit", "-qm", "init"]);
 
-        let path = create_worktree_at(&project, &base.join("worktrees")).unwrap();
+        let path = create_worktree_at(&project, &project, &base.join("worktrees")).unwrap();
         std::fs::write(path.join("a.txt"), "edited\n").unwrap();
         std::fs::write(path.join("new.txt"), "untracked\n").unwrap();
         sh(&path, &["add", "a.txt"]);

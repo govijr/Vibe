@@ -24,10 +24,12 @@ mod pty_host;
 mod shortcuts;
 mod run;
 mod session;
+mod snapshot;
 mod shell;
 mod theme;
 mod terminal;
 mod updates;
+mod wake;
 mod remote;
 mod docks;
 mod themes;
@@ -55,6 +57,7 @@ use acp::{Acp, Agent, AuthMethod, Incoming, AUTH_REQUIRED};
 use compose::{Attachment, Completion, Kind, Trigger};
 use editor::{Editor, EditorHost, PromptElement, Unit};
 use gpui::{linear_color_stop, linear_gradient};
+use gpui::FutureExt as _;
 use theme::{px, rgb, rgba, Appearance};
 
 actions!(
@@ -158,6 +161,21 @@ impl Turn {
     fn new(prompt: String, running: bool) -> Self {
         Self { prompt, attachments: Vec::new(), items: Vec::new(), running, expanded: Vec::new(), stopped: None }
     }
+
+    fn push_replayed_prompt(&mut self, content: &Value) {
+        if content["type"] == "image" {
+            compose::restore_prompt_images(&mut self.prompt, &mut self.attachments);
+            let mime_type = content["mimeType"].as_str().unwrap_or_default();
+            let data = content["data"].as_str().unwrap_or_default();
+            match Attachment::from_image_data(mime_type, data, self.attachments.len() + 1) {
+                Some(image) => self.attachments.push(image),
+                None => self.prompt.push_str("[Image unavailable]"),
+            }
+        } else if let Some(text) = content["text"].as_str() {
+            self.prompt.push_str(text);
+        }
+    }
+
     fn toggle(&mut self, key: usize) {
         if let Some(pos) = self.expanded.iter().position(|k| *k == key) {
             self.expanded.remove(pos);
@@ -404,6 +422,9 @@ struct Gx {
     scroll: ScrollHandle,
     focus: FocusHandle,
     _ticker: Task<()>,
+    /// The working dot's opacity, stepped by `tick`.
+    pulse: f32,
+    pulse_since: Instant,
 }
 
 impl Gx {
@@ -418,10 +439,17 @@ impl Gx {
         let saved = saved.unwrap_or_default();
         let focus = cx.focus_handle();
         window.focus(&focus);
-        let ticker = cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(16)).await;
-            if this.update(cx, |this, cx| this.tick(cx)).is_err() {
-                break;
+        // Tick fast only while something is happening; otherwise sleep until
+        // another thread pokes `wake` (agent, terminal or tool-call output).
+        let wake = wake::signal();
+        let ticker = cx.spawn(async move |this, cx| {
+            let mut delay = Duration::from_millis(16);
+            loop {
+                let _ = wake.recv().with_timeout(delay, cx.background_executor()).await;
+                match this.update(cx, |this, cx| this.tick(cx)) {
+                    Ok(next) => delay = next,
+                    Err(_) => break,
+                }
             }
         });
         let browser_mcp = remote_host.is_none().then(|| browser_mcp::Server::start().ok()).flatten();
@@ -544,10 +572,14 @@ impl Gx {
             scroll: ScrollHandle::new(),
             focus,
             _ticker: ticker,
+            pulse: 1.,
+            pulse_since: Instant::now(),
         };
         gx._subscriptions = vec![
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_active = window.is_window_active();
+                // Catch up on what the background skipped (git status, say).
+                wake::poke();
                 cx.notify();
             }),
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
@@ -1124,7 +1156,10 @@ impl Gx {
 
     // ---------- incoming messages ----------
 
-    fn tick(&mut self, cx: &mut Context<Self>) {
+    /// Polls everything that arrives from other threads and redraws if it
+    /// changed. Returns how long the ticker may sleep before the next tick
+    /// (`wake::poke` cuts it short).
+    fn tick(&mut self, cx: &mut Context<Self>) -> Duration {
         // WebKitGTK runs on GTK's main loop, which gpui doesn't turn.
         #[cfg(target_os = "linux")]
         while gtk::events_pending() {
@@ -1154,6 +1189,7 @@ impl Gx {
             }
         }
         // Reveal streamed text smoothly instead of in network-sized bursts.
+        let mut revealing = false;
         for turn in &mut self.turns {
             for item in &mut turn.items {
                 if let Item::Text { text, shown, .. } = item {
@@ -1166,6 +1202,7 @@ impl Gx {
                         }
                         *shown = next;
                         changed = true;
+                        revealing = true;
                     }
                 }
             }
@@ -1202,14 +1239,49 @@ impl Gx {
             }
         }
         let mut redraw = changed | self.browser.drain() | self.browser.service() | self.ext_panels.drain();
-        let blink = (self.caret_since.elapsed().as_millis() / 530) % 2 == 0;
-        if blink != self.caret_on {
-            self.caret_on = blink;
+        let now = Instant::now();
+        let visible = self.window_active && self.shown;
+        // Sleep until the next thing due here; anything from another thread
+        // (agent, terminal, tool calls, window activation) pokes `wake` sooner.
+        let mut next = self.workbench_next_poll().min(self.run_next_poll());
+        // Safety net for the few things still polled (extension panels, a
+        // dialog's answer): a second in front, rarely in the background.
+        next = next.min(if visible { Duration::from_secs(1) } else { Duration::from_secs(30) });
+        // The caret blinks only where someone is typing: in front, and for a
+        // while after the last key, then it rests on (as editors on battery do).
+        let since = self.caret_since.elapsed().as_millis();
+        let blink = visible && since < CARET_BLINK_FOR;
+        let caret = !blink || (since / 530) % 2 == 0;
+        if blink {
+            next = next.min(Duration::from_millis((530 - since % 530) as u64 + 1));
+        }
+        if caret != self.caret_on {
+            self.caret_on = caret;
             redraw = true;
         }
-        if self.copied.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_millis(1500)) {
-            self.copied = None;
+        // The working dot blinks with the same slow beat: two redraws a second.
+        let pulse = if visible && self.busy() {
+            let ms = self.pulse_since.elapsed().as_millis();
+            next = next.min(Duration::from_millis((700 - ms % 700) as u64 + 1));
+            if (ms / 700) % 2 == 0 { 1. } else { 0.3 }
+        } else {
+            1.
+        };
+        if pulse != self.pulse {
+            self.pulse = pulse;
             redraw = true;
+        }
+        if let Some((_, at)) = &self.copied {
+            let left = Duration::from_millis(1500).saturating_sub(at.elapsed());
+            if left.is_zero() {
+                self.copied = None;
+                redraw = true;
+            } else {
+                next = next.min(left);
+            }
+        }
+        if let Some(due) = self.code_search.due {
+            next = next.min(due.saturating_duration_since(now));
         }
         if changed && self.follow && self.active + 1 == self.turns.len() {
             self.scroll.scroll_to_bottom();
@@ -1217,6 +1289,14 @@ impl Gx {
         if redraw {
             cx.notify();
         }
+        // Frame rate only while something is actually moving.
+        if revealing || self.browser.busy() || self.terminal_hot() {
+            next = Duration::from_millis(16);
+        } else if self.browser.open && visible {
+            // The page's cursor and tab events are sampled, not pushed.
+            next = next.min(Duration::from_millis(50));
+        }
+        next.max(Duration::from_millis(8))
     }
 
     fn handle(&mut self, v: Value) {
@@ -1335,6 +1415,8 @@ impl Gx {
                 self.replaying = false;
                 for t in &mut self.turns {
                     t.running = false;
+                    // A data URL in replay text can span several chunks.
+                    compose::restore_prompt_images(&mut t.prompt, &mut t.attachments);
                 }
                 self.save_transcript();
                 self.active = self.turns.len().saturating_sub(1);
@@ -1505,19 +1587,16 @@ impl Gx {
                 }
                 let same = msg_id.is_some() && msg_id == self.last_user_msg;
                 let continues = same || (msg_id.is_none() && self.turns.last().is_some_and(|t| t.items.is_empty()));
-                if continues {
-                    if let Some(t) = self.turns.last_mut() {
-                        t.prompt.push_str(text);
-                    }
-                } else {
-                    self.turns.push(Turn::new(text.to_string(), false));
+                if !continues {
+                    self.turns.push(Turn::new(String::new(), false));
                 }
+                self.current_turn().push_replayed_prompt(&u["content"]);
                 self.last_user_msg = msg_id;
             }
             // Start-up chatter (config warnings) before anything was asked, and
             // the rest of that message: left out.
             "agent_message_chunk" if self.muted_msg.is_some() && self.muted_msg == msg_id => {}
-            "agent_message_chunk" if self.agent.is_startup_noise(text) && self.turns.iter().all(|t| t.prompt.trim().is_empty()) => {
+            "agent_message_chunk" if self.agent.is_startup_noise(text) && self.turns.iter().all(|t| t.prompt.trim().is_empty() && t.attachments.is_empty()) => {
                 self.muted_msg = msg_id.clone();
             }
             "agent_message_chunk" if self.agent.is_notice(text) => {
@@ -2087,7 +2166,7 @@ impl Gx {
 
     /// Save the conversation so later chats can `@` mention it.
     fn save_transcript(&self) {
-        if self.turns.iter().all(|t| t.prompt.is_empty() && t.items.is_empty()) {
+        if self.turns.iter().all(|t| t.prompt.is_empty() && t.attachments.is_empty() && t.items.is_empty()) {
             return;
         }
         let Some(path) = self.transcript_path() else { return };
@@ -2136,24 +2215,28 @@ impl Gx {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else { return };
-        let mut added = false;
-        for entry in item.entries() {
-            if let gpui::ClipboardEntry::Image(image) = entry {
+        let item = cx.read_from_clipboard();
+        let images: Vec<_> = item.iter().flat_map(|item| item.entries()).filter_map(|entry| {
+            match entry {
+                gpui::ClipboardEntry::Image(image) => Some(image.clone()),
+                _ => None,
+            }
+        }).collect();
+        #[cfg(target_os = "macos")]
+        let images = if images.is_empty() { compose::mac_pasteboard::images() } else { images };
+        if !images.is_empty() {
+            for image in images {
                 let n = self.attachments.len() + 1;
                 let ext = image.format.mime_type().rsplit(['/', '\\']).next().unwrap_or("png").replace("svg+xml", "svg");
                 self.attachments.push(Attachment::Image {
                     name: format!("Pasted image {n}.{ext}"),
-                    image: std::sync::Arc::new(image.clone()),
+                    image: std::sync::Arc::new(image),
                 });
-                added = true;
             }
-        }
-        if added {
             self.focus_last_turn();
             return;
         }
-        let Some(text) = item.text() else { return };
+        let Some(text) = item.and_then(|item| item.text()) else { return };
         match compose::paths_in_text(&text) {
             Some(paths) => self.add_attachments(&paths),
             None => self.editor.insert(&text.replace("\r\n", "\n")),
@@ -2715,7 +2798,7 @@ impl Gx {
                     .line_height(relative(1.4))
                     .text_color(rgb(INK))
                     .child(turn.prompt.clone()),
-                (!turn.prompt.is_empty()).then_some(edit),
+                (!turn.prompt.is_empty() || !turn.attachments.is_empty()).then_some(edit),
             )),
         );
         if !turn.attachments.is_empty() {
@@ -2792,7 +2875,7 @@ impl Gx {
                 }));
             let mut line = div().flex().items_center().gap_3();
             if !waiting {
-                line = line.child(working_dot());
+                line = line.child(working_dot(self.pulse));
             }
             col = col.child(row(line.child(stop), None));
         }
@@ -3026,7 +3109,7 @@ impl Gx {
         if !reply.is_empty() {
             bar = bar.child(self.copy_button(format!("turn-{t}"), reply.join("\n\n"), cx));
         }
-        if !turn.prompt.is_empty() && matches!(self.status, Status::Ready) {
+        if (!turn.prompt.is_empty() || !turn.attachments.is_empty()) && matches!(self.status, Status::Ready) {
             bar = bar.child(
                 div()
                     .id(ElementId::NamedInteger("retry-turn".into(), t as u64))
@@ -4072,7 +4155,9 @@ impl Gx {
                 shell::ShellEvent::ClosePane => this.close_chat(id),
                 shell::ShellEvent::ToggleSwitcher => cx.emit(shell::ShellEvent::ToggleSwitcher),
                 shell::ShellEvent::CycleWorkspace { back } => cx.emit(shell::ShellEvent::CycleWorkspace { back: *back }),
+                shell::ShellEvent::OpenCards => cx.emit(shell::ShellEvent::OpenCards),
                 shell::ShellEvent::OpenRemoteFolder(host, path) => cx.emit(shell::ShellEvent::OpenRemoteFolder(host.clone(), path.clone())),
+                shell::ShellEvent::NewWorktreeChat => cx.emit(shell::ShellEvent::NewWorktreeChat),
                 _ => {}
             }
             cx.notify();
@@ -4133,6 +4218,10 @@ impl Gx {
                     new(this);
                 }
                 cx.notify();
+            })))
+            // The workspace cards (also ⌃Tab, or a pinch on the trackpad).
+            .child(self.topbar_icon("workspace-cards", "icons/workspaces.svg", false, false).on_click(cx.listener(|_, _, _, cx| {
+                cx.emit(shell::ShellEvent::OpenCards);
             })))
             .into_any_element()
     }
@@ -4359,6 +4448,7 @@ impl Render for Gx {
                     g.update(cx, |g, _| {
                         g.pane = bounds;
                         g.shown = true;
+                        wake::poke();
                         g.zoom = z;
                         g.appearance = self.appearance;
                     });
@@ -4638,14 +4728,14 @@ const LIGHTS_Y: f32 = 19.;
 /// How long every open, switch and reveal takes.
 const SWING_MS: u64 = 340;
 
-fn working_dot() -> impl IntoElement {
-    div()
-        .size(px(6.))
-        .rounded_full()
-        .bg(rgb(ACCENT))
-        .with_animation("working", Animation::new(Duration::from_millis(1400)).repeat(), |el, d| {
-            el.opacity(0.25 + 0.75 * (1. - (2. * d - 1.).abs()))
-        })
+/// How long after the last key the caret keeps blinking, in ms.
+const CARET_BLINK_FOR: u128 = 10_000;
+
+/// The working dot at `opacity`. `Gx::tick` blinks it twice a second: a
+/// repeating gpui animation would redraw the whole window every display
+/// frame for as long as the agent works.
+fn working_dot(opacity: f32) -> impl IntoElement {
+    div().size(px(6.)).rounded_full().bg(rgb(ACCENT)).opacity(opacity)
 }
 
 fn menu_panel() -> gpui::Div {
@@ -5089,7 +5179,8 @@ const SPLIT_RIGHT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox
 const SPLIT_DOWN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M3 12h18"/></svg>"#;
 const MAXIMIZE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4l-7 7"/><path d="M10 20H4v-6"/><path d="M4 20l7-7"/></svg>"#;
 const RESTORE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M19 11h-6V5"/><path d="M13 11l7-7"/><path d="M5 13h6v6"/><path d="M11 13l-7 7"/></svg>"#;
-const CLOSE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12"/><path d="M18 6L6 18"/></svg>"#;
+const WORKSPACES_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="8" height="6" rx="1.5"/><rect x="13" y="5" width="8" height="6" rx="1.5"/><rect x="3" y="13" width="8" height="6" rx="1.5"/><rect x="13" y="13" width="8" height="6" rx="1.5"/></svg>"#;
+const CLOSE_SVG: &str =r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12"/><path d="M18 6L6 18"/></svg>"#;
 
 const BACK_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>"#;
 const RELOAD_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5v4h-4"/></svg>"#;
@@ -5118,6 +5209,7 @@ impl AssetSource for Assets {
             "icons/maximize.svg" => Some(Cow::Borrowed(MAXIMIZE_SVG.as_bytes())),
             "icons/restore.svg" => Some(Cow::Borrowed(RESTORE_SVG.as_bytes())),
             "icons/close.svg" => Some(Cow::Borrowed(CLOSE_SVG.as_bytes())),
+            "icons/workspaces.svg" => Some(Cow::Borrowed(WORKSPACES_SVG.as_bytes())),
             "icons/back.svg" => Some(Cow::Borrowed(BACK_SVG.as_bytes())),
             "icons/reload.svg" => Some(Cow::Borrowed(RELOAD_SVG.as_bytes())),
             "icons/globe.svg" => Some(Cow::Borrowed(GLOBE_SVG.as_bytes())),
@@ -5230,6 +5322,50 @@ pub fn open_main_window(workspace: PathBuf, restore: bool, cx: &mut App) {
             |window, cx| cx.new(|cx| shell::Shell::new(workspace.clone(), restore, window, cx)),
         )
         .unwrap();
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn replay_restores_two_images_from_chunked_prompt_text() {
+        let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([100, 50, 25, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = compose::base64(png.get_ref());
+        let mut turn = Turn::new(String::new(), false);
+        for text in [
+            "Compare this screenshot[@ima".to_owned(),
+            format!("ge](data:image/png;base64,{data}) with this one[@image](data:image/png;base64,"),
+            format!("{data})."),
+        ] {
+            turn.push_replayed_prompt(&json!({"type": "text", "text": text}));
+        }
+        compose::restore_prompt_images(&mut turn.prompt, &mut turn.attachments);
+
+        assert_eq!(turn.prompt, "Compare this screenshot with this one.");
+        assert_eq!(turn.attachments.len(), 2);
+        for (i, attachment) in turn.attachments.iter().enumerate() {
+            assert_eq!(attachment.name(), format!("Image {}", i + 1));
+            let Attachment::Image { image, .. } = attachment else { panic!("expected image attachment") };
+            assert_eq!(image::load_from_memory(&image.bytes).unwrap().to_rgba8(), pixels);
+        }
+    }
+
+    #[test]
+    fn replay_restores_structured_image_and_hides_invalid_image_data() {
+        let mut turn = Turn::new(String::new(), false);
+        let image = json!({"type": "image", "mimeType": "image/png", "data": "aW1hZ2U="});
+        turn.push_replayed_prompt(&image);
+        assert!(turn.prompt.is_empty());
+        assert_eq!(turn.attachments[0].content_block(std::path::Path::new(".")), image);
+
+        turn.push_replayed_prompt(&json!({"type": "text", "text": "[@image](https://example.com/image.png) [@image](data:image/png;base64,invalid)"}));
+        compose::restore_prompt_images(&mut turn.prompt, &mut turn.attachments);
+        assert_eq!(turn.prompt, "[@image](https://example.com/image.png) [Image unavailable]");
+        assert_eq!(turn.attachments.len(), 1);
+    }
 }
 
 #[cfg(test)]

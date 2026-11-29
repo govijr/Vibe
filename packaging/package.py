@@ -57,6 +57,14 @@ def velopack(system, arch, version, pack_dir, main_exe, output, icon=None, extra
     notes = os.environ.get("GX_RELEASE_NOTES")
     if notes:
         command += ["--releaseNotes", notes]
+    previous = os.environ.get("GX_PREVIOUS_RELEASES_REPO")
+    if previous:
+        # The latest published release lets vpk build a small delta update from it.
+        download = [vpk, "download", "github", "--repoUrl", previous, "--channel", channel, "--outputDir", releases]
+        if os.environ.get("GITHUB_TOKEN"):
+            download += ["--token", os.environ["GITHUB_TOKEN"]]
+        if subprocess.run([str(arg) for arg in download], cwd=ROOT).returncode != 0:
+            print(f"No earlier {channel} release was downloaded; packing a full update only")
     started = time.time() - 1
     run(*command, *extra)
     # Earlier releases may sit here too (vpk uses them to build delta packages).
@@ -117,6 +125,9 @@ def macos(binary, output, version, arch, *, strip_symbols, with_updater=True):
             ("GX_MACOS_NOTARY_PROFILE", "--notaryProfile"),
             ("GX_MACOS_KEYCHAIN", "--keychain"),
         ])
+        if not os.environ.get("GX_MACOS_SIGN_INSTALL_IDENTITY"):
+            # The DMG is the macOS download; the .pkg needs a Developer ID Installer certificate.
+            signing.append("--noInst")
         channel, created = velopack("Darwin", arch, version, app, "gx", output, icon, signing)
         packages += created
         portable = next((path for path in created if path.name.endswith("Portable.zip")), None)
@@ -144,8 +155,38 @@ def macos(binary, output, version, arch, *, strip_symbols, with_updater=True):
         shutil.copytree(app, stage / "gx.app", symlinks=True)
         (stage / "Applications").symlink_to("/Applications")
         run("hdiutil", "create", "-ov", "-volname", "gx", "-srcfolder", stage, "-format", "UDZO", dmg)
+    if with_updater:
+        notarize_dmg(app, dmg)
     packages.append(dmg)
     return packages
+
+
+def notarize_dmg(app, dmg):
+    """Sign, notarize and staple the DMG, and check Gatekeeper accepts its app."""
+    identity = os.environ.get("GX_MACOS_SIGN_APP_IDENTITY")
+    if not identity:
+        return
+    keychain = os.environ.get("GX_MACOS_KEYCHAIN")
+    sign = ["codesign", "--force", "--timestamp", "--sign", identity]
+    if keychain:
+        sign += ["--keychain", keychain]
+    run(*sign, dmg)
+    profile = os.environ.get("GX_MACOS_NOTARY_PROFILE")
+    if not profile:
+        print("GX_MACOS_NOTARY_PROFILE is not set; the DMG is signed but not notarized")
+        return
+    submit = ["xcrun", "notarytool", "submit", dmg, "--keychain-profile", profile, "--wait"]
+    if keychain:
+        submit += ["--keychain", keychain]
+    result = subprocess.run([str(arg) for arg in submit], cwd=ROOT, capture_output=True, text=True)
+    print(result.stdout, result.stderr, sep="")
+    # notarytool exits 0 even when Apple rejects the upload; check the status line.
+    if result.returncode != 0 or "status: Accepted" not in result.stdout:
+        raise SystemExit("Apple did not accept the DMG for notarization (run `xcrun notarytool log <id>` for details)")
+    run("xcrun", "stapler", "staple", dmg)
+    run("xcrun", "stapler", "validate", dmg)
+    run("spctl", "--assess", "--type", "open", "--context", "context:primary-signature", "--verbose", dmg)
+    run("spctl", "--assess", "--type", "execute", "--verbose", app)
 
 
 def linux(binary, output, version, arch, *, with_updater=True):

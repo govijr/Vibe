@@ -13,8 +13,9 @@ use std::{
 };
 
 use gpui::{
-    div, prelude::*, relative, svg, AnyElement, Context, ElementId, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    ScrollHandle, SharedString, StyledText,
+    div, prelude::*, relative, svg, AnyElement, Context, ElementId, FontStyle, FontWeight, HighlightStyle,
+    Hsla, InteractiveText, MouseButton, MouseDownEvent, ScrollHandle, SharedString, StrikethroughStyle,
+    StyledText,
 };
 
 use crate::{
@@ -25,13 +26,13 @@ use crate::{
     token_style, Gx, ACCENT, BODY, FAINT, HOVER_BG, INK, MUTED,
 };
 
-const ADD_BG: u32 = 0x34c75914;
 const ADD_FG: u32 = 0x2d6a3e;
-const DEL_BG: u32 = 0xff3b3012;
 const DEL_FG: u32 = 0x9b2c2c;
 const MOD_FG: u32 = 0x895503;
 /// Files bigger than this open as a note instead of in the editor.
 const EDIT_MAX_BYTES: usize = 2_000_000;
+/// Images can be larger than source files while still being reasonable to preview.
+const MEDIA_PREVIEW_MAX_BYTES: usize = 20_000_000;
 const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -124,6 +125,31 @@ pub struct DiffLine {
     text: String,
 }
 
+#[derive(Clone)]
+struct DiffCell {
+    kind: LineKind,
+    number: usize,
+    text: String,
+}
+
+#[derive(Clone)]
+enum DiffRow {
+    Hunk(String),
+    Sides { old: Option<DiffCell>, new: Option<DiffCell> },
+}
+
+#[derive(Clone, Copy)]
+enum MediaKind {
+    Image(gpui::ImageFormat),
+    Audio,
+    Video,
+}
+
+enum MediaPreview {
+    Image { image: std::sync::Arc<gpui::Image>, bytes: usize },
+    External { kind: MediaKind },
+}
+
 #[derive(Default)]
 struct Status {
     repo: bool,
@@ -166,6 +192,8 @@ pub enum FileNameEdit {
     NewFile(String),
     NewFolder(String),
     Rename(String),
+    /// A branch made from the current one, then switched to.
+    NewBranch,
 }
 
 impl FileNameEdit {
@@ -174,6 +202,7 @@ impl FileNameEdit {
             Self::NewFile(_) => "New file",
             Self::NewFolder(_) => "New folder",
             Self::Rename(_) => "Rename",
+            Self::NewBranch => "New branch",
         }
     }
 }
@@ -288,6 +317,8 @@ pub struct Workbench {
 pub struct FileBuffer {
     id: u64,
     viewing: Option<Viewed>,
+    media_preview: Option<MediaPreview>,
+    markdown_preview: bool,
     pub code: Editor,
     saved: String,
     code_scroll: ScrollHandle,
@@ -526,6 +557,25 @@ impl Directory {
             self.remote(&format!("head -c {} {}", EDIT_MAX_BYTES + 1, Self::safe_file(rel)?), None)
         } else {
             std::fs::read(self.path.join(rel)).map_err(|error| error.to_string())
+        }
+    }
+
+    fn read_file_preview(&self, rel: &str) -> Result<Vec<u8>, String> {
+        let limit = if matches!(media_kind_for(rel), Some(MediaKind::Image(_))) {
+            MEDIA_PREVIEW_MAX_BYTES
+        } else {
+            EDIT_MAX_BYTES
+        };
+        if self.host.is_some() {
+            self.remote(&format!("head -c {} {}", limit + 1, Self::safe_file(rel)?), None)
+        } else {
+            let mut bytes = Vec::with_capacity(limit.min(1024 * 1024));
+            std::fs::File::open(self.path.join(rel))
+                .map_err(|error| error.to_string())?
+                .take(limit as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| error.to_string())?;
+            Ok(bytes)
         }
     }
 
@@ -1131,10 +1181,38 @@ fn lang_for(path: &str) -> String {
         "js" | "jsx" | "mjs" | "cjs" => "javascript",
         "py" => "python",
         "sh" | "zsh" | "bash" => "bash",
-        "md" => "markdown",
+        "md" | "markdown" => "markdown",
         e => e,
     }
     .to_string()
+}
+
+fn media_kind_for(path: &str) -> Option<MediaKind> {
+    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+    let image = match ext.as_str() {
+        "png" => Some(gpui::ImageFormat::Png),
+        "jpg" | "jpeg" => Some(gpui::ImageFormat::Jpeg),
+        "webp" => Some(gpui::ImageFormat::Webp),
+        "gif" => Some(gpui::ImageFormat::Gif),
+        "svg" => Some(gpui::ImageFormat::Svg),
+        "bmp" => Some(gpui::ImageFormat::Bmp),
+        "tif" | "tiff" => Some(gpui::ImageFormat::Tiff),
+        _ => None,
+    };
+    if let Some(format) = image {
+        return Some(MediaKind::Image(format));
+    }
+    if matches!(ext.as_str(), "mp3" | "wav" | "aif" | "aiff" | "m4a" | "aac" | "flac" | "ogg" | "oga" | "opus") {
+        return Some(MediaKind::Audio);
+    }
+    if matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "wmv" | "mpeg" | "mpg" | "3gp") {
+        return Some(MediaKind::Video);
+    }
+    None
+}
+
+fn is_markdown_file(path: &str) -> bool {
+    matches!(path.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str(), "md" | "markdown")
 }
 
 fn mtime(path: &Path) -> Option<SystemTime> {
@@ -1261,8 +1339,13 @@ impl Gx {
         if self.bench.file_busy {
             return;
         }
+        if edit == FileNameEdit::NewBranch {
+            self.create_branch(self.query.text.trim().to_string(), cx);
+            return;
+        }
         let name = &self.query.text;
         let change = match &edit {
+            FileNameEdit::NewBranch => return,
             FileNameEdit::NewFile(parent) => named_child(parent, name).map(|path| FileChange::Create { path, directory: false }),
             FileNameEdit::NewFolder(parent) => named_child(parent, name).map(|path| FileChange::Create { path, directory: true }),
             FileNameEdit::Rename(path) if file_name(path) == name => {
@@ -1409,7 +1492,8 @@ impl Gx {
         let remote = self.remote_host.is_some();
         self.tick_file_tabs(cx);
         let every = if self.bench.open && !remote { Duration::from_millis(2000) } else { Duration::from_millis(8000) };
-        if (!remote || (self.shown && self.bench.open)) && self.bench.last_poll.is_none_or(|t| t.elapsed() >= every) {
+        // Nobody sees git status in a background window; activating it pokes the tick.
+        if self.window_active && (!remote || (self.shown && self.bench.open)) && self.bench.last_poll.is_none_or(|t| t.elapsed() >= every) {
             self.poll_git(cx);
         }
         if self.bench.notice.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(5)) {
@@ -1427,7 +1511,7 @@ impl Gx {
         }
         // Pick up edits made on disk (by the agent, say) while there are none here.
         let due = self.bench.last_disk_check.is_none_or(|t| t.elapsed() > Duration::from_millis(1500));
-        if let (true, Some(v)) = (due, &self.bench.file.viewing) {
+        if let (true, true, Some(v)) = (due, self.window_active, &self.bench.file.viewing) {
             self.bench.last_disk_check = Some(Instant::now());
             let path = self.workspace.join(&v.path);
             let now = mtime(&path);
@@ -1446,6 +1530,33 @@ impl Gx {
                 }
             }
         }
+    }
+
+    /// How soon `tick_workbench` has something to do (a git poll, an
+    /// auto-save, a notice to clear), so the tick can sleep until then.
+    pub fn workbench_next_poll(&self) -> Duration {
+        let mut next = Duration::MAX;
+        let mut at = |due: Option<Instant>| {
+            if let Some(due) = due {
+                next = next.min(due.saturating_duration_since(Instant::now()));
+            }
+        };
+        for file in self.bench.files() {
+            if file.remote_save.is_some() {
+                at(Some(Instant::now() + Duration::from_millis(100)));
+            }
+            at(file.save_due);
+        }
+        at(self.bench.notice.as_ref().map(|(_, t)| *t + Duration::from_secs(5)));
+        let remote = self.remote_host.is_some();
+        if self.window_active && (!remote || (self.shown && self.bench.open)) && !self.bench.polling {
+            let every = if self.bench.open && !remote { Duration::from_millis(2000) } else { Duration::from_millis(8000) };
+            at(Some(self.bench.last_poll.map_or_else(Instant::now, |t| t + every)));
+        }
+        if !remote && self.window_active && self.bench.file.viewing.is_some() {
+            at(Some(self.bench.last_disk_check.map_or_else(Instant::now, |t| t + Duration::from_millis(1500))));
+        }
+        next
     }
 
     fn poll_git(&mut self, cx: &mut Context<Self>) {
@@ -1629,6 +1740,7 @@ impl Gx {
         if self.bench.file_busy || !matches!(self.bench.doc, Some(Doc::File)) || self.bench.file.viewing.as_ref().is_some_and(|v| v.note.is_some()) {
             return;
         }
+        self.bench.file.markdown_preview = false;
         let b = &mut self.bench;
         if let Some(sel) = b.file.code.selected_text().filter(|t| !t.contains('\n')) {
             let sel = sel.to_string();
@@ -1645,8 +1757,22 @@ impl Gx {
     pub fn close_find(&mut self) {
         self.bench.find_open = false;
         self.bench.blur();
-        self.bench.editing_code = true;
+        self.bench.editing_code = self.bench.file.viewing.as_ref().is_some_and(|file| file.note.is_none())
+            && !self.bench.file.markdown_preview;
         self.touch_caret();
+    }
+
+    fn toggle_markdown_preview(&mut self, cx: &mut Context<Self>) {
+        if self.bench.file.viewing.as_ref().is_none_or(|view| view.note.is_some() || !is_markdown_file(&view.path)) {
+            return;
+        }
+        self.bench.file.markdown_preview = !self.bench.file.markdown_preview;
+        self.bench.find_open = false;
+        self.bench.blur();
+        self.bench.editing_code = !self.bench.file.markdown_preview;
+        self.bench.file.code.reveal = self.bench.editing_code;
+        self.touch_caret();
+        cx.notify();
     }
 
     /// Select the next (or previous) match after the selection.
@@ -1849,7 +1975,8 @@ impl Gx {
         self.bench.last_disk_check = None;
         self.browser.release_focus();
         self.term.focused = false;
-        self.bench.editing_code = self.bench.file.viewing.as_ref().is_some_and(|file| file.note.is_none());
+        self.bench.editing_code = self.bench.file.viewing.as_ref().is_some_and(|file| file.note.is_none())
+            && !self.bench.file.markdown_preview;
         self.touch_caret();
         // Switching tabs restores the viewport. Only explicit jumps reveal the caret.
         self.bench.file.code.reveal = false;
@@ -1934,6 +2061,7 @@ impl Gx {
         if self.bench.file.viewing.as_ref().is_some_and(|file| file.note.is_none()) {
             self.bench.blur();
             self.bench.find_open = false;
+            self.bench.file.markdown_preview = false;
             self.bench.editing_code = true;
             let code = &mut self.bench.file.code;
             code.select_range(hit.selection(&code.text));
@@ -1961,8 +2089,12 @@ impl Gx {
         let dir = Directory::from_view(self);
         self.bench.file_request += 1;
         let request = self.bench.file_request;
+        if matches!(media_kind_for(&path), Some(MediaKind::Audio | MediaKind::Video)) {
+            self.finish_file_tab(path, id, Ok(Vec::new()), reload, true, hit.as_ref());
+            return;
+        }
         if dir.host.is_none() {
-            let result = dir.read_file(&path);
+            let result = dir.read_file_preview(&path);
             self.finish_file_tab(path, id, result, reload, true, hit.as_ref());
             return;
         }
@@ -1972,7 +2104,7 @@ impl Gx {
         cx.spawn(async move |this, cx| {
             let source = dir.clone();
             let target = path.clone();
-            let result = cx.background_executor().spawn(async move { dir.read_file(&target) }).await;
+            let result = cx.background_executor().spawn(async move { dir.read_file_preview(&target) }).await;
             let _ = this.update(cx, |this, cx| {
                 if this.bench.file_epoch != epoch || Directory::from_view(this) != source {
                     return;
@@ -2027,18 +2159,41 @@ impl Gx {
         let mut file = FileBuffer { id, ..Default::default() };
         let note = match result {
             Err(e) => Some(format!("Couldn't open: {e}")),
-            Ok(b) if b.len() > EDIT_MAX_BYTES => Some("This file is too large to edit here.".into()),
-            Ok(b) if b.iter().take(8000).any(|&x| x == 0) => Some("Binary file".into()),
-            Ok(b) => match String::from_utf8(b) {
-                Ok(text) => {
-                    file.code.set_text(&text);
-                    file.code.move_to(0);
-                    file.saved = text;
-                    None
+            Ok(b) => match media_kind_for(&path) {
+                Some(kind @ MediaKind::Image(_)) if b.len() > MEDIA_PREVIEW_MAX_BYTES => {
+                    file.media_preview = Some(MediaPreview::External { kind });
+                    Some("This image is too large to preview here.".into())
                 }
-                Err(_) => Some("This file isn't UTF-8 text.".into()),
+                Some(MediaKind::Image(format)) => {
+                    let bytes = b.len();
+                    file.media_preview = Some(MediaPreview::Image {
+                        image: std::sync::Arc::new(gpui::Image::from_bytes(format, b)),
+                        bytes,
+                    });
+                    Some("Image preview".into())
+                }
+                Some(kind @ (MediaKind::Audio | MediaKind::Video)) => {
+                    file.media_preview = Some(MediaPreview::External { kind });
+                    Some(match kind {
+                        MediaKind::Audio => "Audio preview".into(),
+                        MediaKind::Video => "Video preview".into(),
+                        MediaKind::Image(_) => unreachable!(),
+                    })
+                }
+                None if b.len() > EDIT_MAX_BYTES => Some("This file is too large to edit here.".into()),
+                None if b.iter().take(8000).any(|&x| x == 0) => Some("Binary file".into()),
+                None => match String::from_utf8(b) {
+                    Ok(text) => {
+                        file.code.set_text(&text);
+                        file.code.move_to(0);
+                        file.saved = text;
+                        None
+                    }
+                    Err(_) => Some("This file isn't UTF-8 text.".into()),
+                },
             },
         };
+        file.markdown_preview = note.is_none() && is_markdown_file(&path);
         file.mtime = self.remote_host.is_none().then(|| mtime(&self.workspace.join(&path))).flatten();
         file.viewing = Some(Viewed { lang: lang_for(&path), path, note });
         file
@@ -3168,7 +3323,13 @@ impl Gx {
                         cx.notify();
                     })));
                 }
-                if v.note.is_none() {
+                if v.note.is_none() && is_markdown_file(&v.path) {
+                    let label = if b.file.markdown_preview { "Edit" } else { "Preview" };
+                    header = header.child(text_button("markdown-preview-toggle", label).on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_markdown_preview(cx);
+                    })));
+                }
+                if v.note.is_none() && !b.file.markdown_preview {
                     header = header.child(icon_button("doc-find", "⌕").on_click(cx.listener(|this, _, _, cx| {
                         if this.bench.find_open {
                             this.close_find();
@@ -3269,13 +3430,13 @@ impl Gx {
             return empty_state("No differences to show.", None);
         }
         let lang = lang.to_string();
-        let count = lines.len();
-        gpui::uniform_list(
+        let rows = align_diff(lines);
+        let count = rows.len();
+        let list = gpui::uniform_list(
             "doc-diff",
             count,
-            cx.processor(move |this: &mut Gx, range: std::ops::Range<usize>, _, _| {
-                let Some(Doc::Diff { lines, .. }) = &this.bench.doc else { return Vec::new() };
-                range.filter_map(|i| lines.get(i)).map(|l| diff_row(l, &lang, width)).collect::<Vec<_>>()
+            cx.processor(move |_: &mut Gx, range: std::ops::Range<usize>, _, _| {
+                range.filter_map(|i| rows.get(i)).map(|row| diff_row(row, &lang, width)).collect::<Vec<_>>()
             }),
         )
         .track_scroll(self.bench.diff_scroll.clone())
@@ -3284,14 +3445,28 @@ impl Gx {
         .min_h_0()
         .py_2()
         .font_family(crate::platform::MONO_FONT)
-        .text_size(px(11.5))
-        .into_any_element()
+        .text_size(px(11.5));
+        let side_width = (width / 2.).max(1.);
+        div().flex_1().min_h_0().flex().flex_col()
+            .child(div().w(px(side_width * 2.)).h(px(26.)).flex().flex_none().items_center()
+                .bg(rgb(0xf7f7f8)).border_b_1().border_color(rgba(0x0000000d))
+                .font_family(crate::platform::MONO_FONT).text_size(px(10.)).text_color(rgb(FAINT))
+                .child(div().w(px(side_width)).h_full().flex().items_center().px_3().border_r_1().border_color(rgba(0x0000000d)).child("OLD"))
+                .child(div().w(px(side_width)).h_full().flex().items_center().px_3().child("NEW")))
+            .child(list)
+            .into_any_element()
     }
 
     fn render_file_body(&self, v: &Viewed, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let b = &self.bench;
+        if let Some(media) = &b.file.media_preview {
+            return self.render_media_preview(media, &v.path, width, cx);
+        }
         if let Some(n) = &v.note {
             return div().px_5().pt_4().text_size(px(12.)).text_color(rgb(FAINT)).child(n.clone()).into_any_element();
+        }
+        if b.file.markdown_preview && is_markdown_file(&v.path) {
+            return self.render_markdown_preview(&v.path, width, cx);
         }
         // Syntax colours for the whole file, as byte ranges.
         let mut colors: Vec<(std::ops::Range<usize>, Hsla)> = Vec::new();
@@ -3355,6 +3530,150 @@ impl Gx {
             col = col.child(self.render_find_bar(matches.len(), current, cx));
         }
         col.into_any_element()
+    }
+
+    fn render_media_preview(&self, media: &MediaPreview, path: &str, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let play_in_browser = matches!(media, MediaPreview::External { kind: MediaKind::Audio | MediaKind::Video });
+        let open_button = || {
+            let path = path.to_string();
+            let label = if play_in_browser { "Play in gx Browser" } else { "Open in system viewer" };
+            text_button("media-open-external", label).on_click(cx.listener(move |this, _, _, cx| {
+                if this.remote_host.is_some() {
+                    this.set_notice("Open this media file on its remote host.");
+                } else if let Ok(url) = url::Url::from_file_path(this.workspace.join(&path)) {
+                    if play_in_browser {
+                        this.open_browser(Some(url.as_str()));
+                    } else {
+                        cx.open_url(url.as_str());
+                    }
+                }
+            }))
+        };
+        let content = match media {
+            MediaPreview::Image { image, bytes } => {
+                let format = path.rsplit('.').next().unwrap_or("image").to_ascii_uppercase();
+                div().flex().flex_col().items_center().gap_3().py_5().px_5()
+                    .child(gpui::img(image.clone())
+                        .max_w(px((width - 48.).max(220.)))
+                        .max_h(px(760.))
+                        .object_fit(gpui::ObjectFit::Contain))
+                    .child(div().text_size(px(11.5)).text_color(rgb(FAINT))
+                        .child(format!("{format} · {}", byte_size(*bytes))))
+                    .when(self.remote_host.is_none(), |d| d.child(open_button()))
+            }
+            MediaPreview::External { kind } => {
+                let (label, glyph) = match kind {
+                    MediaKind::Audio => ("Audio file", "♫"),
+                    MediaKind::Video => ("Video file", "▶"),
+                    MediaKind::Image(_) => ("Image file", "▧"),
+                };
+                div().flex().flex_col().items_center().justify_center().flex_1().gap_3().px_6()
+                    .child(div().size(px(56.)).rounded_full().bg(rgb(0xf1f1f3)).flex().items_center().justify_center()
+                        .text_size(px(22.)).text_color(rgb(MUTED)).child(glyph))
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(rgb(INK)).child(file_name(path).to_string()))
+                    .child(div().text_size(px(11.5)).text_color(rgb(FAINT)).child(label))
+                    .when(self.remote_host.is_none(), |d| d.child(open_button()))
+                    .when(self.remote_host.is_some(), |d| d.child(
+                        div().text_size(px(11.5)).text_color(rgb(FAINT)).child("Open this file on its remote host to play it."),
+                    ))
+            }
+        };
+        div().id("media-preview-scroll").flex_1().min_h_0().w_full().overflow_y_scroll().child(content).into_any_element()
+    }
+
+    fn render_markdown_preview(&self, path: &str, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let source = &self.bench.file.code.text;
+        let mut content = div().mx_auto().w_full().max_w(px(width.min(900.))).flex().flex_col().gap_3().px_6().py_5();
+        for (index, block) in md::parse(source).into_iter().enumerate().take(5000) {
+            match block {
+                md::MdBlock::Para { text, spans, kind, links } => {
+                    let styled = StyledText::new(SharedString::from(text.clone())).with_highlights(markdown_span_styles(&spans));
+                    let ranges: Vec<_> = links.iter().map(|(range, _)| range.clone()).collect();
+                    let targets: Vec<_> = links.into_iter().map(|(_, target)| target).collect();
+                    let view = cx.entity().downgrade();
+                    let current_path = path.to_string();
+                    let paragraph = InteractiveText::new(
+                        ElementId::Name(format!("markdown-{index}").into()),
+                        styled,
+                    ).on_click(ranges, move |which, _, app| {
+                        let Some(target) = targets.get(which).cloned() else { return };
+                        let _ = view.update(app, |this, cx| {
+                            if target.starts_with("https://") || target.starts_with("http://") {
+                                this.open_browser(Some(&target));
+                                return;
+                            }
+                            if target.starts_with('#') || target.is_empty() {
+                                return;
+                            }
+                            let workspace = match this.workspace.canonicalize() {
+                                Ok(path) => path,
+                                Err(_) => return,
+                            };
+                            let linked = workspace.join(parent_path(&current_path)).join(&target);
+                            let linked = match linked.canonicalize() {
+                                Ok(path) if path.starts_with(&workspace) => path,
+                                _ => return,
+                            };
+                            let Ok(relative) = linked.strip_prefix(&workspace) else { return };
+                            this.view_file(&relative.to_string_lossy().replace('\\', "/"), cx);
+                            cx.notify();
+                        });
+                    });
+                    let mut row = div().text_color(rgb(BODY)).child(paragraph);
+                    match kind {
+                        md::ParaKind::Heading => {
+                            row = row.text_size(px(19.)).line_height(relative(1.35)).font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(INK)).mt_2().mb_1();
+                        }
+                        md::ParaKind::Quote => {
+                            row = row.pl_3().border_l_2().border_color(rgb(0xd7d7dc)).text_color(rgb(0x68686e))
+                                .text_size(px(13.)).line_height(relative(1.55));
+                        }
+                        md::ParaKind::Body => {
+                            row = row.text_size(px(13.)).line_height(relative(1.6));
+                        }
+                    }
+                    content = content.child(row);
+                }
+                md::MdBlock::Code { text, lang } => {
+                    let mut lines = div().flex().flex_col().gap_0p5().px_3().py_2();
+                    for line in text.lines().take(4000) {
+                        let shown = if line.is_empty() { " ".to_string() } else { line.to_string() };
+                        let highlights: Vec<_> = md::highlight(&shown, &lang).into_iter()
+                            .map(|(range, token)| (range, token_style(token))).collect();
+                        lines = lines.child(div().whitespace_nowrap().font_family(crate::platform::MONO_FONT)
+                            .text_size(px(11.5)).line_height(px(19.)).text_color(rgb(BODY))
+                            .child(StyledText::new(SharedString::from(shown)).with_highlights(highlights)));
+                    }
+                    content = content.child(div().rounded_md().border_1().border_color(rgb(0xe8e8eb)).bg(rgb(0xf7f7f8))
+                        .when(!lang.is_empty(), |d| d.child(div().px_3().pt_2().text_size(px(10.)).text_color(rgb(FAINT)).child(lang)))
+                        .child(lines));
+                }
+                md::MdBlock::Table { rows, header } => {
+                    let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+                    let mut table = div().flex().flex_col().text_size(px(12.5)).line_height(relative(1.5));
+                    for (row_index, cells) in rows.into_iter().enumerate() {
+                        let is_header = header && row_index == 0;
+                        let mut row = div().flex().gap_3().py_1p5().border_b_1()
+                            .border_color(rgb(if is_header { 0xdedee2 } else { 0xf0f0f2 }))
+                            .when(is_header, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)));
+                        let mut cells = cells.into_iter();
+                        for _ in 0..columns {
+                            let (text, spans) = cells.next().unwrap_or_default();
+                            let styled = StyledText::new(SharedString::from(text)).with_highlights(markdown_span_styles(&spans));
+                            row = row.child(div().flex_1().flex_basis(px(0.)).min_w_0().child(styled));
+                        }
+                        table = table.child(row);
+                    }
+                    content = content.child(table);
+                }
+                md::MdBlock::Rule => {
+                    content = content.child(div().my_1().h(px(1.)).bg(rgb(0xe8e8eb)));
+                }
+            }
+        }
+        div().id("markdown-preview-scroll").flex_1().min_h_0().min_w_0().overflow_y_scroll().track_scroll(&self.bench.file.code_scroll)
+            .child(content).into_any_element()
     }
 
     /// The floating find (and replace) box at the editor's top right.
@@ -3497,12 +3816,81 @@ impl Gx {
     }
 }
 
-/// One line of a full diff: old and new line numbers, sign, code.
-/// `width` is the pane's, so line colours run edge to edge however short the line.
-fn diff_row(l: &DiffLine, lang: &str, width: f32) -> AnyElement {
-    if l.kind == LineKind::Hunk {
-        return div()
-            .min_w(px(width))
+fn markdown_span_styles(spans: &md::Spans) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    spans.iter().map(|(range, span)| {
+        let style = match span {
+            md::Span::Bold => HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() },
+            md::Span::Italic => HighlightStyle { font_style: Some(FontStyle::Italic), ..Default::default() },
+            md::Span::Strike => HighlightStyle {
+                strikethrough: Some(StrikethroughStyle { thickness: px(1.), color: Some(rgb(MUTED).into()) }),
+                color: Some(rgb(MUTED).into()),
+                ..Default::default()
+            },
+            md::Span::Code => HighlightStyle {
+                background_color: Some(rgb(0xf0f0f2).into()),
+                color: Some(rgb(0x303035).into()),
+                ..Default::default()
+            },
+            md::Span::Link => HighlightStyle { color: Some(rgb(ACCENT).into()), ..Default::default() },
+        };
+        (range.clone(), style)
+    }).collect()
+}
+
+fn byte_size(bytes: usize) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.)
+    } else if bytes >= 1_000 {
+        format!("{:.1} KB", bytes as f64 / 1_000.)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Align each run of additions and removals into a left/right pair.
+fn align_diff(lines: &[DiffLine]) -> Vec<DiffRow> {
+    fn flush(out: &mut Vec<DiffRow>, old: &mut Vec<DiffCell>, new: &mut Vec<DiffCell>) {
+        for index in 0..old.len().max(new.len()) {
+            out.push(DiffRow::Sides { old: old.get(index).cloned(), new: new.get(index).cloned() });
+        }
+        old.clear();
+        new.clear();
+    }
+    let mut rows = Vec::new();
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    for line in lines {
+        match line.kind {
+            LineKind::Hunk => {
+                flush(&mut rows, &mut old, &mut new);
+                rows.push(DiffRow::Hunk(line.text.clone()));
+            }
+            LineKind::Ctx => {
+                flush(&mut rows, &mut old, &mut new);
+                let old_cell = DiffCell { kind: LineKind::Ctx, number: line.old.unwrap_or_default(), text: line.text.clone() };
+                let new_cell = DiffCell { kind: LineKind::Ctx, number: line.new.unwrap_or_default(), text: line.text.clone() };
+                rows.push(DiffRow::Sides { old: Some(old_cell), new: Some(new_cell) });
+            }
+            LineKind::Del => old.push(DiffCell {
+                kind: LineKind::Del,
+                number: line.old.unwrap_or_default(),
+                text: line.text.clone(),
+            }),
+            LineKind::Add => new.push(DiffCell {
+                kind: LineKind::Add,
+                number: line.new.unwrap_or_default(),
+                text: line.text.clone(),
+            }),
+        }
+    }
+    flush(&mut rows, &mut old, &mut new);
+    rows
+}
+
+fn diff_row(row: &DiffRow, lang: &str, width: f32) -> AnyElement {
+    match row {
+        DiffRow::Hunk(text) => div()
+            .w(px(width))
             .h(px(26.))
             .flex()
             .items_center()
@@ -3511,31 +3899,60 @@ fn diff_row(l: &DiffLine, lang: &str, width: f32) -> AnyElement {
             .bg(rgba(0x4a6cf70a))
             .text_color(rgb(MUTED))
             .whitespace_nowrap()
-            .child(if l.text.is_empty() { "⋯".to_string() } else { format!("⋯   {}", l.text) })
-            .into_any_element();
+            .overflow_hidden()
+            .child(if text.is_empty() { "⋯".to_string() } else { format!("⋯   {text}") })
+            .into_any_element(),
+        DiffRow::Sides { old, new } => {
+            let side_width = (width / 2.).max(1.);
+            div().w(px(side_width * 2.)).flex().font_family(crate::platform::MONO_FONT)
+                .text_size(px(11.5)).line_height(px(20.))
+                .child(diff_side(old.as_ref(), lang, side_width))
+                .child(diff_side(new.as_ref(), lang, side_width))
+                .into_any_element()
+        }
     }
-    let (bg, sign, sign_color) = match l.kind {
-        LineKind::Add => (Some(ADD_BG), "+", ADD_FG),
-        LineKind::Del => (Some(DEL_BG), "−", DEL_FG),
-        _ => (None, " ", FAINT),
+}
+
+fn diff_side(cell: Option<&DiffCell>, lang: &str, width: f32) -> AnyElement {
+    let Some(cell) = cell else {
+        return div().w(px(width)).min_w(px(width)).h(px(22.)).flex_none()
+            .border_r_1().border_color(rgba(0x00000008)).into_any_element();
     };
-    let shown = if l.text.is_empty() { " ".to_string() } else { l.text.replace('\t', "    ") };
-    let hl: Vec<_> = md::highlight(&shown, lang).into_iter().map(|(r, t)| (r, token_style(t))).collect();
-    let num = |n: Option<usize>| {
-        div().w(px(44.)).flex_none().pr_2().flex().justify_end().text_color(rgb(0xc7c7cc)).child(n.map(|n| n.to_string()).unwrap_or_default())
+    let (bg, foreground) = match cell.kind {
+        LineKind::Add => {
+            let (fill, text) = diff_colors(true);
+            (Some(fill), text)
+        }
+        LineKind::Del => {
+            let (fill, text) = diff_colors(false);
+            (Some(fill), text)
+        }
+        _ => (None, rgb(0xb5b5bb)),
     };
-    div()
-        .min_w(px(width))
-        .h(px(20.))
-        .flex()
-        .items_center()
-        .whitespace_nowrap()
-        .when_some(bg, |d, bg| d.bg(rgba(bg)))
-        .child(num(l.old))
-        .child(num(l.new))
-        .child(div().w(px(20.)).flex_none().flex().justify_center().text_color(rgb(sign_color)).child(sign))
-        .child(div().pr_6().text_color(rgb(BODY)).child(StyledText::new(SharedString::from(shown)).with_highlights(hl)))
+    let shown = if cell.text.is_empty() { " ".to_string() } else { cell.text.replace('\t', "    ") };
+    let highlights: Vec<_> = md::highlight(&shown, lang).into_iter().map(|(range, token)| (range, token_style(token))).collect();
+    div().w(px(width)).min_w(px(width)).h(px(22.)).flex_none().flex().items_center().overflow_hidden()
+        .whitespace_nowrap().border_r_1().border_color(rgba(0x00000008)).when_some(bg, |d, color| d.bg(color))
+        .child(div().w(px(42.)).flex_none().pr_2().flex().justify_end().text_color(foreground).child(cell.number.to_string()))
+        .child(div().min_w_0().flex_1().overflow_hidden().text_color(foreground)
+            .child(StyledText::new(SharedString::from(shown)).with_highlights(highlights)))
         .into_any_element()
+}
+
+/// Opaque, theme-aware diff colors. The former 7–8% overlays disappeared on
+/// custom dark backgrounds, so changed rows now carry their own contrast.
+fn diff_colors(added: bool) -> (gpui::Rgba, gpui::Rgba) {
+    let palette = crate::theme::palette();
+    let dark = palette.map_or_else(crate::theme::is_dark, |p| p.is_dark());
+    let base = palette.map_or(if dark { 0x161618 } else { 0xffffff }, |p| p.bg);
+    let (tone, foreground, strength) = match (dark, added) {
+        (true, true) => (0x16843e, 0xb5f4c3, 0.58),
+        (true, false) => (0xb53232, 0xffb8b2, 0.52),
+        (false, true) => (0x8bd99c, 0x236b35, 0.46),
+        (false, false) => (0xf39a94, 0x9a302b, 0.42),
+    };
+    let fill = crate::theme::mix(base, tone, strength);
+    (gpui::rgb(fill), gpui::rgb(foreground))
 }
 
 // ---------- small pieces ----------
@@ -3632,7 +4049,43 @@ impl Gx {
             }));
         let mut holder = div().relative().child(button);
         if let Some(branches) = &b.branch_menu {
-            let mut list = div().id("branch-list").flex().flex_col().max_h(px(280.)).overflow_y_scroll();
+            let new_branch = crate::menu_row("branch-new".into(), false)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(div().text_color(rgb(INK)).child("New branch"))
+                .child(gpui::svg().path("icons/branch.svg").size(px(13.)).text_color(rgb(MUTED)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.bench.branch_menu = None;
+                    this.begin_file_name(FileNameEdit::NewBranch);
+                    cx.notify();
+                }));
+            let mut list = div()
+                .id("branch-list")
+                .flex()
+                .flex_col()
+                .max_h(px(280.))
+                .overflow_y_scroll()
+                .child(new_branch);
+            // Worktrees are local: a remote folder doesn't offer one.
+            if self.remote_host.is_none() {
+                list = list.child(
+                    crate::menu_row("branch-new-worktree".into(), false)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(div().text_color(rgb(INK)).child("New worktree"))
+                        .child(div().text_color(rgb(MUTED)).child("+"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bench.branch_menu = None;
+                            cx.emit(crate::shell::ShellEvent::NewWorktreeChat);
+                            cx.notify();
+                        })),
+                );
+            }
+            list = list.child(div().mx_2().my_1().h(px(1.)).bg(rgba(0x0000000d)));
             for (i, name) in branches.iter().enumerate() {
                 let on = *name == current;
                 let target = name.clone();
@@ -3665,6 +4118,46 @@ impl Gx {
             holder = holder.child(gpui::deferred(div().absolute().top(px(22.)).left_0().child(crate::fade_in(menu, "branch-menu-in".into()))).with_priority(1));
         }
         Some(holder.into_any_element())
+    }
+
+    /// `git switch -c`: a new branch from the current one, off the main
+    /// thread. The name prompt stays open with git's message if it fails.
+    fn create_branch(&mut self, name: String, cx: &mut Context<Self>) {
+        if name.is_empty() {
+            self.bench.file_error = Some("Type a name for the branch".into());
+            return;
+        }
+        let dir = Directory::from_view(self);
+        self.bench.file_busy = true;
+        self.bench.file_error = None;
+        cx.spawn(async move |this, cx| {
+            let n = name.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    git(&dir, &["check-ref-format", "--branch", &n]).map_err(|_| format!("“{n}” isn't a valid branch name"))?;
+                    git(&dir, &["switch", "-c", &n])
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.bench.file_busy = false;
+                match result {
+                    Ok(_) => {
+                        this.palette = None;
+                        this.flash = Some(format!("On new branch {name}"));
+                        this.bench.last_poll = None;
+                        this.poll_git(cx);
+                    }
+                    Err(e) => {
+                        this.bench.file_error =
+                            Some(e.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("Couldn't create the branch").to_string())
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn toggle_branch_menu(&mut self, cx: &mut Context<Self>) {

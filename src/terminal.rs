@@ -19,16 +19,16 @@ use std::{
 use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
     event_loop::{EventLoop, EventLoopSender, Msg},
-    grid::{Dimensions, Scroll},
+    grid::{Dimensions, Row, Scroll},
     index::{Column, Line, Point as GridPoint, Side},
     selection::{Selection, SelectionType},
     sync::FairMutex,
-    term::{cell::Flags, Config, Term, TermMode},
+    term::{cell::{Cell, Flags}, color, Config, Term, TermMode},
     tty,
     vte::ansi::{Color, CursorShape, NamedColor},
 };
 use gpui::{
-    canvas, div, prelude::*, Bounds, ClipboardItem, Context, ElementId, FontStyle, FontWeight, Hsla, KeyDownEvent,
+    canvas, div, prelude::*, Bounds, ClipboardItem, Context, DispatchPhase, ElementId, FontStyle, FontWeight, Hsla, KeyDownEvent,
     Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, SharedString,
     StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window,
 };
@@ -56,6 +56,7 @@ struct Listener(Sender<Event>);
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         let _ = self.0.send(event);
+        crate::wake::poke();
     }
 }
 
@@ -93,8 +94,14 @@ pub struct Session {
     /// Set for tabs the agent started: the command they run. They stay open
     /// after it finishes so you can read the output.
     command: Option<String>,
-    /// Where a mouse drag started selecting, while it's held.
-    selecting: bool,
+    /// The pointer while selecting, even when it leaves the pane.
+    selection_pointer: Option<Point<Pixels>>,
+    logical_cell: (f32, f32),
+    /// Fraction of a row hidden above the viewport, per pane.
+    scroll_fraction: f32,
+    /// Fractional input for programs that consume whole-line mouse reports.
+    program_scroll: f32,
+    row_cache: RowCache,
     /// Where the selection last ended, so a move within the same cell doesn't redraw.
     sel_last: Option<(GridPoint, Side)>,
     /// The cell and button last reported to a program that asked for the mouse.
@@ -414,7 +421,11 @@ impl Session {
             exited: false,
             exit_code: None,
             command: command.map(str::to_string),
-            selecting: false,
+            selection_pointer: None,
+            logical_cell: (8., 16.),
+            scroll_fraction: 0.,
+            program_scroll: 0.,
+            row_cache: RowCache::default(),
             sel_last: None,
             mouse_last: None,
             focus_in: None,
@@ -438,6 +449,7 @@ impl Session {
             return;
         }
         self.size = (cols, rows);
+        self.scroll_fraction = 0.;
         self.term.lock().resize(Size { cols, rows });
         self.tx.resize(WindowSize {
             num_lines: rows as u16,
@@ -451,6 +463,10 @@ impl Session {
     fn drain(&mut self) -> bool {
         let mut changed = false;
         while let Ok(ev) = self.events.try_recv() {
+            // Scroll already invalidates the pane when its viewport changes.
+            if matches!(ev, Event::MouseCursorDirty) {
+                continue;
+            }
             changed = true;
             match ev {
                 // A command tab keeps the command as its name.
@@ -489,6 +505,58 @@ impl Session {
 }
 
 impl Session {
+    fn scroll_viewport(&mut self, delta: f32) -> bool {
+        let mut term = self.term.lock();
+        let grid = term.grid();
+        let offset = grid.display_offset() as i32;
+        let fraction = if offset == 0 { 0. } else { self.scroll_fraction };
+        let (next, next_fraction) = scroll_position(offset, fraction, delta, grid.history_size());
+        if next != offset {
+            term.scroll_display(Scroll::Delta(next - offset));
+        }
+        self.scroll_fraction = next_fraction;
+        next != offset || next_fraction != fraction
+    }
+
+    fn selection_point(&self, pos: Point<Pixels>, term: &Term<Listener>) -> (GridPoint, Side) {
+        let origin = self.origin.get();
+        let (cell_w, line_h) = self.logical_cell;
+        let (cols, rows) = self.size;
+        let grid = term.grid();
+        let offset = grid.display_offset() as i32;
+        let fraction = if offset == 0 { 0. } else { self.scroll_fraction };
+        let x = f32::from(pos.x - origin.x) / cell_w;
+        let y = f32::from(pos.y - origin.y) / line_h;
+        let col = (x as usize).min(cols - 1);
+        let row = ((y + fraction).floor() as i32).clamp(0, rows as i32 - i32::from(fraction == 0.));
+        let side = if x - (col as f32) < 0.5 { Side::Left } else { Side::Right };
+        (GridPoint::new(Line(row - offset), Column(col)), side)
+    }
+
+    fn extend_selection(&mut self, pos: Point<Pixels>) -> bool {
+        let mut term = self.term.lock();
+        let p = self.selection_point(pos, &term);
+        if self.sel_last == Some(p) {
+            return false;
+        }
+        let Some(selection) = term.selection.as_mut() else { return false };
+        selection.update(p.0, p.1);
+        self.sel_last = Some(p);
+        true
+    }
+
+    fn finish_selection(&mut self) -> bool {
+        if self.selection_pointer.take().is_none() {
+            return false;
+        }
+        self.sel_last = None;
+        let mut term = self.term.lock();
+        if term.selection.as_ref().is_some_and(|selection| selection.is_empty()) {
+            term.selection = None;
+        }
+        true
+    }
+
     /// The last `max_lines` lines of output, scrollback included, as plain text.
     fn text(&self, max_lines: usize) -> String {
         let term = self.term.lock();
@@ -566,8 +634,6 @@ pub struct Terminal {
     avail_w: f32,
     /// Agent `terminal_run` calls waiting for their command to finish.
     runs: Vec<Run>,
-    /// Scrolling not yet a whole line (trackpads send fractions).
-    scroll_acc: f32,
     pictures: Pictures,
     /// The header's tabs, each a set of panes side by side or stacked
     /// (leaves are tab ids in `tabs`).
@@ -878,10 +944,29 @@ impl Gx {
     }
 
     /// Called every frame from `tick`.
+    /// A drag-select is held past the edge, scrolling the terminal.
+    pub fn terminal_hot(&self) -> bool {
+        self.window_active && self.term.tabs.iter().any(|s| s.selection_pointer.is_some())
+    }
+
     pub fn tick_terminal(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
+        let selecting = self.term.active_id().filter(|_| self.term.open && self.window_active);
         for s in &mut self.term.tabs {
             changed |= s.drain();
+            if let Some(pos) = s.selection_pointer {
+                if selecting == Some(s.id) {
+                    let line_h = s.logical_cell.1;
+                    let y = f32::from(pos.y - s.origin.get().y);
+                    let rows = s.size.1 as f32;
+                    if let Some(lines) = selection_edge_scroll(y / line_h, rows) {
+                        changed |= s.scroll_viewport(lines);
+                        changed |= s.extend_selection(pos);
+                    }
+                } else {
+                    changed |= s.finish_selection();
+                }
+            }
         }
         if let Some(text) = CLIPBOARD_OUT.with(|c| c.take()) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1006,7 +1091,10 @@ impl Gx {
     }
 
     fn send_to_terminal(&mut self, bytes: impl Into<Cow<'static, [u8]>>) {
-        if let Some(s) = self.term.current() {
+        if let Some(s) = self.term.tabs.get_mut(self.term.active) {
+            s.scroll_fraction = 0.;
+            s.selection_pointer = None;
+            s.sel_last = None;
             {
                 let mut t = s.term.lock();
                 t.scroll_display(Scroll::Bottom);
@@ -1056,6 +1144,7 @@ impl Gx {
             let cols = ((r.w / cell_w).floor() as usize).max(2);
             let rows = ((r.h / line_h).floor() as usize).max(1);
             if let Some(s) = self.term.by_id_mut(*id) {
+                s.logical_cell = (cell_w, line_h);
                 s.resize(cols, rows, (cell_w * scale, line_h * scale));
             }
         }
@@ -1219,9 +1308,10 @@ impl Gx {
     ) -> gpui::AnyElement {
         let Some(i) = self.term.index_of(id) else { return div().into_any_element() };
         let focused = self.term.focused && active;
-        let grid = render_grid(&self.term.tabs[i], focused, cell_w, line_h, font_size, scale, &mut self.term.pictures);
+        let grid = render_grid(&mut self.term.tabs[i], focused, cell_w, line_h, font_size, scale, &mut self.term.pictures);
         let origin = self.term.tabs[i].origin.clone();
         let pill = if active { self.render_add_to_chat(cell_w, line_h, r.w, cx) } else { None };
+        let entity = cx.entity().downgrade();
         div()
             .id(ElementId::NamedInteger("term-pane".into(), id))
             .absolute()
@@ -1230,7 +1320,33 @@ impl Gx {
             .w(gpui::px(r.w))
             .h(gpui::px(r.h))
             .overflow_hidden()
-            .child(canvas(move |b: Bounds<Pixels>, _, _| origin.set(b.origin), |_, _, _, _| {}).absolute().size_full())
+            .child(canvas(
+                move |b: Bounds<Pixels>, _, _| origin.set(b.origin),
+                move |_, _, window, _| {
+                    // The pane's ordinary mouse-move handler only sees hovered events.
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        let _ = entity.update(cx, |this, cx| {
+                            if let Some(s) = this.term.by_id_mut(id) {
+                                if s.selection_pointer.is_none() {
+                                    return;
+                                }
+                                let changed = if ev.pressed_button == Some(MouseButton::Left) {
+                                    s.selection_pointer = Some(ev.position);
+                                    s.extend_selection(ev.position)
+                                } else {
+                                    s.finish_selection()
+                                };
+                                if changed {
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    });
+                },
+            ).absolute().size_full())
             .child(grid)
             .children(pill)
                     .on_mouse_down(
@@ -1242,20 +1358,18 @@ impl Gx {
                                 cx.notify();
                                 return;
                             }
-                            let p = this.grid_point(id, ev.position, cell_w, line_h);
                             if let Some(s) = this.term.by_id_mut(id) {
                                 let mut t = s.term.lock();
-                                t.selection = p.map(|(pt, side)| {
-                                    let kind = match ev.click_count {
-                                        2 => SelectionType::Semantic,
-                                        3 => SelectionType::Lines,
-                                        _ => SelectionType::Simple,
-                                    };
-                                    Selection::new(kind, pt, side)
-                                });
+                                let (point, side) = s.selection_point(ev.position, &t);
+                                let kind = match ev.click_count {
+                                    2 => SelectionType::Semantic,
+                                    3 => SelectionType::Lines,
+                                    _ => SelectionType::Simple,
+                                };
+                                t.selection = Some(Selection::new(kind, point, side));
                                 drop(t);
-                                s.selecting = true;
-                                s.sel_last = p;
+                                s.selection_pointer = Some(ev.position);
+                                s.sel_last = Some((point, side));
                             }
                             cx.notify();
                         }),
@@ -1290,61 +1404,59 @@ impl Gx {
                             this.report_mouse(id, ev.position, Some(MouseButton::Right), false, ev.modifiers, cell_w, line_h);
                         }),
                     )
-                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                        // Motion and drags go to a program that asked for the mouse.
-                        if this.report_mouse(id, ev.position, ev.pressed_button, true, ev.modifiers, cell_w, line_h) {
-                            return;
-                        }
-                        if ev.pressed_button != Some(MouseButton::Left) {
-                            if let Some(s) = this.term.by_id_mut(id) {
-                                s.selecting = false;
-                            }
-                            return;
-                        }
-                        let p = this.grid_point(id, ev.position, cell_w, line_h);
-                        if let (Some((pt, side)), Some(s)) = (p, this.term.by_id_mut(id)) {
-                            // Only redraw when the selection reaches another cell.
-                            if s.selecting && s.sel_last != Some((pt, side)) {
-                                s.sel_last = Some((pt, side));
-                                if let Some(sel) = s.term.lock().selection.as_mut() {
-                                    sel.update(pt, side);
-                                }
-                                cx.notify();
-                            }
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, _| {
+                        if !this.term.by_id(id).is_some_and(|s| s.selection_pointer.is_some()) {
+                            this.report_mouse(id, ev.position, ev.pressed_button, true, ev.modifiers, cell_w, line_h);
                         }
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &gpui::MouseUpEvent, _, cx| {
-                            if this.report_mouse(id, ev.position, Some(MouseButton::Left), false, ev.modifiers, cell_w, line_h) {
-                                return;
+                            if this.term.by_id_mut(id).is_some_and(|s| s.finish_selection()) {
+                                cx.notify();
+                            } else {
+                                this.report_mouse(id, ev.position, Some(MouseButton::Left), false, ev.modifiers, cell_w, line_h);
                             }
-                            if let Some(s) = this.term.by_id_mut(id) {
-                                s.selecting = false;
-                                s.sel_last = None;
-                                let mut t = s.term.lock();
-                                if t.selection.as_ref().is_some_and(|sel| sel.is_empty()) {
-                                    t.selection = None;
-                                }
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if this.term.by_id_mut(id).is_some_and(|s| s.finish_selection()) {
+                                cx.notify();
                             }
-                            cx.notify();
                         }),
                     )
                     .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
-                        // Trackpads send fractions of a line: keep the rest for next time.
-                        let dy = f32::from(ev.delta.pixel_delta(gpui::px(line_h)).y);
-                        this.term.scroll_acc += dy / line_h;
-                        let lines = this.term.scroll_acc.trunc() as i32;
+                        let delta = f32::from(ev.delta.pixel_delta(gpui::px(line_h)).y) / line_h;
                         cx.stop_propagation();
-                        if lines == 0 {
+                        if delta == 0. {
                             return;
                         }
-                        this.term.scroll_acc -= lines as f32;
                         let cell = this.screen_cell(id, ev.position, cell_w, line_h);
                         if let Some(s) = this.term.by_id_mut(id) {
                             let mode = *s.term.lock().mode();
+                            let mouse = mode.intersects(TermMode::MOUSE_MODE) && !ev.modifiers.shift;
+                            let alternate = mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL);
+                            if s.selection_pointer.is_some() || !(mouse || alternate) {
+                                s.program_scroll = 0.;
+                                if s.scroll_viewport(delta) {
+                                    if s.selection_pointer.is_some() {
+                                        s.selection_pointer = Some(ev.position);
+                                        s.extend_selection(ev.position);
+                                    }
+                                    cx.notify();
+                                }
+                                return;
+                            }
+                            s.program_scroll += delta;
+                            let lines = s.program_scroll.trunc() as i32;
+                            if lines == 0 {
+                                return;
+                            }
+                            s.program_scroll -= lines as f32;
                             let n = lines.unsigned_abs().min(10);
-                            if mode.intersects(TermMode::MOUSE_MODE) && !ev.modifiers.shift {
+                            if mouse {
                                 // The wheel as mouse buttons 4 and 5.
                                 if let Some((col, row)) = cell {
                                     let button = if lines > 0 { 64 } else { 65 };
@@ -1354,7 +1466,7 @@ impl Gx {
                                         }
                                     }
                                 }
-                            } else if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+                            } else {
                                 // Full-screen programs (less, man) scroll with arrow keys.
                                 let app = mode.contains(TermMode::APP_CURSOR);
                                 let key: &'static [u8] = match (lines > 0, app) {
@@ -1366,11 +1478,8 @@ impl Gx {
                                 for _ in 0..n {
                                     s.write(key);
                                 }
-                            } else {
-                                s.term.lock().scroll_display(Scroll::Delta(lines));
                             }
                         }
-                        cx.notify();
                     }))
             .into_any_element()
     }
@@ -1436,19 +1545,6 @@ impl Gx {
         s.mouse_last = if pressed { Some((col, row, code)) } else { None };
         s.term.lock().selection = None;
         true
-    }
-
-    fn grid_point(&self, id: u64, pos: Point<Pixels>, cell_w: f32, line_h: f32) -> Option<(GridPoint, Side)> {
-        let s = self.term.tabs.iter().find(|s| s.id == id)?;
-        let o = s.origin.get();
-        let x = f32::from(pos.x - o.x).max(0.);
-        let y = f32::from(pos.y - o.y).max(0.);
-        let (cols, rows) = s.size;
-        let col = ((x / cell_w) as usize).min(cols.saturating_sub(1));
-        let row = ((y / line_h) as usize).min(rows.saturating_sub(1));
-        let side = if (x / cell_w).fract() < 0.5 { Side::Left } else { Side::Right };
-        let offset = s.term.lock().grid().display_offset() as i32;
-        Some((GridPoint::new(Line(row as i32 - offset), Column(col)), side))
     }
 
     fn render_terminal_header(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -1608,7 +1704,7 @@ impl Gx {
     /// The "Add to Chat ⌘L" pill at the end of a finished selection.
     fn render_add_to_chat(&self, cell_w: f32, line_h: f32, grid_w: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let s = self.term.tabs.get(self.term.active)?;
-        if s.selecting {
+        if s.selection_pointer.is_some() {
             return None;
         }
         let term = s.term.lock();
@@ -1626,7 +1722,7 @@ impl Gx {
                 .id("term-add-to-chat")
                 .absolute()
                 .left(gpui::px(x))
-                .top(gpui::px(y.max(0.)))
+                .top(gpui::px((y - s.scroll_fraction * line_h).max(0.)))
                 .flex()
                 .items_center()
                 .gap_2()
@@ -1793,13 +1889,32 @@ impl Gx {
     }
 }
 
+/// Alacritty keeps a whole-row offset. Its first row can be partly clipped.
+fn scroll_position(offset: i32, fraction: f32, delta: f32, history: usize) -> (i32, f32) {
+    let position = (f64::from(offset) - f64::from(fraction) + f64::from(delta)).clamp(0., history as f64);
+    let offset = position.ceil();
+    (offset as i32, (offset - position) as f32)
+}
+
+/// One step per UI tick while the pointer is held outside the grid.
+fn selection_edge_scroll(row: f32, rows: f32) -> Option<f32> {
+    if row < 0. {
+        Some((1. - row).min(8.))
+    } else if row >= rows {
+        Some(-(1. + row - rows).min(8.))
+    } else {
+        None
+    }
+}
+
 // ---------- drawing ----------
 
-fn render_grid(s: &Session, focused: bool, cell_w: f32, line_h: f32, font_size: f32, scale: f32, pics: &mut Pictures) -> gpui::AnyElement {
+fn render_grid(s: &mut Session, focused: bool, cell_w: f32, line_h: f32, font_size: f32, scale: f32, pics: &mut Pictures) -> gpui::AnyElement {
     let (below, above) = render_pictures(s, cell_w, line_h, scale, pics);
     let term = s.term.lock();
     let content = term.renderable_content();
     let offset = content.display_offset as i32;
+    let fraction = if offset == 0 { 0. } else { s.scroll_fraction };
     let selection = content.selection;
     let cursor = content.cursor.point;
     let shape = content.cursor.shape;
@@ -1813,97 +1928,44 @@ fn render_grid(s: &Session, focused: bool, cell_w: f32, line_h: f32, font_size: 
     let font = gpui::font(FONT);
     let bold = gpui::Font { weight: FontWeight::BOLD, ..font.clone() };
 
-    let mut lines = Vec::with_capacity(rows);
-    for row in 0..rows {
-        let line = Line(row as i32 - offset);
-        // A row is drawn in pieces, each pinned to its column: plain text in
-        // one piece, and each run of wide or uncommon characters (CJK, emoji,
-        // icons) in its own, so a glyph from a fallback font that's wider or
-        // narrower than a cell can't push the rest of the row out of line.
-        let mut pieces: Vec<gpui::AnyElement> = Vec::new();
-        let mut piece = Piece::new(0, false);
-        for col in 0..cols {
-            let cell = &grid[line][Column(col)];
-            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                continue;
-            }
-            let mut fg = resolve(cell.fg, colors, true);
-            let mut bg = match cell.bg {
-                Color::Named(NamedColor::Background) => None,
-                c => Some(resolve(c, colors, false)),
-            };
-            if cell.flags.contains(Flags::DIM) {
-                fg.a *= 0.6;
-            }
-            if cell.flags.contains(Flags::INVERSE) {
-                let b = bg.unwrap_or_else(term_bg);
-                bg = Some(fg);
-                fg = b;
-            }
-            let point = GridPoint::new(line, Column(col));
-            if selection.is_some_and(|r| r.contains(point)) {
-                bg = Some(selection_bg());
-            }
-            if block && point == cursor {
-                bg = Some(default_fg);
-                fg = term_bg();
-            }
-            if cell.flags.contains(Flags::HIDDEN) {
-                fg = bg.unwrap_or_else(term_bg);
-            }
-            let c = if cell.c == '\0' || cell.c == '\t' { ' ' } else { cell.c };
-            let wide = cell.flags.contains(Flags::WIDE_CHAR);
-            let odd = wide || !fits_cell(c);
-            if odd != piece.odd || wide {
-                piece.flush(&mut pieces, cell_w);
-                piece = Piece::new(col, odd);
-            }
-            let start = piece.text.len();
-            piece.text.push(c);
-            if let Some(z) = cell.zerowidth() {
-                piece.text.extend(z.iter());
-            }
-            piece.cells += if wide { 2 } else { 1 };
-            let len = piece.text.len() - start;
-            let f = if cell.flags.intersects(Flags::BOLD | Flags::DIM_BOLD) { &bold } else { &font };
-            let mut f = f.clone();
-            if cell.flags.contains(Flags::ITALIC) {
-                f.style = FontStyle::Italic;
-            }
-            let underline = cell.flags.intersects(Flags::ALL_UNDERLINES).then_some(UnderlineStyle {
-                thickness: gpui::px(1.),
-                color: Some(fg),
-                wavy: cell.flags.contains(Flags::UNDERCURL),
-            });
-            let strike = cell
-                .flags
-                .contains(Flags::STRIKEOUT)
-                .then_some(StrikethroughStyle { thickness: gpui::px(1.), color: Some(fg) });
-            if piece.odd && piece.bg.is_none() {
-                piece.bg = bg;
-            }
-            let run = TextRun { len, font: f, color: fg, background_color: bg, underline, strikethrough: strike };
-            match piece.runs.last_mut() {
-                Some(last)
-                    if last.font == run.font
-                        && last.color == run.color
-                        && last.background_color == run.background_color
-                        && last.underline == run.underline
-                        && last.strikethrough == run.strikethrough =>
-                {
-                    last.len += len
-                }
-                _ => piece.runs.push(run),
-            }
-            // Anything after a wide character starts a new piece at its own column.
-            if wide {
-                piece.flush(&mut pieces, cell_w);
-                piece = Piece::new(col + 2, false);
-            }
-        }
-        piece.flush(&mut pieces, cell_w);
-        lines.push(div().relative().h(gpui::px(line_h)).w_full().children(pieces).into_any_element());
+    let cache = &mut s.row_cache;
+    let palette = std::array::from_fn(|index| colors[index]);
+    let dark = theme::is_dark();
+    if cache.dark != dark || cache.palette != palette {
+        cache.rows.clear();
+        cache.dark = dark;
+        cache.palette = palette;
     }
+    let first = -offset;
+    let end = first + rows as i32 + i32::from(fraction > 0.);
+    cache.rows.retain(|row, _| (first..end).contains(row));
+    for row in first..end {
+        let line = Line(row);
+        let cells = &grid[line];
+        let selected = selection.filter(|r| r.start.line <= line && line <= r.end.line).map(|r| {
+            let start = if r.is_block || r.start.line == line { r.start.column.0 } else { 0 };
+            let end = if r.is_block || r.end.line == line { r.end.column.0 } else { cols - 1 };
+            (start, end)
+        });
+        let cursor_col = (block && cursor.line == line).then_some(cursor.column.0);
+        let cached = cache.rows.entry(row).or_default();
+        if cached.selected != selected || cached.cursor != cursor_col || &cached.cells != cells {
+            cached.pieces = style_row(cells, selected, cursor_col, colors, &font, &bold);
+            cached.cells = cells.clone();
+            cached.selected = selected;
+            cached.cursor = cursor_col;
+        }
+    }
+    drop(term);
+    let lines = (first..end).map(|row| {
+        let y = ((row - first) as f32 - fraction) * line_h;
+        div()
+            .absolute()
+            .top(gpui::px(y))
+            .h(gpui::px(line_h))
+            .w_full()
+            .children(cache.rows[&row].pieces.iter().map(|piece| piece.render(cell_w)))
+    });
 
     // The cursor when it isn't an inverted block: a bar, an underline, or a
     // hollow box (also how it shows while the terminal doesn't have the keyboard).
@@ -1921,6 +1983,9 @@ fn render_grid(s: &Session, focused: bool, cell_w: f32, line_h: f32, font_size: 
 
     div()
         .relative()
+        .w_full()
+        .h(gpui::px(rows as f32 * line_h))
+        .overflow_hidden()
         .font_family(FONT)
         .text_size(gpui::px(font_size))
         .line_height(gpui::px(line_h))
@@ -1932,6 +1997,122 @@ fn render_grid(s: &Session, focused: bool, cell_w: f32, line_h: f32, font_size: 
         .into_any_element()
 }
 
+#[derive(Default)]
+struct CachedRow {
+    cells: Row<Cell>,
+    selected: Option<(usize, usize)>,
+    cursor: Option<usize>,
+    pieces: Vec<StyledPiece>,
+}
+
+struct RowCache {
+    dark: bool,
+    palette: [Option<alacritty_terminal::vte::ansi::Rgb>; color::COUNT],
+    rows: std::collections::HashMap<i32, CachedRow>,
+}
+
+impl Default for RowCache {
+    fn default() -> Self {
+        Self { dark: false, palette: [None; color::COUNT], rows: Default::default() }
+    }
+}
+
+fn style_row(
+    cells: &Row<Cell>,
+    selected: Option<(usize, usize)>,
+    cursor: Option<usize>,
+    colors: &color::Colors,
+    font: &gpui::Font,
+    bold: &gpui::Font,
+) -> Vec<StyledPiece> {
+    // A row is drawn in pieces, each pinned to its column: plain text in
+    // one piece, and each run of wide or uncommon characters (CJK, emoji,
+    // icons) in its own, so a glyph from a fallback font that's wider or
+    // narrower than a cell can't push the rest of the row out of line.
+    let mut pieces = Vec::new();
+    let mut piece = Piece::new(0, false);
+    for col in 0..cells.len() {
+        let cell = &cells[Column(col)];
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+        let mut fg = resolve(cell.fg, colors, true);
+        let mut bg = match cell.bg {
+            Color::Named(NamedColor::Background) => None,
+            c => Some(resolve(c, colors, false)),
+        };
+        if cell.flags.contains(Flags::DIM) {
+            fg.a *= 0.6;
+        }
+        if cell.flags.contains(Flags::INVERSE) {
+            let b = bg.unwrap_or_else(term_bg);
+            bg = Some(fg);
+            fg = b;
+        }
+        if selected.is_some_and(|(start, end)| start <= col && col <= end) {
+            bg = Some(selection_bg());
+        }
+        if cursor == Some(col) {
+            bg = Some(term_fg());
+            fg = term_bg();
+        }
+        if cell.flags.contains(Flags::HIDDEN) {
+            fg = bg.unwrap_or_else(term_bg);
+        }
+        let c = if cell.c == '\0' || cell.c == '\t' { ' ' } else { cell.c };
+        let wide = cell.flags.contains(Flags::WIDE_CHAR);
+        let odd = wide || !fits_cell(c);
+        if odd != piece.odd || wide {
+            piece.flush(&mut pieces);
+            piece = Piece::new(col, odd);
+        }
+        let start = piece.text.len();
+        piece.text.push(c);
+        if let Some(z) = cell.zerowidth() {
+            piece.text.extend(z.iter());
+        }
+        piece.cells += if wide { 2 } else { 1 };
+        let len = piece.text.len() - start;
+        let f = if cell.flags.intersects(Flags::BOLD | Flags::DIM_BOLD) { bold } else { font };
+        let mut f = f.clone();
+        if cell.flags.contains(Flags::ITALIC) {
+            f.style = FontStyle::Italic;
+        }
+        let underline = cell.flags.intersects(Flags::ALL_UNDERLINES).then_some(UnderlineStyle {
+            thickness: gpui::px(1.),
+            color: Some(fg),
+            wavy: cell.flags.contains(Flags::UNDERCURL),
+        });
+        let strike = cell
+            .flags
+            .contains(Flags::STRIKEOUT)
+            .then_some(StrikethroughStyle { thickness: gpui::px(1.), color: Some(fg) });
+        if piece.odd && piece.bg.is_none() {
+            piece.bg = bg;
+        }
+        let run = TextRun { len, font: f, color: fg, background_color: bg, underline, strikethrough: strike };
+        match piece.runs.last_mut() {
+            Some(last)
+                if last.font == run.font
+                    && last.color == run.color
+                    && last.background_color == run.background_color
+                    && last.underline == run.underline
+                    && last.strikethrough == run.strikethrough =>
+            {
+                last.len += len
+            }
+            _ => piece.runs.push(run),
+        }
+        // Anything after a wide character starts a new piece at its own column.
+        if wide {
+            piece.flush(&mut pieces);
+            piece = Piece::new(col + 2, false);
+        }
+    }
+    piece.flush(&mut pieces);
+    pieces
+}
+
 /// The pictures on screen, as elements under the text (z < 0) and over it.
 fn render_pictures(s: &Session, cell_w: f32, line_h: f32, scale: f32, pics: &mut Pictures) -> (Vec<gpui::AnyElement>, Vec<gpui::AnyElement>) {
     let (history, offset, rows, alt) = {
@@ -1939,6 +2120,7 @@ fn render_pictures(s: &Session, cell_w: f32, line_h: f32, scale: f32, pics: &mut
         let g = t.grid();
         (g.history_size() as i64, g.display_offset() as i64, g.screen_lines() as i64, t.mode().contains(TermMode::ALT_SCREEN))
     };
+    let fraction = if offset == 0 { 0. } else { s.scroll_fraction };
     let gfx = s.graphics.lock().unwrap();
     // Forget uploads of images the program has deleted.
     let gone: Vec<(u64, u32)> = pics.uploaded.keys().filter(|(tab, id)| *tab == s.id && !gfx.images.contains_key(id)).copied().collect();
@@ -1964,7 +2146,7 @@ fn render_pictures(s: &Session, cell_w: f32, line_h: f32, scale: f32, pics: &mut
         }
         let w = if p.cols > 0 { p.cols as f32 * cell_w } else { sw as f32 / scale };
         let h = if p.rows > 0 { p.rows as f32 * line_h } else { sh as f32 / scale };
-        let top = row as f32 * line_h + p.y_off as f32 / scale;
+        let top = (row as f32 - fraction) * line_h + p.y_off as f32 / scale;
         if top + h < 0. || top > rows as f32 * line_h {
             continue;
         }
@@ -2023,20 +2205,37 @@ impl Piece {
         Piece { col, cells: 0, odd, text: String::new(), runs: Vec::new(), bg: None }
     }
 
-    fn flush(&mut self, out: &mut Vec<gpui::AnyElement>, cell_w: f32) {
-        if self.text.is_empty() {
-            return;
+    fn flush(&mut self, out: &mut Vec<StyledPiece>) {
+        if !self.text.is_empty() {
+            out.push(StyledPiece {
+                col: self.col,
+                width: self.odd.then_some(self.cells),
+                text: std::mem::take(&mut self.text).into(),
+                runs: std::mem::take(&mut self.runs),
+                bg: self.bg,
+            });
         }
-        let text = std::mem::take(&mut self.text);
-        let runs = std::mem::take(&mut self.runs);
+    }
+}
+
+struct StyledPiece {
+    col: usize,
+    width: Option<usize>,
+    text: SharedString,
+    runs: Vec<TextRun>,
+    bg: Option<Hsla>,
+}
+
+impl StyledPiece {
+    fn render(&self, cell_w: f32) -> gpui::AnyElement {
         let mut d = div().absolute().top_0().left(gpui::px(self.col as f32 * cell_w)).whitespace_nowrap();
-        if self.odd {
-            d = d.w(gpui::px(self.cells as f32 * cell_w)).overflow_hidden();
+        if let Some(width) = self.width {
+            d = d.w(gpui::px(width as f32 * cell_w)).overflow_hidden();
             if let Some(bg) = self.bg {
                 d = d.bg(bg);
             }
         }
-        out.push(d.child(StyledText::new(text).with_runs(runs)).into_any_element());
+        d.child(StyledText::new(self.text.clone()).with_runs(self.runs.clone())).into_any_element()
     }
 }
 
@@ -2259,6 +2458,60 @@ mod tests {
 
     fn ks(s: &str) -> Keystroke {
         Keystroke::parse(s).unwrap()
+    }
+
+    #[test]
+    fn viewport_scroll_keeps_fractional_motion_and_clamps_at_ends() {
+        assert_eq!(scroll_position(0, 0., 0.25, 10), (1, 0.75));
+        assert_eq!(scroll_position(1, 0.75, 1., 10), (2, 0.75));
+        assert_eq!(scroll_position(2, 0.75, -1., 10), (1, 0.75));
+        assert_eq!(scroll_position(1, 0.75, -0.5, 10), (0, 0.));
+        assert_eq!(scroll_position(10, 0.25, 5., 10), (10, 0.));
+        assert_eq!(scroll_position(0, 0., 0.25, 0), (0, 0.));
+    }
+
+    #[test]
+    fn dragging_above_the_viewport_copies_scrollback() {
+        let (events, rx) = mpsc::channel();
+        let mut term = Term::new(Config::default(), &Size { cols: 12, rows: 2 }, Listener(events));
+        let mut parser: alacritty_terminal::vte::ansi::Processor = Default::default();
+        parser.advance(&mut term, b"first\r\nsecond\r\nthird\r\nfourth");
+        let mut session = Session {
+            id: 1,
+            term: Arc::new(FairMutex::new(term)),
+            tx: Tx::Own(mpsc::channel().0),
+            graphics: Default::default(),
+            events: rx,
+            title: String::new(),
+            remote: None,
+            size: (12, 2),
+            cell: (8., 16.),
+            exited: false,
+            exit_code: None,
+            command: None,
+            selection_pointer: None,
+            logical_cell: (8., 16.),
+            scroll_fraction: 0.,
+            program_scroll: 0.,
+            row_cache: Default::default(),
+            sel_last: None,
+            mouse_last: None,
+            focus_in: None,
+            keep: None,
+            origin: Default::default(),
+        };
+        let start = gpui::point(gpui::px(48.), gpui::px(24.));
+        {
+            let mut term = session.term.lock();
+            let (point, side) = session.selection_point(start, &term);
+            term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+        }
+        let above = gpui::point(gpui::px(0.), gpui::px(-16.));
+        session.selection_pointer = Some(above);
+        assert!(session.scroll_viewport(selection_edge_scroll(-1., 2.).unwrap()));
+        assert!(session.extend_selection(above));
+        assert!(session.finish_selection());
+        assert_eq!(session.term.lock().selection_to_string().as_deref(), Some("first\nsecond\nthird\nfourth"));
     }
 
     #[test]

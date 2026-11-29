@@ -325,6 +325,7 @@ fn handle_authorized(msg: &Value, inbox: &Mutex<VecDeque<Call>>, authorization: 
                     access.calls.push((id.clone(), name.clone(), Arc::downgrade(&cancelled)));
                 }
                 inbox.lock().unwrap().push_back(Call { tool: name, args, reply: tx, cancelled: cancelled.clone() });
+                crate::wake::poke();
                 let outcome = rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| {
                     cancelled.store(true, Ordering::Release);
                     Err("gx didn't answer in time".into())
@@ -368,6 +369,7 @@ fn call_desktop(name: &str, args: &Value, desktop: &Desktop, inbox: &Mutex<VecDe
             reply: tx,
             cancelled: Arc::new(AtomicBool::new(false)),
         });
+        crate::wake::poke();
         match rx.recv_timeout(CONSENT_WAIT) {
             Ok(Ok(_)) => desktop.grant(&consent.key),
             Ok(Err(e)) => return Err(e),

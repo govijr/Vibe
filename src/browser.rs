@@ -473,6 +473,19 @@ impl Browser {
 
     /// Run queued tool calls and time out slow page loads. Returns true when
     /// gx needs to draw again (for one, to open the panel).
+    /// Work under way that needs ticking at display rate.
+    pub fn busy(&self) -> bool {
+        self.active_call.is_some()
+            || !self.jobs.is_empty()
+            || !self.settling.is_empty()
+            || !self.queued.is_empty()
+            || !self.load_waiters.is_empty()
+            || !self.evals.is_empty()
+            || !self.shots.lock().unwrap().is_empty()
+            || self.tab.loading
+            || self.tabs.iter().any(|t| t.loading)
+    }
+
     pub fn service(&mut self) -> bool {
         let now = Instant::now();
         let mut changed = false;

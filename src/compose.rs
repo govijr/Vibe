@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{Image, ImageFormat};
 use serde_json::{json, Value};
 
@@ -22,6 +23,15 @@ pub enum Attachment {
 }
 
 impl Attachment {
+    pub fn from_image_data(mime_type: &str, data: &str, number: usize) -> Option<Self> {
+        let format = ImageFormat::from_mime_type(mime_type)?;
+        let bytes = STANDARD.decode(data).ok().filter(|bytes| !bytes.is_empty())?;
+        Some(Self::Image {
+            name: format!("Image {number}"),
+            image: Arc::new(Image::from_bytes(format, bytes)),
+        })
+    }
+
     pub fn name(&self) -> String {
         match self {
             Attachment::Image { name, .. } => name.clone(),
@@ -76,6 +86,134 @@ impl Attachment {
                 "type": "text",
                 "text": format!("For context, an earlier conversation, \"{title}\":\n\n<conversation>\n{}\n</conversation>", text.trim_end()),
             }),
+        }
+    }
+}
+
+/// Codex history can replay an image as a data URL inside a text block.
+pub fn restore_prompt_images(prompt: &mut String, attachments: &mut Vec<Attachment>) {
+    const MARKER: &str = "[@image](data:";
+    let Some((text, rest)) = prompt.split_once(MARKER) else { return };
+    let mut display = text.to_owned();
+    for part in rest.split(MARKER) {
+        if let Some((url, following)) = part.split_once(')')
+            && let Some((mime_type, data)) = url.split_once(";base64,")
+            && mime_type.starts_with("image/")
+        {
+            match Attachment::from_image_data(mime_type, data, attachments.len() + 1) {
+                Some(image) => attachments.push(image),
+                None => display.push_str("[Image unavailable]"),
+            }
+            display.push_str(following);
+        } else {
+            display.push_str(MARKER);
+            display.push_str(part);
+        }
+    }
+    if display != *prompt {
+        *prompt = display;
+    }
+}
+
+#[cfg(target_os = "macos")]
+// objc's msg_send! checks a cfg this crate doesn't declare.
+#[allow(unexpected_cfgs)]
+pub mod mac_pasteboard {
+    use gpui::{Image, ImageFormat};
+    use objc::{class, msg_send, runtime::Object, sel, sel_impl};
+    use std::{ptr, slice};
+
+    type Id = *mut Object;
+    const PNG_FILE_TYPE: usize = 4; // NSBitmapImageFileTypePNG
+
+    pub fn images() -> Vec<Image> {
+        read_images(unsafe { msg_send![class!(NSPasteboard), generalPasteboard] })
+    }
+
+    fn read_images(pasteboard: Id) -> Vec<Image> {
+        if pasteboard.is_null() {
+            return Vec::new();
+        }
+        // GPUI returns text as soon as a text representation exists. Ask AppKit
+        // for images independently so mixed clipboard items still attach.
+        unsafe {
+            let classes: Id = msg_send![class!(NSArray), arrayWithObject: class!(NSImage)];
+            let images: Id = msg_send![pasteboard, readObjectsForClasses: classes options: ptr::null_mut::<Object>()];
+            if images.is_null() {
+                return Vec::new();
+            }
+            let count: usize = msg_send![images, count];
+            (0..count)
+                .filter_map(|index| png_image(msg_send![images, objectAtIndex: index]))
+                .collect()
+        }
+    }
+
+    fn png_image(image: Id) -> Option<Image> {
+        unsafe {
+            let tiff: Id = msg_send![image, TIFFRepresentation];
+            if tiff.is_null() {
+                return None;
+            }
+            let bitmap: Id = msg_send![class!(NSBitmapImageRep), imageRepWithData: tiff];
+            if bitmap.is_null() {
+                return None;
+            }
+            let properties: Id = msg_send![class!(NSDictionary), dictionary];
+            let png: Id = msg_send![bitmap, representationUsingType: PNG_FILE_TYPE properties: properties];
+            if png.is_null() {
+                return None;
+            }
+            let bytes: *const u8 = msg_send![png, bytes];
+            let len: usize = msg_send![png, length];
+            if bytes.is_null() || len == 0 {
+                return None;
+            }
+            Some(Image::from_bytes(ImageFormat::Png, slice::from_raw_parts(bytes, len).to_vec()))
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn reads_an_image_even_with_plain_text_on_the_pasteboard() {
+        use image::{DynamicImage, ImageFormat as Encoding, Rgba, RgbaImage};
+        use std::io::Cursor;
+
+        unsafe {
+            let pool: Id = msg_send![class!(NSAutoreleasePool), new];
+            let pasteboard: Id = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
+            assert!(!pasteboard.is_null(), "the test needs access to the macOS pasteboard service");
+            let text: Id = msg_send![class!(NSString), stringWithUTF8String: c"public.utf8-plain-text".as_ptr()];
+            let label: Id = msg_send![class!(NSString), stringWithUTF8String: c"Screenshot".as_ptr()];
+            let png_type: Id = msg_send![class!(NSString), stringWithUTF8String: c"public.png".as_ptr()];
+            let item: Id = msg_send![class!(NSPasteboardItem), new];
+            let _: bool = msg_send![item, setString: label forType: text];
+            let _: isize = msg_send![pasteboard, clearContents];
+            let items: Id = msg_send![class!(NSArray), arrayWithObject: item];
+            let _: bool = msg_send![pasteboard, writeObjects: items];
+            let text_only = read_images(pasteboard);
+
+            let original = RgbaImage::from_pixel(2, 2, Rgba([100, 50, 25, 255]));
+            let mut encoded = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(original.clone()).write_to(&mut encoded, Encoding::Png).unwrap();
+            let encoded = encoded.into_inner();
+            let data: Id = msg_send![class!(NSData), dataWithBytes: encoded.as_ptr() length: encoded.len()];
+            let mixed_item: Id = msg_send![class!(NSPasteboardItem), new];
+            let _: bool = msg_send![mixed_item, setString: label forType: text];
+            let _: bool = msg_send![mixed_item, setData: data forType: png_type];
+            let _: isize = msg_send![pasteboard, clearContents];
+            let items: Id = msg_send![class!(NSArray), arrayWithObject: mixed_item];
+            let _: bool = msg_send![pasteboard, writeObjects: items];
+            let mixed = read_images(pasteboard);
+            let _: () = msg_send![item, release];
+            let _: () = msg_send![mixed_item, release];
+            let _: () = msg_send![pasteboard, releaseGlobally];
+            let _: () = msg_send![pool, drain];
+
+            assert!(text_only.is_empty());
+            assert_eq!(mixed.len(), 1);
+            assert_eq!(mixed[0].format, ImageFormat::Png);
+            assert_eq!(image::load_from_memory(&mixed[0].bytes).unwrap().to_rgba8(), original);
         }
     }
 }

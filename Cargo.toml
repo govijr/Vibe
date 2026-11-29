@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 alacritty_terminal = "0.26.0"
+async-channel = "2"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -37,6 +38,12 @@ objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
 objc2-app-kit = { version = "0.3", features = ["NSEvent", "NSGraphicsContext", "NSResponder", "NSView", "NSWindow", "NSAppearance", "NSImage"] }
 objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSProcessInfo", "NSString", "NSDictionary", "NSData", "NSError", "NSValue", "NSArray"] }
 objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfiguration", "block2", "objc2-app-kit", "objc2-core-foundation"] }
+
+# Workspace snapshots and the pinch gesture (all already built for gpui).
+core-graphics = "0.24"
+objc = "0.2"
+block = "0.1"
+raw-window-handle = "0.6"
 
 # WebKitGTK needs GTK's main loop turned while gx runs its own.
 [target.'cfg(target_os = "linux")'.dependencies]

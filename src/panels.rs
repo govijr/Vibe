@@ -37,7 +37,7 @@ pub struct CodeSearch {
     query: String,
     regex: bool,
     case: bool,
-    due: Option<Instant>,
+    pub due: Option<Instant>,
     job: Option<Arc<AtomicBool>>,
     generation: u64,
     results: crate::code_search::Results,

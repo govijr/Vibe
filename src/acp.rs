@@ -90,6 +90,7 @@ impl Acp {
                 }
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
                     sink.lock().unwrap().push_back(Incoming::Message(v));
+                    crate::wake::poke();
                 }
             }
             // Give the stderr reader a moment to catch the last words.
@@ -99,6 +100,7 @@ impl Acp {
                 None => "The agent stopped".into(),
             };
             sink.lock().unwrap().push_back(Incoming::Closed(why));
+            crate::wake::poke();
         });
         Ok(Self { child, process_tree, stdin, next_id: 1, inbox, stderr })
     }
@@ -395,7 +397,18 @@ impl Agent {
             let args = self.launches.first().map(|l| l.args.clone()).unwrap_or_default();
             return Some((PathBuf::from(p), args));
         }
-        self.launches.iter().find_map(|l| l.resolve().map(|p| (p, l.args.clone())))
+        self.launches.iter().find_map(|l| {
+            let bin = l.resolve()?;
+            // `npx -y pkg` keeps an idle `npm exec` process (50–80 MB) alive
+            // for the agent's whole life; run npx's cached copy with node instead.
+            if l.bin == "npx" && l.args.first().is_some_and(|a| a == "-y") {
+                if let Some((node, script)) = l.args.get(1).and_then(|pkg| npx_cached(pkg)) {
+                    let args = std::iter::once(script.to_string_lossy().into_owned()).chain(l.args[2..].iter().cloned()).collect();
+                    return Some((node, args));
+                }
+            }
+            Some((bin, l.args.clone()))
+        })
     }
 
     pub fn remote_command(&self, extra: &[String]) -> String {
@@ -435,6 +448,53 @@ impl Agent {
         let args = args.into_iter().chain(extra.iter().cloned()).collect::<Vec<_>>();
         Some(crate::platform::Shell::detect().command_line(&bin, &args, &self.env()))
     }
+}
+
+/// How long a cached npx package is run directly before gx goes through
+/// npx once more, so npx can bring it up to date.
+const NPX_REFRESH: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 3600);
+
+/// npx's cached copy of `spec` (`name` or `name@version`): node and the
+/// package's bin script. None when it isn't cached yet, or it's due for
+/// npx to check for an update (this launch goes through npx then).
+fn npx_cached(spec: &str) -> Option<(PathBuf, PathBuf)> {
+    let name = match spec.strip_prefix('@') {
+        Some(rest) => &spec[..rest.find('@').map_or(spec.len(), |i| i + 1)],
+        None => spec.split('@').next()?,
+    };
+    let cache = match std::env::var_os("npm_config_cache").or_else(|| std::env::var_os("NPM_CONFIG_CACHE")) {
+        Some(c) => PathBuf::from(c),
+        None if cfg!(windows) => dirs::data_local_dir()?.join("npm-cache"),
+        None => dirs::home_dir()?.join(".npm"),
+    };
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    // The newest cache folder that has the package.
+    let (dir, manifest) = std::fs::read_dir(cache.join("_npx"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .map(|d| {
+            let m = d.join("node_modules").join(name).join("package.json");
+            (d, m)
+        })
+        .filter(|(_, m)| m.is_file())
+        .max_by_key(|(_, m)| mtime(m))?;
+    let stamp = dir.join(".gx-checked");
+    let checked = mtime(&stamp).max(mtime(&manifest))?;
+    if checked.elapsed().map_or(true, |age| age > NPX_REFRESH) {
+        let _ = std::fs::write(&stamp, b"");
+        return None;
+    }
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&manifest).ok()?).ok()?;
+    let short = name.rsplit('/').next().unwrap_or(name);
+    let bin = match &v["bin"] {
+        Value::String(b) => b.as_str(),
+        Value::Object(map) => map.get(short).or_else(|| (map.len() == 1).then(|| map.values().next()).flatten())?.as_str()?,
+        _ => return None,
+    };
+    let script = manifest.parent()?.join(bin);
+    let node = crate::platform::executable("node")?;
+    script.is_file().then_some((node, script))
 }
 
 pub fn agents_path() -> Option<PathBuf> {
