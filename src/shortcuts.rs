@@ -141,7 +141,7 @@ impl Gx {
                     .text_color(rgb(if warn { DANGER } else { FAINT }))
                     .child(note),
             );
-        self.overlay(fade_in(card, "shortcuts-in".into()).into_any_element(), 120.)
+        self.overlay(fade_in(card, "shortcuts-in".into()).into_any_element(), Some(120.))
     }
 
     fn render_shortcut_row(&self, i: usize, c: &'static Command, o: &keymap::Overrides, cx: &mut Context<Self>) -> AnyElement {

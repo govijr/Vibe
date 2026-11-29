@@ -475,6 +475,10 @@ pub fn fuzzy(s: &str, q: &str) -> Option<i64> {
 /// Project files and folders (ending in `/`) for `@` mentions, relative to the workspace. Skips hidden
 /// folders and the usual build and dependency directories.
 pub fn list_files(root: &Path) -> Vec<String> {
+    list_project_entries(root, false)
+}
+
+pub(crate) fn list_project_entries(root: &Path, show_hidden: bool) -> Vec<String> {
     const SKIP: &[&str] = &["node_modules", "target", "dist", "build", "out", "vendor", "__pycache__", "venv", "Pods", "DerivedData"];
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -484,18 +488,21 @@ pub fn list_files(root: &Path) -> Vec<String> {
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || SKIP.contains(&name.as_str()) {
+            if (!show_hidden && name.starts_with('.')) || matches!(name.as_str(), ".git" | ".DS_Store") || SKIP.contains(&name.as_str()) {
                 continue;
             }
             let Ok(ft) = e.file_type() else { continue };
+            let path = relative(root, &e.path());
+            #[cfg(windows)]
+            let path = path.replace('\\', "/");
             if ft.is_dir() {
-                out.push(format!("{}/", relative(root, &e.path())));
+                out.push(format!("{path}/"));
                 stack.push(e.path());
             } else if ft.is_file() {
-                out.push(relative(root, &e.path()));
-                if out.len() >= 20_000 {
-                    return out;
-                }
+                out.push(path);
+            }
+            if out.len() >= 20_000 {
+                return out;
             }
         }
     }

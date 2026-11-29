@@ -5,7 +5,7 @@
 //! while it's open so the lists follow the agent's edits.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Read,
     path::{Path, PathBuf},
     sync::mpsc,
@@ -58,12 +58,13 @@ pub struct EditorSettings {
     pub auto_save: AutoSave,
     pub line_numbers: bool,
     pub auto_pairs: bool,
+    pub word_wrap: bool,
     pub indentation: Indentation,
 }
 
 impl Default for EditorSettings {
     fn default() -> Self {
-        Self { auto_save: AutoSave::default(), line_numbers: true, auto_pairs: true, indentation: Indentation::default() }
+        Self { auto_save: AutoSave::default(), line_numbers: true, auto_pairs: true, word_wrap: true, indentation: Indentation::default() }
     }
 }
 
@@ -142,6 +143,65 @@ struct Node {
     children: Vec<Node>,
 }
 
+struct FileMenu {
+    path: String,
+    directory: bool,
+    position: gpui::Point<gpui::Pixels>,
+}
+
+#[derive(Clone, Copy)]
+enum FileMenuAction {
+    NewFile,
+    NewFolder,
+    Rename,
+    Delete,
+    CopyPath,
+    CopyRelativePath,
+    Reveal,
+    Refresh,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum FileNameEdit {
+    NewFile(String),
+    NewFolder(String),
+    Rename(String),
+}
+
+impl FileNameEdit {
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::NewFile(_) => "New file",
+            Self::NewFolder(_) => "New folder",
+            Self::Rename(_) => "Rename",
+        }
+    }
+}
+
+enum FileChange {
+    Create { path: String, directory: bool },
+    Rename { from: String, to: String },
+    Delete(String),
+}
+
+fn parent_path(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+fn named_child(parent: &str, name: &str) -> Result<String, String> {
+    if name.trim().is_empty() || matches!(name, "." | "..") || name.eq_ignore_ascii_case(".git")
+        || name.contains('/') || name.chars().any(char::is_control)
+        || (cfg!(windows) && (name.ends_with([' ', '.']) || name.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])))
+    {
+        return Err("Enter a single valid file or folder name.".into());
+    }
+    Ok(if parent.is_empty() { name.into() } else { format!("{parent}/{name}") })
+}
+
+fn path_within(path: &str, ancestor: &str) -> bool {
+    path == ancestor || path.strip_prefix(ancestor).is_some_and(|tail| tail.starts_with('/'))
+}
+
 struct Viewed {
     path: String,
     lang: String,
@@ -206,19 +266,36 @@ pub struct Workbench {
     last_poll: Option<Instant>,
     notice: Option<(String, Instant)>,
     tree: Option<Vec<Node>>,
+    file_menu: Option<FileMenu>,
+    pub(crate) file_error: Option<String>,
+    pub(crate) file_busy: bool,
+    tree_revision: u64,
     dirs_open: HashSet<String>,
+    pub file: FileBuffer,
+    file_tabs: BTreeMap<u64, FileBuffer>,
+    next_file_id: u64,
+    file_epoch: u64,
+    file_tab_scroll: ScrollHandle,
+    pub editing_code: bool,
+    last_disk_check: Option<Instant>,
+    loading_tree: bool,
+    /// The file list was asked for since the folder last changed.
+    tree_requested: bool,
+    file_request: u64,
+}
+
+#[derive(Default)]
+pub struct FileBuffer {
+    id: u64,
     viewing: Option<Viewed>,
     pub code: Editor,
     saved: String,
-    pub editing_code: bool,
     code_scroll: ScrollHandle,
     mtime: Option<SystemTime>,
-    last_disk_check: Option<Instant>,
-    loading_tree: bool,
     remote_save: Option<RemoteSave>,
     save_conflict: bool,
     save_due: Option<Instant>,
-    file_request: u64,
+    close_when_saved: bool,
 }
 
 struct RemoteSave {
@@ -226,7 +303,88 @@ struct RemoteSave {
     quiet: bool,
 }
 
+impl FileBuffer {
+    fn path(&self) -> Option<&str> {
+        self.viewing.as_ref().map(|file| file.path.as_str())
+    }
+
+    fn dirty(&self) -> bool {
+        self.viewing.as_ref().is_some_and(|file| file.note.is_none()) && self.code.text != self.saved
+    }
+
+    fn auto_save_ready(&self, now: Instant) -> bool {
+        self.save_due.is_some_and(|due| now >= due)
+            && self.remote_save.is_none()
+            && self.code.ime_marked().is_none()
+    }
+
+    fn save(&mut self, dir: &Directory, quiet: bool) -> Option<String> {
+        if self.remote_save.is_some() {
+            return None;
+        }
+        self.save_due = None;
+        if !self.dirty() || (quiet && self.save_conflict) {
+            return None;
+        }
+        let v = self.viewing.as_ref()?;
+        if dir.host.is_some() {
+            let (dir, rel) = (dir.clone(), v.path.clone());
+            let (before, after) = (self.saved.clone(), self.code.text.clone());
+            let (tx, rx) = mpsc::channel();
+            self.remote_save = Some(RemoteSave { result: rx, quiet });
+            std::thread::spawn(move || {
+                let result = dir.write_remote_file(&rel, before, &after);
+                let _ = tx.send((after, result));
+            });
+            return (!quiet).then(|| "Saving to remote host…".into());
+        }
+        let path = dir.path.join(&v.path);
+        let name = file_name(&v.path);
+        match write_local_file(&path, self.saved.as_bytes(), self.code.text.as_bytes()) {
+            Ok(true) => {
+                self.save_conflict = false;
+                self.saved.clone_from(&self.code.text);
+                self.mtime = mtime(&path);
+                (!quiet).then(|| format!("Saved {name}"))
+            }
+            Ok(false) => {
+                self.save_conflict = true;
+                Some(format!("{name} changed on disk. Copy your edits and reload to review the changes."))
+            }
+            Err(e) => Some(format!("Couldn't save {name}: {e}")),
+        }
+    }
+
+    fn poll_save(&mut self, notice: &mut Option<String>) -> bool {
+        let Some(save) = &self.remote_save else { return false };
+        let message = match save.result.try_recv() {
+            Ok((text, Ok(()))) => {
+                self.save_conflict = false;
+                self.saved = text;
+                (!save.quiet).then(|| "Saved to remote host".into())
+            }
+            Ok((_, Err(error))) => {
+                self.save_conflict = error.contains("The file changed on the host.");
+                Some(error)
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Some("The remote save stopped unexpectedly".into()),
+            Err(mpsc::TryRecvError::Empty) => return false,
+        };
+        if message.is_some() {
+            *notice = message;
+        }
+        self.remote_save = None;
+        true
+    }
+}
+
 impl Workbench {
+    /// The file open in the editor, relative to the workspace.
+    pub fn viewing_path(&self) -> Option<&str> {
+        matches!(self.doc, Some(Doc::File)).then_some(())?;
+        self.file.viewing.as_ref().map(|v| v.path.as_str())
+    }
+
     fn tab(&self) -> Tab {
         self.tab.unwrap_or(Tab::Changes)
     }
@@ -277,28 +435,56 @@ impl Workbench {
             return Vec::new();
         }
         let (hay, needle) = if self.find_case {
-            (self.code.text.clone(), q.clone())
+            (self.file.code.text.clone(), q.clone())
         } else {
-            (self.code.text.to_ascii_lowercase(), q.to_ascii_lowercase())
+            (self.file.code.text.to_ascii_lowercase(), q.to_ascii_lowercase())
         };
         hay.match_indices(&needle).take(5000).map(|(i, m)| i..i + m.len()).collect()
     }
 
     fn dirty(&self) -> bool {
-        matches!(self.doc, Some(Doc::File))
-            && self.viewing.as_ref().is_some_and(|v| v.note.is_none())
-            && self.code.text != self.saved
+        matches!(self.doc, Some(Doc::File)) && self.file.dirty()
     }
 
     fn schedule_save(&mut self, mode: AutoSave, now: Instant) {
-        self.save_due = (mode == AutoSave::AfterDelay && matches!(self.doc, Some(Doc::File)))
+        self.file.save_due = (mode == AutoSave::AfterDelay && matches!(self.doc, Some(Doc::File)))
             .then(|| now + AUTO_SAVE_DELAY);
     }
 
-    fn auto_save_ready(&self, now: Instant) -> bool {
-        self.save_due.is_some_and(|due| now >= due)
-            && self.remote_save.is_none()
-            && self.code.ime_marked().is_none()
+    fn files(&self) -> impl Iterator<Item = &FileBuffer> {
+        self.file_tabs.range(..self.file.id).map(|(_, file)| file)
+            .chain(std::iter::once(&self.file).filter(|file| file.viewing.is_some()))
+            .chain(self.file_tabs.range(self.file.id..).map(|(_, file)| file))
+    }
+
+    fn files_mut(&mut self) -> impl Iterator<Item = &mut FileBuffer> {
+        std::iter::once(&mut self.file).chain(self.file_tabs.values_mut())
+    }
+
+    fn file_by_path(&self, path: &str) -> Option<u64> {
+        self.files().find(|file| file.path() == Some(path)).map(|file| file.id)
+    }
+
+    fn file_by_id_mut(&mut self, id: u64) -> Option<&mut FileBuffer> {
+        if self.file.id == id && self.file.viewing.is_some() {
+            Some(&mut self.file)
+        } else {
+            self.file_tabs.get_mut(&id)
+        }
+    }
+
+    fn select_file(&mut self, id: u64) -> bool {
+        if self.file.id == id && self.file.viewing.is_some() {
+            return true;
+        }
+        let Some(file) = self.file_tabs.remove(&id) else { return false };
+        let mut previous = std::mem::replace(&mut self.file, file);
+        if previous.viewing.is_some() {
+            previous.code.selecting = false;
+            previous.code.ime_unmark();
+            self.file_tabs.insert(previous.id, previous);
+        }
+        true
     }
 }
 
@@ -313,7 +499,7 @@ fn write_local_file(path: &Path, before: &[u8], after: &[u8]) -> std::io::Result
     Ok(true)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Directory {
     path: PathBuf,
     host: Option<crate::remote::Host>,
@@ -352,14 +538,11 @@ impl Directory {
 
     fn files(&self) -> Result<Vec<String>, String> {
         if self.host.is_none() {
-            return Ok(compose::list_files(&self.path));
+            return Ok(compose::list_project_entries(&self.path, true));
         }
         let output = self.remote(r#"
-            if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-                git ls-files -z --cached --others --exclude-standard
-            else
-                find . -mindepth 1 \( -name '.*' -o -name node_modules -o -name target -o -name dist -o -name build -o -name vendor \) -prune -o -type f -print0
-            fi
+            find . -mindepth 1 \( -name .git -o -name .DS_Store -o -name node_modules -o -name target -o -name dist -o -name build -o -name out -o -name vendor -o -name __pycache__ -o -name venv -o -name Pods -o -name DerivedData \) -prune -o \
+                \( -type d -exec sh -c 'printf "%s/\000" "$@"' sh {} + -o -type f -print0 \)
         "#, None)?;
         let mut files: Vec<_> = output.split(|&byte| byte == 0)
             .filter_map(|file| std::str::from_utf8(file).ok())
@@ -370,6 +553,131 @@ impl Directory {
         files.sort();
         files.dedup();
         Ok(files)
+    }
+
+    fn change_file(&self, change: &FileChange) -> Result<(), String> {
+        if self.host.is_some() {
+            return self.remote(&remote_file_change(change)?, None).map(|_| ());
+        }
+        let local = |relative| self.local_entry(relative);
+        match change {
+            FileChange::Create { path, directory: true } => std::fs::create_dir(local(path)?),
+            FileChange::Create { path, directory: false } => {
+                std::fs::OpenOptions::new().write(true).create_new(true).open(local(path)?).map(|_| ())
+            }
+            FileChange::Rename { from, to } => rename_without_replace(&local(from)?, &local(to)?),
+            FileChange::Delete(path) => return trash(&local(path)?),
+        }.map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => "An item with that name already exists.".into(),
+            _ => e.to_string(),
+        })
+    }
+
+    fn local_entry(&self, relative: &str) -> Result<PathBuf, String> {
+        entry_path(relative)?;
+        let root = self.path.canonicalize().map_err(|e| e.to_string())?;
+        let parent = root.join(parent_path(relative)).canonicalize().map_err(|e| e.to_string())?;
+        if !parent.starts_with(&root) {
+            return Err("Expected a folder inside the workspace.".into());
+        }
+        Ok(parent.join(file_name(relative)))
+    }
+}
+
+fn entry_path(relative: &str) -> Result<String, String> {
+    if relative.split('/').any(|part| part.eq_ignore_ascii_case(".git") || part.contains('\0')
+        || (cfg!(windows) && part.contains(['\\', ':'])))
+        || !Path::new(relative).components().all(|p| matches!(p, std::path::Component::Normal(_)))
+    {
+        return Err("Expected a path inside the workspace.".into());
+    }
+    Directory::safe_file(relative)
+}
+
+fn remote_file_change(change: &FileChange) -> Result<String, String> {
+    let path = match change {
+        FileChange::Create { path, .. } | FileChange::Delete(path) => path,
+        FileChange::Rename { from, .. } => from,
+    };
+    let file = entry_path(path)?;
+    // A folder replaced by a symlink must never redirect a workspace mutation.
+    let mut parent = parent_path(path);
+    let mut guards = String::new();
+    while !parent.is_empty() {
+        let dir = entry_path(parent)?;
+        guards.push_str(&format!("[ -d {dir} ] && [ ! -L {dir} ] || exit 1\n"));
+        parent = parent_path(parent);
+    }
+    let operation = match change {
+        FileChange::Create { directory: true, .. } => format!("mkdir {file}"),
+        FileChange::Create { directory: false, .. } => format!(
+            "if [ -e {file} ] || [ -L {file} ]; then echo 'An item with that name already exists.' >&2; exit 1; fi\nset -C; : > {file}"
+        ),
+        FileChange::Delete(_) => format!("rm -rf {file}"),
+        FileChange::Rename { from, to } => {
+            if parent_path(from) != parent_path(to) {
+                return Err("Rename keeps the item in its current folder.".into());
+            }
+            let destination = entry_path(to)?;
+            format!(r#"
+                if [ -e {destination} ] || [ -L {destination} ]; then
+                    echo 'An item with that name already exists.' >&2
+                    exit 1
+                fi
+                if mv -nT --help >/dev/null 2>&1; then
+                    mv -nT {file} {destination} || exit
+                else
+                    mv -n {file} {destination} || exit
+                fi
+                if [ -e {file} ] || [ -L {file} ]; then
+                    echo 'An item with that name already exists.' >&2
+                    exit 1
+                fi
+            "#)
+        }
+    };
+    Ok(format!("{guards}{operation}"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_without_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    // On a case-insensitive volume the two names can refer to the same file.
+    let from_name = from.file_name().and_then(|name| name.to_str());
+    let to_name = to.file_name().and_then(|name| name.to_str());
+    if let (Some(a), Some(b)) = (from_name, to_name)
+        && a != b && a.eq_ignore_ascii_case(b)
+        && let (Ok(source), Ok(target)) = (from.symlink_metadata(), to.symlink_metadata())
+    {
+        use std::os::unix::fs::MetadataExt;
+        if source.dev() == target.dev() && source.ino() == target.ino() {
+            // A second spelling that exists as its own directory entry is a hard link.
+            if !std::fs::read_dir(to.parent().unwrap())?.flatten().any(|entry| entry.file_name() == b) {
+                return std::fs::rename(from, to);
+            }
+        }
+    }
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+
+#[cfg(windows)]
+fn rename_without_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let (from, to) = (wide(from), wide(to));
+    // MoveFileW fails if another item already occupies the destination.
+    if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn rename_without_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    match to.symlink_metadata() {
+        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::rename(from, to),
+        Err(e) => Err(e),
     }
 }
 
@@ -759,10 +1067,10 @@ fn auto_message(changes: &[&Change]) -> String {
 // ---------- trees ----------
 
 fn build_tree(paths: &[&str]) -> Vec<Node> {
-    fn insert(nodes: &mut Vec<Node>, parts: &[&str], prefix: String) {
+    fn insert(nodes: &mut Vec<Node>, parts: &[&str], prefix: String, leaf_is_dir: bool) {
         let Some((first, rest)) = parts.split_first() else { return };
         let path = if prefix.is_empty() { first.to_string() } else { format!("{prefix}/{first}") };
-        let dir = !rest.is_empty();
+        let dir = !rest.is_empty() || leaf_is_dir;
         let pos = match nodes.iter().position(|n| n.name == *first && n.dir == dir) {
             Some(p) => p,
             None => {
@@ -770,7 +1078,7 @@ fn build_tree(paths: &[&str]) -> Vec<Node> {
                 nodes.len() - 1
             }
         };
-        insert(&mut nodes[pos].children, rest, path);
+        insert(&mut nodes[pos].children, rest, path, leaf_is_dir);
     }
     fn sort(nodes: &mut [Node]) {
         nodes.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
@@ -780,8 +1088,10 @@ fn build_tree(paths: &[&str]) -> Vec<Node> {
     }
     let mut root = Vec::new();
     for p in paths {
-        let parts: Vec<&str> = p.split('/').collect();
-        insert(&mut root, &parts, String::new());
+        let parts: Vec<&str> = p.trim_end_matches('/').split('/').collect();
+        if parts.iter().all(|part| !matches!(*part, "" | "." | "..")) {
+            insert(&mut root, &parts, String::new(), p.ends_with('/'));
+        }
     }
     sort(&mut root);
     root
@@ -852,7 +1162,14 @@ impl Gx {
         }
     }
 
+    pub fn reset_code_horizontal_scroll(&mut self) {
+        let offset = self.bench.file.code_scroll.offset();
+        self.bench.file.code_scroll.set_offset(gpui::point(px(0.), offset.y));
+        self.bench.file.code.reveal = self.bench.editing_code;
+    }
+
     pub fn open_workbench(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.bench.file_menu = None;
         self.make_room(crate::docks::Tool::Workbench);
         self.bench.open = true;
         self.bench.tab = Some(tab);
@@ -866,7 +1183,8 @@ impl Gx {
     }
 
     pub fn close_workbench(&mut self) {
-        self.save_before_leaving_file();
+        self.bench.file_menu = None;
+        self.save_file();
         self.bench.open = false;
         self.bench.editing_message = false;
         self.bench.editing_code = false;
@@ -878,13 +1196,14 @@ impl Gx {
     pub fn reset_workbench(&mut self) {
         let open = self.bench.open;
         let tab = self.bench.tab;
-        self.bench = Workbench { open, tab, ..Default::default() };
+        self.bench = Workbench { open, tab, file_epoch: self.bench.file_epoch + 1, ..Default::default() };
     }
 
     fn load_tree(&mut self, cx: &mut Context<Self>) {
+        self.bench.tree_requested = true;
         let dir = Directory::from_view(self);
         if dir.host.is_none() {
-            let files = compose::list_files(&dir.path);
+            let files = compose::list_project_entries(&dir.path, true);
             let refs: Vec<&str> = files.iter().map(String::as_str).collect();
             self.bench.tree = Some(build_tree(&refs));
             return;
@@ -893,13 +1212,18 @@ impl Gx {
             return;
         }
         self.bench.loading_tree = true;
+        let revision = self.bench.tree_revision;
         cx.spawn(async move |this, cx| {
+            let source = dir.clone();
             let result = cx.background_executor().spawn(async move {
                 let files = dir.files()?;
                 let refs: Vec<&str> = files.iter().map(String::as_str).collect();
                 Ok::<_, String>(build_tree(&refs))
             }).await;
             let _ = this.update(cx, |this, cx| {
+                if this.bench.tree_revision != revision || Directory::from_view(this) != source {
+                    return;
+                }
                 this.bench.loading_tree = false;
                 match result {
                     Ok(tree) => this.bench.tree = Some(tree),
@@ -910,6 +1234,171 @@ impl Gx {
         }).detach();
     }
 
+    fn refresh_file_tree(&mut self, cx: &mut Context<Self>) {
+        self.bench.tree_revision += 1;
+        self.bench.loading_tree = false;
+        self.bench.last_poll = None;
+        self.load_tree(cx);
+    }
+
+    pub fn dismiss_file_menu(&mut self) -> bool {
+        self.bench.file_menu.take().is_some()
+    }
+
+    fn begin_file_name(&mut self, edit: FileNameEdit) {
+        if self.bench.file_busy {
+            return;
+        }
+        let name = match &edit {
+            FileNameEdit::Rename(path) => file_name(path).to_string(),
+            _ => String::new(),
+        };
+        self.bench.file_error = None;
+        self.open_palette(crate::panels::PaletteMode::FileName(edit), &name);
+    }
+
+    pub fn submit_file_name(&mut self, edit: FileNameEdit, cx: &mut Context<Self>) {
+        if self.bench.file_busy {
+            return;
+        }
+        let name = &self.query.text;
+        let change = match &edit {
+            FileNameEdit::NewFile(parent) => named_child(parent, name).map(|path| FileChange::Create { path, directory: false }),
+            FileNameEdit::NewFolder(parent) => named_child(parent, name).map(|path| FileChange::Create { path, directory: true }),
+            FileNameEdit::Rename(path) if file_name(path) == name => {
+                self.palette = None;
+                return;
+            }
+            FileNameEdit::Rename(path) => named_child(parent_path(path), name).map(|to| FileChange::Rename { from: path.clone(), to }),
+        };
+        match change {
+            Ok(change) => self.apply_file_change(change, Some(edit), cx),
+            Err(error) => self.bench.file_error = Some(error),
+        }
+    }
+
+    fn delete_tree_item(&mut self, path: String, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if self.bench.file_busy {
+            return;
+        }
+        let dir = Directory::from_view(self);
+        let remote = dir.host.is_some();
+        let title = if remote { "Permanently delete" } else { "Move to Trash" };
+        let action = if remote { "Delete" } else { "Move to Trash" };
+        let answer = window.prompt(gpui::PromptLevel::Warning, &format!("{title} “{}”?", file_name(&path)),
+            Some(&path), &["Cancel", action], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await.ok() == Some(1) {
+                let _ = this.update(cx, |this, cx| {
+                    if Directory::from_view(this) == dir {
+                        this.apply_file_change(FileChange::Delete(path), None, cx);
+                    }
+                });
+            }
+        }).detach();
+    }
+
+    fn apply_file_change(&mut self, change: FileChange, edit: Option<FileNameEdit>, cx: &mut Context<Self>) {
+        if self.bench.file_busy {
+            return;
+        }
+        let old_path = match &change {
+            FileChange::Rename { from, .. } | FileChange::Delete(from) => Some(from.as_str()),
+            _ => None,
+        };
+        let affects_editor = matches!(self.bench.doc, Some(Doc::File))
+            && old_path.is_some_and(|from| self.bench.file.viewing.as_ref().is_some_and(|v| path_within(&v.path, from)));
+        if old_path.is_some_and(|path| !self.save_tabs_before_change(Some(path))) {
+            if edit.is_some() {
+                self.bench.file_error = Some("Save the open file before renaming it.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let was_editing = self.bench.editing_code && affects_editor;
+        if affects_editor {
+            self.bench.blur();
+        }
+        self.bench.file_busy = true;
+        if old_path.is_some() {
+            self.bench.file_epoch += 1;
+        }
+        self.bench.file_error = None;
+        self.bench.file_request += 1;
+        let dir = Directory::from_view(self);
+        cx.spawn(async move |this, cx| {
+            let source = dir.clone();
+            let (change, result) = cx.background_executor().spawn(async move {
+                let result = dir.change_file(&change);
+                (change, result)
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                if Directory::from_view(this) != source {
+                    return;
+                }
+                this.bench.file_busy = false;
+                if was_editing && matches!(this.bench.doc, Some(Doc::File)) {
+                    this.bench.editing_code = true;
+                }
+                let prompt_open = matches!(this.palette.as_ref().map(|p| &p.mode),
+                    Some(crate::panels::PaletteMode::FileName(current)) if Some(current) == edit.as_ref());
+                match result {
+                    Ok(()) => {
+                        if prompt_open {
+                            this.palette = None;
+                        }
+                        this.finish_file_change(change, cx);
+                    }
+                    Err(error) if prompt_open => this.bench.file_error = Some(error),
+                    Err(error) => this.set_notice(error),
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn finish_file_change(&mut self, change: FileChange, cx: &mut Context<Self>) {
+        match change {
+            FileChange::Create { path, directory } => {
+                let mut parent = if directory { &path[..] } else { parent_path(&path) };
+                while !parent.is_empty() {
+                    self.bench.dirs_open.insert(parent.to_string());
+                    parent = parent_path(parent);
+                }
+                if !directory {
+                    self.view_file(&path, cx);
+                }
+            }
+            FileChange::Rename { from, to } => {
+                let remap = |path: &str| format!("{to}{}", &path[from.len()..]);
+                self.bench.dirs_open = self.bench.dirs_open.drain().map(|path| {
+                    if path_within(&path, &from) { remap(&path) } else { path }
+                }).collect();
+                for file in self.bench.files_mut() {
+                    if let Some(v) = file.viewing.as_mut().filter(|v| path_within(&v.path, &from)) {
+                        v.path = remap(&v.path);
+                        v.lang = lang_for(&v.path);
+                    }
+                }
+                if matches!(&self.bench.doc, Some(Doc::Diff { change, .. }) if path_within(&change.path, &from)) {
+                    self.close_doc();
+                }
+            }
+            FileChange::Delete(path) => {
+                self.bench.dirs_open.retain(|open| !path_within(open, &path));
+                self.bench.file_tabs.retain(|_, file| !file.path().is_some_and(|file| path_within(file, &path)));
+                if self.bench.file.path().is_some_and(|file| path_within(file, &path)) {
+                    self.remove_file_tab(self.bench.file.id);
+                }
+                if matches!(&self.bench.doc, Some(Doc::Diff { change, .. }) if path_within(&change.path, &path)) {
+                    self.close_doc();
+                }
+            }
+        }
+        self.refresh_file_tree(cx);
+    }
+
     fn set_notice(&mut self, text: impl Into<String>) {
         self.bench.notice = Some((text.into(), Instant::now()));
     }
@@ -918,13 +1407,7 @@ impl Gx {
     /// clears old notices.
     pub fn tick_workbench(&mut self, cx: &mut Context<Self>) {
         let remote = self.remote_host.is_some();
-        if remote {
-            self.tick_remote_save(cx);
-        }
-        if self.bench.auto_save_ready(Instant::now()) {
-            self.try_save_file(true);
-            cx.notify();
-        }
+        self.tick_file_tabs(cx);
         let every = if self.bench.open && !remote { Duration::from_millis(2000) } else { Duration::from_millis(8000) };
         if (!remote || (self.shown && self.bench.open)) && self.bench.last_poll.is_none_or(|t| t.elapsed() >= every) {
             self.poll_git(cx);
@@ -933,26 +1416,32 @@ impl Gx {
             self.bench.notice = None;
             cx.notify();
         }
+        // Files showing with no list (the folder changed under it, or a
+        // conversation reopened at launch): read it.
+        if self.bench.open && self.bench.tab == Some(Tab::Files) && self.bench.tree.is_none() && !self.bench.tree_requested {
+            self.load_tree(cx);
+            cx.notify();
+        }
         if remote {
             return;
         }
         // Pick up edits made on disk (by the agent, say) while there are none here.
         let due = self.bench.last_disk_check.is_none_or(|t| t.elapsed() > Duration::from_millis(1500));
-        if let (true, Some(v)) = (due, &self.bench.viewing) {
+        if let (true, Some(v)) = (due, &self.bench.file.viewing) {
             self.bench.last_disk_check = Some(Instant::now());
             let path = self.workspace.join(&v.path);
             let now = mtime(&path);
-            if now != self.bench.mtime && v.note.is_none() && !self.bench.dirty() {
+            if now != self.bench.file.mtime && v.note.is_none() && !self.bench.file.dirty() {
                 if let Ok(text) = std::fs::read_to_string(&path) {
-                    let mut at = self.bench.code.cursor().min(text.len());
+                    let mut at = self.bench.file.code.cursor().min(text.len());
                     while !text.is_char_boundary(at) {
                         at -= 1;
                     }
-                    self.bench.code.set_text(&text);
-                    self.bench.code.move_to(at);
-                    self.bench.saved = text;
-                    self.bench.save_conflict = false;
-                    self.bench.mtime = now;
+                    self.bench.file.code.set_text(&text);
+                    self.bench.file.code.move_to(at);
+                    self.bench.file.saved = text;
+                    self.bench.file.save_conflict = false;
+                    self.bench.file.mtime = now;
                     cx.notify();
                 }
             }
@@ -1093,9 +1582,10 @@ impl Gx {
 
     /// Show a change's diff in the main pane.
     fn open_diff(&mut self, c: &Change, cx: &mut Context<Self>) {
-        if !self.save_before_leaving_file() {
+        if self.bench.file_busy {
             return;
         }
+        self.save_on_tab_switch();
         self.bench.file_request += 1;
         let lines = if self.remote_host.is_some() {
             self.bench.diffs.get(&c.key()).cloned().unwrap_or_default()
@@ -1112,26 +1602,35 @@ impl Gx {
         }
     }
 
-    /// Back to the conversation.
+    /// Close the diff or active file.
     pub fn close_doc(&mut self) {
-        if !self.save_before_leaving_file() {
+        if self.bench.file_busy {
+            return;
+        }
+        if matches!(self.bench.doc, Some(Doc::File)) {
+            self.close_file_tab(self.bench.file.id);
             return;
         }
         self.bench.file_request += 1;
         self.bench.doc = None;
-        self.bench.viewing = None;
         self.bench.blur();
         self.bench.find_open = false;
+        let id = self.bench.files().next().map(|file| file.id);
+        if self.bench.file.viewing.is_some() {
+            self.focus_file_tab(self.bench.file.id);
+        } else if let Some(id) = id {
+            self.focus_file_tab(id);
+        }
     }
 
     // ---------- find and replace ----------
 
     pub fn open_find(&mut self, replace: bool) {
-        if !matches!(self.bench.doc, Some(Doc::File)) || self.bench.viewing.as_ref().is_some_and(|v| v.note.is_some()) {
+        if self.bench.file_busy || !matches!(self.bench.doc, Some(Doc::File)) || self.bench.file.viewing.as_ref().is_some_and(|v| v.note.is_some()) {
             return;
         }
         let b = &mut self.bench;
-        if let Some(sel) = b.code.selected_text().filter(|t| !t.contains('\n')) {
+        if let Some(sel) = b.file.code.selected_text().filter(|t| !t.contains('\n')) {
             let sel = sel.to_string();
             b.find.set_text(&sel);
         }
@@ -1156,7 +1655,7 @@ impl Gx {
         if m.is_empty() {
             return;
         }
-        let e = &self.bench.code;
+        let e = &self.bench.file.code;
         let (start, end) = e.selection_range();
         let pick = if forward {
             m.iter().find(|r| r.start >= end).or(m.first())
@@ -1164,28 +1663,28 @@ impl Gx {
             m.iter().rev().find(|r| r.end <= start).or(m.last())
         };
         if let Some(r) = pick.cloned() {
-            self.bench.code.select_range(r);
-            self.bench.code.reveal = true;
+            self.bench.file.code.select_range(r);
+            self.bench.file.code.reveal = true;
         }
     }
 
     /// While typing a query, jump to the first match from where the selection starts.
     pub fn find_incremental(&mut self) {
         let m = self.bench.matches();
-        let start = self.bench.code.selection_range().0;
+        let start = self.bench.file.code.selection_range().0;
         if let Some(r) = m.iter().find(|r| r.start >= start).or(m.first()).cloned() {
-            self.bench.code.select_range(r);
-            self.bench.code.reveal = true;
+            self.bench.file.code.select_range(r);
+            self.bench.file.code.reveal = true;
         }
     }
 
     /// Replace the selected match, then move on to the next.
     pub fn replace_one(&mut self) {
         let m = self.bench.matches();
-        let (start, end) = self.bench.code.selection_range();
+        let (start, end) = self.bench.file.code.selection_range();
         if m.iter().any(|r| r.start == start && r.end == end) {
             let with = self.bench.replace.text.clone();
-            self.bench.code.insert(&with);
+            self.bench.file.code.insert(&with);
             self.schedule_editor_save();
         }
         self.find_step(true);
@@ -1197,19 +1696,19 @@ impl Gx {
             return;
         }
         let with = self.bench.replace.text.clone();
-        let mut text = self.bench.code.text.clone();
+        let mut text = self.bench.file.code.text.clone();
         for r in m.iter().rev() {
             text.replace_range(r.clone(), &with);
         }
-        let at = self.bench.code.cursor().min(text.len());
+        let at = self.bench.file.code.cursor().min(text.len());
         let mut at = at;
         while !text.is_char_boundary(at) {
             at -= 1;
         }
         // One edit, so one undo puts everything back.
-        self.bench.code.select_all();
-        self.bench.code.insert(&text);
-        self.bench.code.move_to(at);
+        self.bench.file.code.select_all();
+        self.bench.file.code.insert(&text);
+        self.bench.file.code.move_to(at);
         self.schedule_editor_save();
         self.set_notice(format!("Replaced {} match{}", m.len(), if m.len() == 1 { "" } else { "es" }));
     }
@@ -1249,152 +1748,305 @@ impl Gx {
         self.bench.schedule_save(self.editor_settings.auto_save, Instant::now());
     }
 
-    /// Keep the current buffer until a local write or remote upload succeeds.
-    pub fn save_before_leaving_file(&mut self) -> bool {
-        if self.bench.dirty() {
-            self.try_save_file(false);
+    pub fn save_before_workspace_change(&mut self) -> bool {
+        self.save_tabs_before_change(None)
+    }
+
+    pub fn has_unsettled_file_edits(&self) -> bool {
+        self.bench.file_busy || self.bench.files().any(|file| file.dirty() || file.remote_save.is_some())
+    }
+
+    fn save_tabs_before_change(&mut self, prefix: Option<&str>) -> bool {
+        if self.bench.file_busy {
+            return false;
         }
-        !self.bench.dirty() && self.bench.remote_save.is_none()
+        let dir = Directory::from_view(self);
+        let mut ready = true;
+        let mut notice = None;
+        for file in self.bench.files_mut().filter(|file| file.path()
+            .is_some_and(|path| prefix.is_none_or(|prefix| path_within(path, prefix))))
+        {
+            if file.dirty() && let Some(message) = file.save(&dir, false) {
+                notice = Some(message);
+            }
+            ready &= !file.dirty() && file.remote_save.is_none();
+        }
+        if let Some(notice) = notice {
+            self.set_notice(notice);
+        }
+        ready
     }
 
     pub fn save_file(&mut self) {
-        self.try_save_file(false);
+        if matches!(self.bench.doc, Some(Doc::File)) && !self.bench.file_busy {
+            self.try_save_current_file(false);
+        }
     }
 
-    fn try_save_file(&mut self, quiet: bool) {
-        if self.bench.remote_save.is_some() {
-            return;
+    fn try_save_current_file(&mut self, quiet: bool) {
+        let dir = Directory::from_view(self);
+        let file = &mut self.bench.file;
+        if file.dirty() {
+            self.bench.last_poll = None;
         }
-        self.bench.save_due = None;
-        if !self.bench.dirty() || (quiet && self.bench.save_conflict) {
-            return;
+        if let Some(notice) = file.save(&dir, quiet) {
+            self.set_notice(notice);
         }
-        let Some(v) = &self.bench.viewing else { return };
-        if self.remote_host.is_some() {
-            let dir = Directory::from_view(self);
-            let rel = v.path.clone();
-            let before = self.bench.saved.clone();
-            let after = self.bench.code.text.clone();
-            let (tx, rx) = mpsc::channel();
-            self.bench.remote_save = Some(RemoteSave { result: rx, quiet });
-            if !quiet {
-                self.set_notice("Saving to remote host…");
-            }
-            std::thread::spawn(move || {
-                let result = dir.write_remote_file(&rel, before, &after);
-                let _ = tx.send((after, result));
-            });
-            return;
+    }
+
+    fn save_on_tab_switch(&mut self) {
+        self.bench.file.code.ime_unmark();
+        if self.bench.file.remote_save.is_some() && self.bench.file.dirty() {
+            self.bench.file.save_due = Some(Instant::now());
+        } else {
+            self.try_save_current_file(true);
         }
-        let path = self.workspace.join(&v.path);
-        let name = file_name(&v.path).to_string();
-        match write_local_file(&path, self.bench.saved.as_bytes(), self.bench.code.text.as_bytes()) {
-            Ok(true) => {
-                self.bench.save_conflict = false;
-                self.bench.saved = self.bench.code.text.clone();
-                self.bench.mtime = mtime(&path);
-                self.bench.last_poll = None;
-                if !quiet {
-                    self.set_notice(format!("Saved {name}"));
+    }
+
+    fn tick_file_tabs(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let mut notice = None;
+        let mut changed = false;
+        let mut close = Vec::new();
+        let busy = self.bench.file_busy;
+        let mut directory = None;
+        let source = (&self.workspace, &self.remote_host);
+        for file in self.bench.files_mut() {
+            if file.poll_save(&mut notice) {
+                changed = true;
+                if std::mem::take(&mut file.close_when_saved) && !file.dirty() {
+                    close.push(file.id);
                 }
             }
-            Ok(false) => {
-                self.bench.save_conflict = true;
-                self.set_notice(format!("{name} changed on disk. Copy your edits and reload to review the changes."));
-            }
-            Err(e) => self.set_notice(format!("Couldn't save {name}: {e}")),
-        }
-    }
-
-    fn tick_remote_save(&mut self, cx: &mut Context<Self>) {
-        let Some(save) = &self.bench.remote_save else { return };
-        let quiet = save.quiet;
-        match save.result.try_recv() {
-            Ok((text, Ok(()))) => {
-                self.bench.save_conflict = false;
-                self.bench.saved = text;
-                self.bench.last_poll = None;
-                if !quiet {
-                    self.set_notice("Saved to remote host");
+            if !busy && file.auto_save_ready(now) {
+                let dir = directory.get_or_insert_with(|| Directory { path: source.0.clone(), host: source.1.clone() });
+                if let Some(message) = file.save(dir, true) {
+                    notice = Some(message);
                 }
+                changed = true;
             }
-            Ok((_, Err(error))) => {
-                self.bench.save_conflict = error.contains("The file changed on the host.");
-                self.set_notice(error);
-            }
-            Err(mpsc::TryRecvError::Disconnected) => self.set_notice("The remote save stopped unexpectedly"),
-            Err(mpsc::TryRecvError::Empty) => return,
         }
-        self.bench.remote_save = None;
-        cx.notify();
-    }
-
-    pub fn view_file(&mut self, rel: &str, cx: &mut Context<Self>) {
-        if !self.save_before_leaving_file() {
+        for id in close {
+            self.remove_file_tab(id);
+        }
+        if let Some(notice) = notice {
+            self.set_notice(notice);
+        }
+        if changed {
+            self.bench.last_poll = None;
             cx.notify();
+        }
+    }
+
+    fn focus_file_tab(&mut self, id: u64) {
+        if !self.bench.select_file(id) {
+            return;
+        }
+        self.bench.blur();
+        self.bench.find_open = false;
+        self.bench.replace_open = false;
+        self.bench.doc = Some(Doc::File);
+        self.bench.last_disk_check = None;
+        self.browser.release_focus();
+        self.term.focused = false;
+        self.bench.editing_code = self.bench.file.viewing.as_ref().is_some_and(|file| file.note.is_none());
+        self.touch_caret();
+        // Switching tabs restores the viewport. Only explicit jumps reveal the caret.
+        self.bench.file.code.reveal = false;
+        if let Some(index) = self.bench.files().position(|file| file.id == id) {
+            self.bench.file_tab_scroll.scroll_to_item(index);
+        }
+    }
+
+    fn activate_file_tab(&mut self, id: u64) {
+        if self.bench.file_busy {
+            return;
+        }
+        self.bench.file_request += 1;
+        if self.bench.file.id == id && matches!(self.bench.doc, Some(Doc::File)) && self.bench.editing_code {
+            return;
+        }
+        self.save_on_tab_switch();
+        self.focus_file_tab(id);
+    }
+
+    fn close_file_tab(&mut self, id: u64) {
+        if self.bench.file_busy {
             return;
         }
         let dir = Directory::from_view(self);
-        if dir.host.is_none() {
-            let result = dir.read_file(rel);
-            self.show_file(rel, result);
+        let Some(file) = self.bench.file_by_id_mut(id) else { return };
+        file.code.ime_unmark();
+        let notice = if file.dirty() { file.save(&dir, false) } else { None };
+        let can_close = file.remote_save.is_none() && !file.dirty();
+        file.close_when_saved = file.remote_save.is_some();
+        if can_close {
+            self.remove_file_tab(id);
+        }
+        if let Some(notice) = notice {
+            self.set_notice(notice);
+        }
+    }
+
+    pub fn show_conversation_with_tabs(&mut self) {
+        if self.bench.doc.is_some() && !self.bench.file_busy {
+            self.save_on_tab_switch();
+            self.bench.file_request += 1;
+            self.bench.doc = None;
+            self.bench.blur();
+            self.bench.find_open = false;
+        }
+    }
+
+    fn remove_file_tab(&mut self, id: u64) {
+        if self.bench.file.id != id {
+            self.bench.file_tabs.remove(&id);
             return;
         }
-        let rel = rel.to_string();
+        self.bench.file = FileBuffer::default();
+        let neighbor = self.bench.file_tabs.range(id..).next().or_else(|| self.bench.file_tabs.last_key_value())
+            .map(|(&id, _)| id);
+        if matches!(self.bench.doc, Some(Doc::File)) {
+            self.bench.file_request += 1;
+            if let Some(neighbor) = neighbor {
+                self.focus_file_tab(neighbor);
+            } else {
+                self.bench.file_epoch += 1;
+                self.bench.doc = None;
+                self.bench.blur();
+                self.bench.find_open = false;
+            }
+        } else if let Some(neighbor) = neighbor {
+            self.bench.select_file(neighbor);
+        }
+    }
+
+    pub fn view_file(&mut self, rel: &str, cx: &mut Context<Self>) {
+        self.view_file_at(rel, None, cx);
+    }
+
+    pub fn view_search_hit(&mut self, hit: crate::code_search::Hit, cx: &mut Context<Self>) -> bool {
+        let path = hit.path.clone();
+        self.view_file_at(&path, Some(hit), cx)
+    }
+
+    fn reveal_search_hit(&mut self, hit: &crate::code_search::Hit) {
+        if self.bench.file.viewing.as_ref().is_some_and(|file| file.note.is_none()) {
+            self.bench.blur();
+            self.bench.find_open = false;
+            self.bench.editing_code = true;
+            let code = &mut self.bench.file.code;
+            code.select_range(hit.selection(&code.text));
+            self.touch_caret();
+        }
+    }
+
+    fn view_file_at(&mut self, path: &str, hit: Option<crate::code_search::Hit>, cx: &mut Context<Self>) -> bool {
+        if self.bench.file_busy {
+            return false;
+        }
+        if let Some(id) = self.bench.file_by_path(path) {
+            self.activate_file_tab(id);
+            if let Some(hit) = &hit {
+                self.reveal_search_hit(hit);
+            }
+        } else {
+            self.bench.next_file_id += 1;
+            self.load_file_tab(path.to_string(), self.bench.next_file_id, false, hit, cx);
+        }
+        true
+    }
+
+    fn load_file_tab(&mut self, path: String, id: u64, reload: bool, hit: Option<crate::code_search::Hit>, cx: &mut Context<Self>) {
+        let dir = Directory::from_view(self);
         self.bench.file_request += 1;
         let request = self.bench.file_request;
+        if dir.host.is_none() {
+            let result = dir.read_file(&path);
+            self.finish_file_tab(path, id, result, reload, true, hit.as_ref());
+            return;
+        }
+
+        let epoch = self.bench.file_epoch;
         self.set_notice("Opening remote file…");
         cx.spawn(async move |this, cx| {
-            let target = rel.clone();
+            let source = dir.clone();
+            let target = path.clone();
             let result = cx.background_executor().spawn(async move { dir.read_file(&target) }).await;
             let _ = this.update(cx, |this, cx| {
-                if this.bench.file_request == request && !this.bench.dirty() && this.bench.remote_save.is_none() {
-                    this.bench.notice = None;
-                    this.show_file(&rel, result);
-                    cx.notify();
+                if this.bench.file_epoch != epoch || Directory::from_view(this) != source {
+                    return;
                 }
+                let activate = this.bench.file_request == request;
+                if activate {
+                    this.bench.notice = None;
+                }
+                this.finish_file_tab(path, id, result, reload, activate, hit.as_ref());
+                cx.notify();
             });
         }).detach();
     }
 
-    fn show_file(&mut self, rel: &str, result: Result<Vec<u8>, String>) {
-        self.bench.save_conflict = false;
-        self.bench.save_due = None;
-        // Open the folders leading to it so "back" lands in the right place.
-        let parts: Vec<&str> = rel.split('/').collect();
-        for i in 1..parts.len() {
-            self.bench.dirs_open.insert(parts[..i].join("/"));
+    fn finish_file_tab(&mut self, path: String, id: u64, result: Result<Vec<u8>, String>, reload: bool,
+        activate: bool, hit: Option<&crate::code_search::Hit>) {
+        let existing = self.bench.file_by_path(&path);
+        let id = if reload {
+            if existing != Some(id) || self.bench.file_by_id_mut(id).is_none_or(|file| file.dirty()) {
+                return;
+            }
+            let file = self.new_file_buffer(path, id, result);
+            if let Some(current) = self.bench.file_by_id_mut(id) {
+                *current = file;
+            }
+            id
+        } else if let Some(id) = existing {
+            id
+        } else {
+            let file = self.new_file_buffer(path.clone(), id, result);
+            self.bench.file_tabs.insert(id, file);
+            let mut folder = parent_path(&path);
+            while !folder.is_empty() {
+                self.bench.dirs_open.insert(folder.to_string());
+                folder = parent_path(folder);
+            }
+            id
+        };
+        if activate {
+            if reload && self.bench.file.id == id {
+                self.focus_file_tab(id);
+            } else {
+                self.activate_file_tab(id);
+            }
+            if let Some(hit) = hit {
+                self.reveal_search_hit(hit);
+            }
         }
-        let lang = lang_for(rel);
+    }
+
+    fn new_file_buffer(&self, path: String, id: u64, result: Result<Vec<u8>, String>) -> FileBuffer {
+        let mut file = FileBuffer { id, ..Default::default() };
         let note = match result {
             Err(e) => Some(format!("Couldn't open: {e}")),
             Ok(b) if b.len() > EDIT_MAX_BYTES => Some("This file is too large to edit here.".into()),
             Ok(b) if b.iter().take(8000).any(|&x| x == 0) => Some("Binary file".into()),
             Ok(b) => match String::from_utf8(b) {
                 Ok(text) => {
-                    self.bench.code = Editor::default();
-                    self.bench.code.set_text(&text);
-                    self.bench.code.move_to(0);
-                    self.bench.saved = text;
+                    file.code.set_text(&text);
+                    file.code.move_to(0);
+                    file.saved = text;
                     None
                 }
                 Err(_) => Some("This file isn't UTF-8 text.".into()),
             },
         };
-        self.bench.blur();
-        self.bench.editing_code = note.is_none();
-        self.bench.find_open = false;
-        self.bench.doc = Some(Doc::File);
-        self.browser.editing_address = false;
-        self.bench.mtime = self.remote_host.is_none().then(|| mtime(&self.workspace.join(rel))).flatten();
-        self.bench.code_scroll.set_offset(gpui::point(px(0.), px(0.)));
-        self.bench.viewing = Some(Viewed { path: rel.to_string(), lang, note });
-        self.touch_caret();
+        file.mtime = self.remote_host.is_none().then(|| mtime(&self.workspace.join(&path))).flatten();
+        file.viewing = Some(Viewed { lang: lang_for(&path), path, note });
+        file
     }
 
     /// Enter in the code editor: a new line keeping the current indent.
     pub fn code_newline(&mut self) {
-        let e = &mut self.bench.code;
+        let e = &mut self.bench.file.code;
         let at = e.cursor();
         let start = e.text[..at].rfind('\n').map_or(0, |i| i + 1);
         let indent: String = e.text[start..at].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
@@ -1409,7 +2061,7 @@ impl Gx {
             Indentation::Tabs => return "\t",
             Indentation::Detect => {}
         }
-        let text = &self.bench.code.text;
+        let text = &self.bench.file.code.text;
         let tabs = text.lines().take(400).filter(|l| l.starts_with('\t')).count();
         let spaces: Vec<usize> = text
             .lines()
@@ -1429,20 +2081,20 @@ impl Gx {
     /// Tab: indent the lines when the selection spans several, else insert an indent.
     pub fn code_indent(&mut self) {
         let unit = self.indent_unit();
-        let (a, b) = self.bench.code.selection_range();
-        if self.bench.code.text[a..b].contains('\n') {
+        let (a, b) = self.bench.file.code.selection_range();
+        if self.bench.file.code.text[a..b].contains('\n') {
             self.code_cmd(CodeCmd::Indent);
         } else {
-            self.bench.code.insert(unit);
+            self.bench.file.code.insert(unit);
         }
     }
 
     /// Run one of the editor's VS Code-style commands on the open file.
     pub fn code_cmd(&mut self, cmd: CodeCmd) {
         use crate::code_keys as k;
-        let path = self.bench.viewing.as_ref().map(|v| v.path.clone()).unwrap_or_default();
+        let path = self.bench.file.viewing.as_ref().map(|v| v.path.clone()).unwrap_or_default();
         let unit = self.indent_unit();
-        let e = &mut self.bench.code;
+        let e = &mut self.bench.file.code;
         let text = e.text.clone();
         let (a, b) = e.selection_range();
         let sel = a..b;
@@ -1485,7 +2137,7 @@ impl Gx {
     /// wrap a selection in them, or step over a closer that's already there.
     /// Returns false to let the character be typed normally.
     pub fn code_type(&mut self, c: char) -> bool {
-        let e = &mut self.bench.code;
+        let e = &mut self.bench.file.code;
         if !self.editor_settings.auto_pairs || e.ime_marked().is_some() {
             return false;
         }
@@ -1522,7 +2174,7 @@ impl Gx {
         if !self.editor_settings.auto_pairs {
             return false;
         }
-        let e = &mut self.bench.code;
+        let e = &mut self.bench.file.code;
         let (a, b) = e.selection_range();
         if a != b || a == 0 {
             return false;
@@ -1542,7 +2194,7 @@ impl Gx {
 
     /// ⌘C / ⌘X with nothing selected take the whole line, as in VS Code.
     pub fn code_line_clip(&mut self, cut: bool) -> Option<String> {
-        let e = &mut self.bench.code;
+        let e = &mut self.bench.file.code;
         let (a, b) = e.selection_range();
         if a != b {
             return None;
@@ -1556,11 +2208,14 @@ impl Gx {
     }
 
     fn on_code_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if self.bench.file_busy {
+            return;
+        }
         window.focus(&self.focus);
         self.browser.editing_address = false;
         self.bench.blur();
         self.bench.editing_code = true;
-        let e = &mut self.bench.code;
+        let e = &mut self.bench.file.code;
         let ix = e.index_for_mouse(ev.position);
         match ev.click_count {
             2 => e.select_word_at(ix),
@@ -1569,8 +2224,7 @@ impl Gx {
                 let end = e.text[ix..].find('\n').map_or(e.text.len(), |i| ix + i + 1);
                 e.select_range(start..end);
             }
-            _ if ev.modifiers.shift => e.select_to(ix),
-            _ => e.move_to(ix),
+            _ => e.move_to_point(ev.position, ev.modifiers.shift),
         }
         e.selecting = true;
         self.caret_on = true;
@@ -1622,6 +2276,12 @@ impl Gx {
             .child(tab_btn("bench-changes", "Changes", Some(b.change_count()), Tab::Changes))
             .child(tab_btn("bench-files", "Files", None, Tab::Files))
             .child(div().flex_1())
+            .when(tab == Tab::Files, |header| header.child(
+                icon_button("bench-file-actions", "+").on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                    this.open_file_menu(String::new(), true, event.position(), window);
+                    cx.notify();
+                })),
+            ))
             .child(icon_button("bench-close", "✕").on_click(cx.listener(|this, _, _, cx| {
                 this.close_workbench();
                 cx.notify();
@@ -1648,11 +2308,87 @@ impl Gx {
                 format!(
                     "bench-body-{}-{}",
                     if tab == Tab::Files { "files" } else { "changes" },
-                    b.viewing.as_ref().map(|v| v.path.as_str()).unwrap_or("")
+                    b.file.viewing.as_ref().map(|v| v.path.as_str()).unwrap_or("")
                 ),
                 14.,
             ))
+            .when(tab == Tab::Files, |pane| pane
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.open_file_menu(String::new(), true, ev.position, window);
+                    cx.notify();
+                }))
+                .children(b.file_menu.as_ref().filter(|_| !self.settings && !self.shortcuts && self.palette.is_none())
+                    .map(|menu| self.render_file_menu(menu, cx)))
+                .when(b.doc.is_none(), |pane| pane.children(b.notice.as_ref().map(|(notice, _)| {
+                    div().flex_none().px_3().py_2().text_size(px(11.)).text_color(rgb(MUTED)).child(notice.clone())
+                }))))
             .into_any_element()
+    }
+
+    fn open_file_menu(&mut self, path: String, directory: bool, position: gpui::Point<gpui::Pixels>, window: &mut gpui::Window) {
+        self.browser.release_focus();
+        self.term.focused = false;
+        self.chat_focus = 0;
+        window.focus(&self.focus);
+        self.bench.file_menu = Some(FileMenu { path, directory, position });
+    }
+
+    fn file_menu_action(&mut self, action: FileMenuAction, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.bench.file_menu.take() else { return };
+        let folder = if menu.directory { &menu.path } else { parent_path(&menu.path) };
+        match action {
+            FileMenuAction::NewFile => self.begin_file_name(FileNameEdit::NewFile(folder.into())),
+            FileMenuAction::NewFolder => self.begin_file_name(FileNameEdit::NewFolder(folder.into())),
+            FileMenuAction::Rename => self.begin_file_name(FileNameEdit::Rename(menu.path)),
+            FileMenuAction::Delete => self.delete_tree_item(menu.path, window, cx),
+            FileMenuAction::CopyPath => {
+                let path = if self.remote_host.is_some() && !menu.path.is_empty() {
+                    format!("{}/{}", self.workspace.to_string_lossy().trim_end_matches('/'), menu.path)
+                } else {
+                    self.workspace.join(&menu.path).to_string_lossy().into_owned()
+                };
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(path));
+            }
+            FileMenuAction::CopyRelativePath => cx.write_to_clipboard(gpui::ClipboardItem::new_string(menu.path)),
+            FileMenuAction::Reveal => cx.reveal_path(&self.workspace.join(&menu.path)),
+            FileMenuAction::Refresh => self.refresh_file_tree(cx),
+        }
+        cx.notify();
+    }
+
+    fn render_file_menu(&self, menu: &FileMenu, cx: &mut Context<Self>) -> AnyElement {
+        use FileMenuAction::*;
+        let mut panel = crate::menu_panel()
+            .w(px(150.)).gap_0().p_1().rounded_lg().bg(rgb(0xffffff)).shadow_md().text_size(px(11.5))
+            .id("file-context-menu").occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.dismiss_file_menu();
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+        let in_root = menu.path.is_empty();
+        let reveal = if cfg!(target_os = "macos") { "Reveal in Finder" } else { "Reveal in File Manager" };
+        for (action, label, _) in [
+            (NewFile, "New File…", true),
+            (NewFolder, "New Folder…", true),
+            (CopyPath, "Copy Path", true),
+            (CopyRelativePath, "Copy Relative Path", !in_root),
+            (Reveal, reveal, self.remote_host.is_none()),
+            (Refresh, "Refresh Files", in_root),
+            (Rename, "Rename…", !in_root),
+            (Delete, if self.remote_host.is_some() { "Delete…" } else { "Move to Trash…" }, !in_root),
+        ].into_iter().filter(|(_, _, visible)| *visible) {
+            if matches!(action, CopyPath | Rename) {
+                panel = panel.child(div().my(px(3.)).mx_1().h(px(1.)).bg(rgba(0x0000000d)));
+            }
+            panel = panel.child(crate::menu_row(label.into(), false)
+                .px(px(7.)).py(px(2.5)).line_height(px(15.)).rounded_sm()
+                .when(matches!(action, Delete), |row| row.text_color(rgb(crate::DANGER)))
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.file_menu_action(action, window, cx))));
+        }
+        gpui::deferred(gpui::anchored().position(menu.position).snap_to_window().child(panel))
+            .with_priority(2).into_any_element()
     }
 
     fn render_changes(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -1707,7 +2443,7 @@ impl Gx {
         let branch = if s.branch.is_empty() { "this branch".to_string() } else { s.branch.clone() };
         let input = PromptElement {
             view: cx.entity(),
-            placeholder: SharedString::from(format!("Message (↵ to commit on \"{branch}\")")),
+            placeholder: SharedString::from(format!("↵ to commit on \"{branch}\"")),
             width: px(width - 48.),
             caret_on: self.caret_on && b.editing_message,
             caret: rgb(ACCENT).into(),
@@ -2129,12 +2865,12 @@ impl Gx {
 
     fn render_files(&self, cx: &mut Context<Self>) -> AnyElement {
         let b = &self.bench;
-        let showing = match (&b.doc, &b.viewing) {
+        let showing = match (&b.doc, &b.file.viewing) {
             (Some(Doc::File), Some(v)) => Some(v.path.as_str()),
             _ => None,
         };
         let Some(tree) = &b.tree else {
-            if self.remote_host.is_some() && !b.loading_tree {
+            if self.remote_host.is_some() && b.tree_requested && !b.loading_tree {
                 let retry = text_button("retry-files", "Retry").on_click(cx.listener(|this, _, _, cx| {
                     this.load_tree(cx);
                     cx.notify();
@@ -2152,6 +2888,7 @@ impl Gx {
         let mut list = div().id("file-tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().px_1p5().pb_4();
         for (i, (node, depth)) in rows.into_iter().enumerate() {
             let path = node.path.clone();
+            let menu_path = path.clone();
             let is_dir = node.dir;
             let open = is_dir && b.dirs_open.contains(&node.path);
             let mark: Option<(&str, u32)> = if is_dir {
@@ -2174,7 +2911,8 @@ impl Gx {
                     .pl(px(6. + depth as f32 * 12.))
                     .pr_1p5()
                     .rounded_md()
-                    .when(showing == Some(node.path.as_str()), |d| d.bg(rgb(0xf0f0f2)))
+                    .when(showing == Some(node.path.as_str())
+                        || b.file_menu.as_ref().is_some_and(|menu| menu.path == node.path), |d| d.bg(rgb(0xf0f0f2)))
                     .hover(|s| s.bg(rgb(HOVER_BG)))
                     .cursor_pointer()
                     .map(|d| {
@@ -2206,6 +2944,11 @@ impl Gx {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(c))
                             .child(m.to_string())
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.open_file_menu(menu_path.clone(), is_dir, ev.position, window);
+                        cx.stop_propagation();
+                        cx.notify();
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if is_dir {
@@ -2339,7 +3082,7 @@ impl Gx {
         let b = &self.bench;
         let (path, staged_note) = match b.doc.as_ref()? {
             Doc::Diff { change, .. } => (change.path.clone(), Some(change.staged)),
-            Doc::File => (b.viewing.as_ref()?.path.clone(), None),
+            Doc::File => (b.file.viewing.as_ref()?.path.clone(), None),
         };
         let close = icon_button("doc-close", "✕").on_click(cx.listener(|this, _, _, cx| {
             this.close_doc();
@@ -2350,12 +3093,10 @@ impl Gx {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(px(40.))
-            .px_4()
             .border_b_1()
-            .border_color(rgba(0x0000000d))
-            .child(file_icons::icon(file_name(&path)))
-            .child(
+            .border_color(rgba(0x0000000d));
+        if let Some(staged) = staged_note {
+            header = header.h(px(40.)).px_4().child(file_icons::icon(file_name(&path))).child(
                 div()
                     .flex()
                     .flex_1()
@@ -2366,10 +3107,11 @@ impl Gx {
                     .whitespace_nowrap()
                     .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(rgb(INK)).child(file_name(&path).to_string()))
                     .child(div().min_w_0().text_ellipsis().text_size(px(11.5)).text_color(rgb(FAINT)).child(path.clone()))
-                    .when_some(staged_note, |d, staged| {
-                        d.child(div().flex_none().text_size(px(11.)).text_color(rgb(MUTED)).child(if staged { "Staged" } else { "Working tree" }))
-                    }),
+                    .child(div().flex_none().text_size(px(11.)).text_color(rgb(MUTED)).child(if staged { "Staged" } else { "Working tree" })),
             );
+        } else {
+            header = header.h(px(36.)).pr_2().child(self.render_file_tabs(true, cx));
+        }
         let body = match b.doc.as_ref()? {
             Doc::Diff { change, lines } => {
                 let deleted = change.status == 'D';
@@ -2407,21 +3149,22 @@ impl Gx {
                 self.render_diff_view(lines, &lang_for(&path), width, cx)
             }
             Doc::File => {
-                let v = b.viewing.as_ref()?;
+                let v = b.file.viewing.as_ref()?;
                 if b.dirty() {
-                    header = header.child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(ACCENT))).child(
+                    header = header.child(
                         text_button("save-file", format!("Save  {}", crate::keymap::hint("SaveFile"))).on_click(cx.listener(|this, _, _, cx| {
                             this.save_file();
                             cx.notify();
                         })),
                     );
                 }
-                if b.save_conflict && b.dirty() && b.remote_save.is_none() {
+                if b.file.save_conflict && b.dirty() && b.file.remote_save.is_none() {
                     let rel = v.path.clone();
                     header = header.child(text_button("reload-edits", "Copy edits & reload").on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(this.bench.code.text.clone()));
-                        this.bench.code.set_text(&this.bench.saved);
-                        this.view_file(&rel, cx);
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(this.bench.file.code.text.clone()));
+                        this.bench.file.code.set_text(&this.bench.file.saved);
+                        let id = this.bench.file.id;
+                        this.load_file_tab(rel.clone(), id, true, None, cx);
                         cx.notify();
                     })));
                 }
@@ -2435,11 +3178,18 @@ impl Gx {
                         cx.notify();
                     })));
                 }
-                self.render_file_body(v, cx)
+                self.render_file_body(v, width, cx)
             }
         };
-        header = header.child(close);
-        let mut col = div().size_full().flex().flex_col().pt(px(38.)).bg(rgb(0xffffff)).child(header).child(body);
+        if staged_note.is_some() {
+            header = header.child(close);
+        }
+        let mut col = div().size_full().flex().flex_col().pt(px(38.)).bg(rgb(0xffffff))
+            .when(staged_note.is_some() && b.files().next().is_some(), |d| d.child(
+                div().h(px(36.)).flex().flex_none().border_b_1().border_color(rgba(0x0000000d))
+                    .child(self.render_file_tabs(false, cx)),
+            ))
+            .child(header).child(body);
         if let Some((n, _)) = &b.notice {
             col = col.child(
                 div()
@@ -2454,6 +3204,64 @@ impl Gx {
             );
         }
         Some(col.into_any_element())
+    }
+
+    fn render_file_tabs(&self, showing_file: bool, cx: &mut Context<Self>) -> AnyElement {
+        let b = &self.bench;
+        let mut names = HashMap::new();
+        for path in b.files().filter_map(FileBuffer::path) {
+            *names.entry(file_name(path)).or_insert(0) += 1;
+        }
+        let mut strip = div().id("editor-tabs").flex().flex_1().min_w_0().h_full()
+            .items_center().gap_1().px_1p5().overflow_x_scroll().track_scroll(&b.file_tab_scroll);
+        for file in b.files() {
+            let Some(path) = file.path() else { continue };
+            let id = file.id;
+            let active = showing_file && id == b.file.id;
+            let name = file_name(path);
+            let close = div().id(ElementId::NamedInteger("editor-tab-close".into(), id))
+                .flex_none().flex().items_center().justify_center().size(px(17.))
+                .rounded_sm().text_size(px(10.)).text_color(rgb(MUTED))
+                .hover(|s| s.bg(rgb(0xebebed)).text_color(rgb(INK)))
+                .child("×")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_file_tab(id);
+                    cx.notify();
+                }));
+            strip = strip.child(
+                div().id(ElementId::NamedInteger("editor-tab".into(), id))
+                    .flex().flex_none().items_center().gap_1p5().max_w(px(230.)).h(px(27.))
+                    .pl_2().pr_1().rounded_md().cursor_pointer()
+                    .when(active, |d| d.bg(rgb(0xf0f0f2)))
+                    .hover(|s| s.bg(rgb(HOVER_BG)))
+                    .child(div().flex_none().child(file_icons::icon(name)))
+                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .text_size(px(11.5)).text_color(rgb(if active { INK } else { MUTED }))
+                        .child(name.to_string()))
+                    .when(names.get(name).copied().unwrap_or(0) > 1, |d| d.child(
+                        div().min_w_0().max_w(px(82.)).overflow_hidden().whitespace_nowrap()
+                            .text_ellipsis().text_size(px(10.)).text_color(rgb(FAINT))
+                            .child(if parent_path(path).is_empty() { ".".into() } else { parent_path(path).to_string() }),
+                    ))
+                    .when(file.dirty(), |d| d.child(div().flex_none().size(px(4.)).rounded_full().bg(rgb(ACCENT))))
+                    .child(close)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus);
+                        this.activate_file_tab(id);
+                        cx.notify();
+                    })),
+            );
+        }
+        strip.into_any_element()
+    }
+
+    pub fn render_conversation_file_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        (self.bench.doc.is_none() && self.bench.files().next().is_some()).then(|| {
+            div().absolute().top(px(38.)).left_0().right_0().h(px(36.))
+                .flex().border_b_1().border_color(rgba(0x0000000d)).bg(rgb(0xffffff))
+                .child(self.render_file_tabs(false, cx)).into_any_element()
+        })
     }
 
     fn render_diff_view(&self, lines: &[DiffLine], lang: &str, width: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -2480,7 +3288,7 @@ impl Gx {
         .into_any_element()
     }
 
-    fn render_file_body(&self, v: &Viewed, cx: &mut Context<Self>) -> AnyElement {
+    fn render_file_body(&self, v: &Viewed, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let b = &self.bench;
         if let Some(n) = &v.note {
             return div().px_5().pt_4().text_size(px(12.)).text_color(rgb(FAINT)).child(n.clone()).into_any_element();
@@ -2488,7 +3296,7 @@ impl Gx {
         // Syntax colours for the whole file, as byte ranges.
         let mut colors: Vec<(std::ops::Range<usize>, Hsla)> = Vec::new();
         let mut at = 0;
-        for line in b.code.text.split('\n') {
+        for line in b.file.code.text.split('\n') {
             for (r, t) in md::highlight(line, &v.lang) {
                 if let Some(c) = token_style(t).color {
                     colors.push((at + r.start..at + r.end, c));
@@ -2497,16 +3305,16 @@ impl Gx {
             at += line.len() + 1;
         }
         let matches = b.matches();
-        let (sel_a, sel_b) = b.code.selection_range();
+        let (sel_a, sel_b) = b.file.code.selection_range();
         let current = matches.iter().position(|r| r.start == sel_a && r.end == sel_b);
         let marks: Vec<(std::ops::Range<usize>, Hsla)> =
             matches.iter().map(|r| (r.clone(), rgba(0xf5c54266).into())).collect();
-        let lines = b.code.text.matches('\n').count() + 1;
+        let lines = b.file.code.text.matches('\n').count() + 1;
         let gutter = if self.editor_settings.line_numbers { 30. + lines.to_string().len() as f32 * 7.5 } else { 16. };
         let element = CodeElement {
             view: cx.entity(),
-            pick: |g: &Gx| &g.bench.code,
-            pick_mut: |g: &mut Gx| &mut g.bench.code,
+            pick: |g: &Gx| &g.bench.file.code,
+            pick_mut: |g: &mut Gx| &mut g.bench.file.code,
             takes_input: b.editing_code && self.palette.is_none(),
             caret_on: self.caret_on,
             caret: rgb(ACCENT).into(),
@@ -2518,26 +3326,31 @@ impl Gx {
             colors,
             marks,
             gutter: px(gutter),
-            scroll: b.code_scroll.clone(),
+            viewport_width: px(width),
+            word_wrap: self.editor_settings.word_wrap,
+            scroll: b.file.code_scroll.clone(),
         };
         let scroller = div()
             .id("code-scroll")
             .flex_1()
             .min_h_0()
-            .overflow_scroll()
-            .track_scroll(&b.code_scroll)
+            .min_w_0()
+            .w_full()
+            .flex()
+            .items_start()
+            .pt_2()
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .when(!self.editor_settings.word_wrap, |d| d.overflow_scroll())
+            .track_scroll(&b.file.code_scroll)
             .cursor(gpui::CursorStyle::IBeam)
-            .child(
-                div()
-                    .pt_2()
-                    .font_family(crate::platform::MONO_FONT)
-                    .text_size(px(12.))
-                    .line_height(px(20.))
-                    .text_color(rgb(BODY))
-                    .child(element)
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_code_mouse_down)),
-            );
-        let mut col = div().relative().flex_1().min_h_0().flex().flex_col().child(scroller);
+            .font_family(crate::platform::MONO_FONT)
+            .text_size(px(12.))
+            .line_height(px(20.))
+            .text_color(rgb(BODY))
+            .child(element)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_code_mouse_down));
+        let mut col = div().relative().flex_1().min_h_0().min_w_0().flex().flex_col().child(scroller);
         if b.find_open {
             col = col.child(self.render_find_bar(matches.len(), current, cx));
         }
@@ -2913,10 +3726,12 @@ mod tests {
         let mut settings: EditorSettings = serde_json::from_str(r#"{"line_numbers": false}"#).unwrap();
         assert!(!settings.line_numbers);
         assert!(settings.auto_pairs);
+        assert!(settings.word_wrap);
         assert!(settings.auto_save == AutoSave::OnNavigation);
         assert!(settings.indentation == Indentation::Detect);
 
         settings.auto_save = AutoSave::AfterDelay;
+        settings.word_wrap = false;
         settings.indentation = Indentation::Tabs;
         let json = serde_json::to_string(&settings).unwrap();
         assert!(serde_json::from_str::<EditorSettings>(&json).unwrap() == settings);
@@ -2929,17 +3744,46 @@ mod tests {
         let next_edit = now + Duration::from_millis(500);
         bench.schedule_save(AutoSave::AfterDelay, now);
         bench.schedule_save(AutoSave::AfterDelay, next_edit);
-        assert!(!bench.auto_save_ready(now + AUTO_SAVE_DELAY));
-        assert!(bench.auto_save_ready(next_edit + AUTO_SAVE_DELAY));
+        assert!(!bench.file.auto_save_ready(now + AUTO_SAVE_DELAY));
+        assert!(bench.file.auto_save_ready(next_edit + AUTO_SAVE_DELAY));
 
         let (_tx, result) = mpsc::channel();
-        bench.remote_save = Some(RemoteSave { result, quiet: true });
-        assert!(!bench.auto_save_ready(next_edit + AUTO_SAVE_DELAY));
-        bench.remote_save = None;
-        assert!(bench.auto_save_ready(next_edit + AUTO_SAVE_DELAY));
+        bench.file.remote_save = Some(RemoteSave { result, quiet: true });
+        assert!(!bench.file.auto_save_ready(next_edit + AUTO_SAVE_DELAY));
+        bench.file.remote_save = None;
+        assert!(bench.file.auto_save_ready(next_edit + AUTO_SAVE_DELAY));
 
         bench.schedule_save(AutoSave::OnNavigation, next_edit);
-        assert!(!bench.auto_save_ready(next_edit + AUTO_SAVE_DELAY));
+        assert!(!bench.file.auto_save_ready(next_edit + AUTO_SAVE_DELAY));
+    }
+
+    #[test]
+    fn switching_file_tabs_keeps_order_and_buffer_state() {
+        let file = |id, path: &str| FileBuffer {
+            id,
+            viewing: Some(Viewed { path: path.into(), lang: "rust".into(), note: None }),
+            ..Default::default()
+        };
+        let mut bench = Workbench { file: file(1, "one.rs"), ..Default::default() };
+        bench.file_tabs.insert(2, file(2, "two.rs"));
+        bench.file.code.insert("draft");
+        bench.file.code.select_range(1..3);
+        bench.file.code_scroll.set_offset(gpui::point(px(0.), px(-120.)));
+
+        let (send, result) = mpsc::channel();
+        bench.file.remote_save = Some(RemoteSave { result, quiet: true });
+        assert!(bench.select_file(2));
+        assert_eq!(bench.files().map(|file| file.id).collect::<Vec<_>>(), [1, 2]);
+        send.send(("draft".into(), Ok(()))).unwrap();
+        assert!(bench.file_tabs.get_mut(&1).unwrap().poll_save(&mut None));
+        assert!(bench.file.saved.is_empty());
+
+        assert!(bench.select_file(1));
+        assert_eq!(bench.file.code.selected_text(), Some("ra"));
+        assert_eq!(bench.file.code_scroll.offset().y, px(-120.));
+        assert!(!bench.file.dirty());
+        bench.file.code.undo();
+        assert!(bench.file.code.text.is_empty());
     }
 
     #[test]
@@ -2953,6 +3797,59 @@ mod tests {
         assert!(!write_local_file(&path, b"gx edit", b"next gx edit").unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), b"external edit");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn file_operations_keep_existing_destinations() {
+        let root = std::env::temp_dir().join(format!("gx-files-{:x}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = Directory { path: root.clone(), host: None };
+        dir.change_file(&FileChange::Create { path: "folder".into(), directory: true }).unwrap();
+        let create = FileChange::Create { path: "folder/draft.txt".into(), directory: false };
+        dir.change_file(&create).unwrap();
+        std::fs::write(root.join("folder/draft.txt"), "draft").unwrap();
+        std::fs::write(root.join("folder/taken.txt"), "existing").unwrap();
+        assert!(dir.change_file(&create).is_err());
+        assert!(dir.change_file(&FileChange::Rename { from: "folder/draft.txt".into(), to: "folder/taken.txt".into() }).is_err());
+        assert_eq!(std::fs::read_to_string(root.join("folder/taken.txt")).unwrap(), "existing");
+        dir.change_file(&FileChange::Rename { from: "folder/draft.txt".into(), to: "folder/renamed.txt".into() }).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("folder/renamed.txt")).unwrap(), "draft");
+        assert!(named_child("folder", "../outside").is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn tree_directory_markers_do_not_make_blank_files() {
+        let tree = build_tree(&["site/", "site/src/", "site/src/main.ts", "empty/"]);
+        assert_eq!(tree.len(), 2);
+        assert!(tree[0].dir && tree[0].children.is_empty());
+        let src = &tree[1].children[0];
+        assert_eq!(src.path, "site/src");
+        assert_eq!(src.children.len(), 1);
+        assert_eq!(src.children[0].name, "main.ts");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_file_commands_quote_names_and_protect_existing_items() {
+        let root = std::env::temp_dir().join(format!("gx-remote-files-{:x}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let run = |change| {
+            let script = crate::remote::in_folder(&root, &remote_file_change(&change).unwrap());
+            std::process::Command::new("sh").args(["-c", &script]).output().unwrap().status.success()
+        };
+        let folder = "it's a folder";
+        let from = format!("{folder}/file.txt");
+        let to = format!("{folder}/renamed.txt");
+        assert!(run(FileChange::Create { path: folder.into(), directory: true }));
+        assert!(run(FileChange::Create { path: from.clone(), directory: false }));
+        std::fs::write(root.join(&from), "original").unwrap();
+        assert!(!run(FileChange::Create { path: from.clone(), directory: false }));
+        assert!(run(FileChange::Rename { from, to: to.clone() }));
+        assert_eq!(std::fs::read_to_string(root.join(&to)).unwrap(), "original");
+        assert!(run(FileChange::Delete(folder.into())));
+        assert!(!root.join(&to).exists());
+        std::fs::remove_dir(&root).unwrap();
     }
 
     #[cfg(unix)]

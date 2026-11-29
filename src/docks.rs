@@ -24,16 +24,19 @@ pub enum Tool {
     Workbench,
     Browser,
     Terminal,
+    /// Extensions' own panels.
+    Extension,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 3] = [Tool::Workbench, Tool::Browser, Tool::Terminal];
+    pub const ALL: [Tool; 4] = [Tool::Workbench, Tool::Browser, Tool::Terminal, Tool::Extension];
 
     fn id(self) -> &'static str {
         match self {
             Tool::Workbench => "workbench",
             Tool::Browser => "browser",
             Tool::Terminal => "terminal",
+            Tool::Extension => "extension",
         }
     }
 
@@ -42,12 +45,14 @@ impl Tool {
             Tool::Workbench => "Changes & Files",
             Tool::Browser => "Browser",
             Tool::Terminal => "Terminal",
+            Tool::Extension => "Extensions",
         }
     }
 
     fn default_side(self) -> Side {
         match self {
             Tool::Terminal => Side::Bottom,
+            Tool::Extension => Side::Right,
             _ => Side::Left,
         }
     }
@@ -146,6 +151,7 @@ impl Gx {
             Tool::Workbench => self.bench.open,
             Tool::Browser => self.browser.open,
             Tool::Terminal => self.term.open,
+            Tool::Extension => self.ext_panels.showing(),
         }
     }
 
@@ -157,6 +163,7 @@ impl Gx {
                 self.term.open = false;
                 self.term.focused = false;
             }
+            Tool::Extension => self.close_ext_panels(),
         }
     }
 
@@ -292,6 +299,7 @@ impl Gx {
                 let body = self.render_terminal(w * self.zoom, Some(if inset { h - 38. } else { h }), window, cx);
                 div().size_full().bg(rgb(0xfcfcfd)).when(inset, |d| d.pt(px(38.))).child(body).into_any_element()
             }
+            Tool::Extension => self.render_ext_panel(w, inset, window, cx),
         }
     }
 }

@@ -6,19 +6,27 @@ mod browser_mcp;
 mod desktop;
 mod cdp;
 mod code_keys;
+mod code_search;
 mod compose;
 mod editor;
+mod extensions;
+mod ext_panel;
+mod registry;
 mod file_icons;
 mod mcp;
 mod keymap;
+mod kitty;
 mod md;
 mod panels;
 mod platform;
+mod pty_host;
 mod shortcuts;
 mod run;
+mod session;
 mod shell;
 mod theme;
 mod terminal;
+mod updates;
 mod remote;
 mod docks;
 mod themes;
@@ -26,7 +34,7 @@ mod workbench;
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     path::PathBuf,
     time::{Duration, Instant},
@@ -57,11 +65,12 @@ actions!(
         LineStart, LineEnd, SelectLineStart, SelectLineEnd, DocStart, DocEnd, SelectDocStart, SelectDocEnd,
         Up, Down, SelectUp, SelectDown, SelectAll, Copy, Cut, Paste, Undo, Redo, CharacterPalette,
         Complete, CycleMode,
-        Quit, CloseWindow, ZoomIn, ZoomOut, ZoomReset, TogglePalette, OpenSettings, ExportConversation,
-        CycleAppearance, ToggleHistory, Minimize, ToggleBrowser, ToggleChanges, ToggleFiles, ToggleTerminal, SaveFile, Find, FindReplace, Space,
+        Quit, CloseWindow, ZoomIn, ZoomOut, ZoomReset, TogglePalette, OpenSettings, OpenExtensions, ExportConversation, CheckForUpdates,
+        CycleAppearance, ToggleHistory, Minimize, ToggleBrowser, ToggleChanges, ToggleFiles, ToggleTerminal, SaveFile, Find, FindReplace, SearchWorkspace, Space,
         ToggleComment, ToggleBlockComment, IndentLines, OutdentLines, MoveLineUp, MoveLineDown, CopyLineUp, CopyLineDown,
         DeleteLines, InsertLineBelow, InsertLineAbove, SelectLine, SelectNextOccurrence, FindNext, FindPrevious,
         NewWindow, OpenShortcuts, ToggleSwitcher, SplitRight, SplitDown, TogglePaneZoom, ClosePane, RunApp,
+        NextWorkspace, PreviousWorkspace,
     ]
 );
 
@@ -94,7 +103,7 @@ const CODE_FOLD: usize = 3_000_000;
 enum Pending {
     Init,
     NewSession,
-    List,
+    List { cursors: HashSet<String> },
     Load,
     Prompt,
     SetModel,
@@ -259,6 +268,12 @@ struct Gx {
     status: Status,
     pending: HashMap<u64, Pending>,
     session_id: Option<String>,
+    /// A conversation from the last launch to reopen once the agent starts.
+    restore_session: Option<String>,
+    /// That conversation is loading; if it can't, a fresh one starts instead.
+    restoring: bool,
+    /// A message being left out (start-up chatter), so its later chunks are too.
+    muted_msg: Option<String>,
     title: Option<String>,
     turns: Vec<Turn>,
     active: usize,
@@ -309,7 +324,12 @@ struct Gx {
     palette: Option<panels::Palette>,
     query: Editor,
     settings: bool,
+    /// The Extensions panel, shown in the settings overlay's place.
+    exts: extensions::Panel,
+    ext_panels: ext_panel::Panels,
+    agent_reg: registry::Panel,
     editor_settings: workbench::EditorSettings,
+    code_search: panels::CodeSearch,
     /// The keyboard shortcuts window, and the command waiting for new keys.
     shortcuts: bool,
     recording: Option<&'static str>,
@@ -361,6 +381,7 @@ struct Gx {
     link_clicked: Option<Instant>,
 
     sidebar: bool,
+    all_history_folders: bool,
     sessions: Vec<SessionRow>,
     sessions_loading: bool,
 
@@ -382,16 +403,39 @@ struct Gx {
     scroll: ScrollHandle,
     focus: FocusHandle,
     _ticker: Task<()>,
+    _frame_waker: Task<()>,
 }
 
 impl Gx {
-    fn new(workspace: PathBuf, remote_host: Option<remote::Host>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// A view of `workspace`; with `saved`, it reopens that agent and conversation.
+    fn new_restored(
+        workspace: PathBuf,
+        remote_host: Option<remote::Host>,
+        saved: Option<session::SavedChat>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let saved = saved.unwrap_or_default();
         let focus = cx.focus_handle();
         window.focus(&focus);
         let ticker = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(16)).await;
             if this.update(cx, |this, cx| this.tick(cx)).is_err() {
                 break;
+            }
+        });
+        // Draw browser frames as soon as they're decoded, not on the next tick.
+        let frames = cdp::frame_signal();
+        let frame_waker = cx.spawn(async move |this, cx| {
+            while frames.recv().await.is_ok() {
+                let alive = this.update(cx, |this, cx| {
+                    if this.browser.take_frames() | this.ext_panels.take_frames() {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
             }
         });
         let browser_mcp = remote_host.is_none().then(|| browser_mcp::Server::start().ok()).flatten();
@@ -407,6 +451,7 @@ impl Gx {
             workspace,
             agent: std::env::var("GX_AGENT")
                 .ok()
+                .or_else(|| saved.agent.clone())
                 .or_else(|| load_state("agent"))
                 .and_then(|id| Agent::from_id(&id))
                 .unwrap_or_else(Agent::default_agent),
@@ -414,7 +459,10 @@ impl Gx {
             status: Status::Starting,
             pending: HashMap::new(),
             session_id: None,
-            title: None,
+            restore_session: saved.session_id.clone(),
+            restoring: false,
+            muted_msg: None,
+            title: saved.title.clone(),
             turns: Vec::new(),
             active: 0,
             replaying: false,
@@ -452,7 +500,11 @@ impl Gx {
             palette: None,
             query: Editor::default(),
             settings: false,
+            exts: Default::default(),
+            ext_panels: Default::default(),
+            agent_reg: Default::default(),
             editor_settings: *cx.global::<workbench::EditorSettings>(),
+            code_search: panels::CodeSearch::default(),
             shortcuts: false,
             recording: None,
             shortcut_note: None,
@@ -486,6 +538,7 @@ impl Gx {
             browser_mcp,
             link_clicked: None,
             sidebar: false,
+            all_history_folders: false,
             sessions: Vec::new(),
             sessions_loading: false,
             quote: None,
@@ -505,6 +558,7 @@ impl Gx {
             scroll: ScrollHandle::new(),
             focus,
             _ticker: ticker,
+            _frame_waker: frame_waker,
         };
         gx._subscriptions = vec![
             cx.observe_window_activation(window, |this, window, cx| {
@@ -515,6 +569,9 @@ impl Gx {
             cx.observe_global::<workbench::EditorSettings>(|this, cx| {
                 let settings = *cx.global::<workbench::EditorSettings>();
                 let save_mode_changed = this.editor_settings.auto_save != settings.auto_save;
+                if this.editor_settings.word_wrap != settings.word_wrap {
+                    this.reset_code_horizontal_scroll();
+                }
                 this.editor_settings = settings;
                 if save_mode_changed {
                     this.schedule_editor_save();
@@ -543,6 +600,7 @@ impl Gx {
         self.reset_browser_session();
         self.acp = None;
         self.pending.clear();
+        self.sessions_loading = false;
         if self.remote_host.is_none() && (!self.workspace.is_dir() || self.workspace == PathBuf::from("/")) {
             self.status = Status::NeedsFolder;
             return;
@@ -834,13 +892,20 @@ impl Gx {
     }
 
     fn refresh_sessions(&mut self) {
+        if self.sessions_loading || self.acp.is_none() {
+            return;
+        }
         if !self.can_list_sessions {
             self.sessions.clear();
-            self.sessions_loading = false;
             return;
         }
         self.sessions_loading = true;
-        self.request("session/list", json!({}), Pending::List);
+        self.request("session/list", json!({}), Pending::List { cursors: HashSet::new() });
+    }
+
+    fn cancel_session_refresh(&mut self) {
+        self.pending.retain(|_, kind| !matches!(kind, Pending::List { .. }));
+        self.sessions_loading = false;
     }
 
     fn load_session(&mut self, id: String, cwd: String) {
@@ -852,7 +917,8 @@ impl Gx {
             self.flash = Some(format!("{} can't reopen past conversations", self.agent.label()));
             return;
         }
-        if !cwd.is_empty() && self.remote_host.is_none() && !self.save_before_leaving_file() {
+        let workspace_changed = !cwd.is_empty() && self.remote_host.is_none() && self.workspace != std::path::Path::new(&cwd);
+        if workspace_changed && !self.save_before_workspace_change() {
             return;
         }
         self.turns.clear();
@@ -862,12 +928,16 @@ impl Gx {
         self.reset_browser_session();
         self.last_user_msg = None;
         self.session_id = Some(id.clone());
-        if !cwd.is_empty() && self.remote_host.is_none() {
+        if workspace_changed {
             self.workspace = PathBuf::from(&cwd);
             self.reset_workbench();
             save_workspace(&self.workspace);
+        } else {
+            self.show_conversation_with_tabs();
         }
-        self.title = self.sessions.iter().find(|s| s.id == id).map(|s| s.title.clone());
+        let listed = self.sessions.iter().find(|s| s.id == id).map(|s| s.title.clone());
+        // Reopening from the last launch keeps the title saved with it.
+        self.title = if self.restoring { listed.or(self.title.take()) } else { listed };
         self.sidebar = false;
         let servers = self.session_mcp_servers();
         self.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": servers}), Pending::Load);
@@ -1070,6 +1140,7 @@ impl Gx {
     // ---------- incoming messages ----------
 
     fn tick(&mut self, cx: &mut Context<Self>) {
+        self.tick_code_search(cx);
         self.tick_workbench(cx);
         self.tick_terminal(cx);
         self.tick_run();
@@ -1081,6 +1152,7 @@ impl Gx {
                 Incoming::Message(v) => self.handle(v),
                 Incoming::Closed(why) => {
                     self.acp = None;
+                    self.cancel_session_refresh();
                     if !matches!(self.status, Status::Failed(_)) {
                         let hint = damaged_download_hint(&why);
                         self.status = Status::Failed(why + &hint);
@@ -1139,7 +1211,7 @@ impl Gx {
                 self.browser.enqueue(browser_calls);
             }
         }
-        let mut redraw = changed | self.browser.drain() | self.browser.service();
+        let mut redraw = changed | self.browser.drain() | self.browser.service() | self.ext_panels.drain();
         browser::deliver_copied(self, cx);
         let blink = (self.caret_since.elapsed().as_millis() / 530) % 2 == 0;
         if blink != self.caret_on {
@@ -1192,7 +1264,14 @@ impl Gx {
                     let mcp = &result["agentCapabilities"]["mcpCapabilities"];
                     self.mcp_http = mcp["http"].as_bool().unwrap_or(false);
                     self.mcp_sse = mcp["sse"].as_bool().unwrap_or(false);
-                    self.new_session();
+                    match self.restore_session.take().filter(|_| self.can_load_sessions) {
+                        Some(id) => {
+                            self.restoring = true;
+                            let cwd = self.workspace.to_string_lossy().into_owned();
+                            self.load_session(id, cwd);
+                        }
+                        None => self.new_session(),
+                    }
                 }
             },
             Pending::NewSession => match error {
@@ -1218,43 +1297,50 @@ impl Gx {
                     }
                     match std::env::var("GX_SHOW").as_deref() {
                         Ok("models") => self.model_menu = true,
-                        Ok("sidebar") => {
-                            self.sidebar = true;
-                            self.refresh_sessions();
-                        }
+                        Ok("sidebar") => self.sidebar = true,
                         // Only in the split's second pane, so it shows off-centre if it's wrong.
                         Ok("settings") if self.pane_multi && f32::from(self.pane.origin.x) > 0. => self.open_settings(),
                         _ => {}
                     }
-                }
-            },
-            Pending::List => {
-                self.sessions_loading = false;
-                self.sessions = result["sessions"]
-                    .as_array()
-                    .map(|rows| {
-                        rows.iter()
-                            .filter_map(|s| {
-                                Some(SessionRow {
-                                    id: s["sessionId"].as_str()?.to_string(),
-                                    title: s["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("Untitled").to_string(),
-                                    cwd: s["cwd"].as_str().unwrap_or_default().to_string(),
-                                    updated: s["updatedAt"].as_str().map(str::to_string),
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                self.sessions.retain(|s| {
-                    !self.hidden.contains(&s.id)
-                        && (self.remote_host.is_none() || PathBuf::from(&s.cwd) == self.workspace)
-                });
-                for s in &mut self.sessions {
-                    if let Some(t) = self.titles.get(&s.id) {
-                        s.title = t.clone();
+                    if self.sidebar {
+                        self.refresh_sessions();
                     }
                 }
+            },
+            Pending::List { mut cursors } => {
+                self.sessions_loading = false;
+                if let Some(e) = error {
+                    self.flash = Some(format!("Couldn't load conversation history: {e}"));
+                    return;
+                }
+                if cursors.is_empty() {
+                    self.sessions.clear();
+                }
+                let mut seen: HashSet<_> = self.sessions.iter().map(|s| s.id.as_str()).collect();
+                let mut rows = Vec::new();
+                for s in result["sessions"].as_array().into_iter().flatten() {
+                    let Some(id) = s["sessionId"].as_str() else { continue };
+                    let cwd = s["cwd"].as_str().unwrap_or_default();
+                    if (self.remote_host.is_some() && std::path::Path::new(cwd) != self.workspace)
+                        || self.hidden.iter().any(|hidden| hidden == id)
+                        || !seen.insert(id)
+                    {
+                        continue;
+                    }
+                    let title = s["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("Untitled");
+                    rows.push(SessionRow {
+                        id: id.to_string(),
+                        title: self.titles.get(id).cloned().unwrap_or_else(|| title.to_string()),
+                        cwd: cwd.to_string(),
+                        updated: s["updatedAt"].as_str().map(str::to_string),
+                    });
+                }
+                self.sessions.extend(rows);
                 self.sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
+                if let Some(cursor) = result["nextCursor"].as_str().filter(|c| cursors.insert(c.to_string())) {
+                    self.sessions_loading = true;
+                    self.request("session/list", json!({"cursor": cursor}), Pending::List { cursors });
+                }
             }
             Pending::Load => {
                 self.replaying = false;
@@ -1263,7 +1349,15 @@ impl Gx {
                 }
                 self.save_transcript();
                 self.active = self.turns.len().saturating_sub(1);
+                let restoring = std::mem::take(&mut self.restoring);
                 match error {
+                    // The saved conversation is gone: start afresh in its folder.
+                    Some(_) if restoring => {
+                        self.session_id = None;
+                        self.title = None;
+                        self.turns.clear();
+                        self.new_session();
+                    }
                     Some(e) => self.flash = Some(e),
                     None => {
                         self.read_config(result);
@@ -1299,8 +1393,9 @@ impl Gx {
             Pending::Delete => {
                 if let Some(e) = error {
                     self.flash = Some(format!("Couldn't delete: {e}"));
-                    self.refresh_sessions();
                 }
+                self.cancel_session_refresh();
+                self.refresh_sessions();
             }
             Pending::Authenticate => match error {
                 Some(e) => self.status = Status::NeedsAuth(e),
@@ -1429,6 +1524,12 @@ impl Gx {
                     self.turns.push(Turn::new(text.to_string(), false));
                 }
                 self.last_user_msg = msg_id;
+            }
+            // Start-up chatter (config warnings) before anything was asked, and
+            // the rest of that message: left out.
+            "agent_message_chunk" if self.muted_msg.is_some() && self.muted_msg == msg_id => {}
+            "agent_message_chunk" if self.agent.is_startup_noise(text) && self.turns.iter().all(|t| t.prompt.trim().is_empty()) => {
+                self.muted_msg = msg_id.clone();
             }
             "agent_message_chunk" if self.agent.is_notice(text) => {
                 self.current_turn().items.push(Item::Hint(clip(text, 220)));
@@ -1627,7 +1728,7 @@ impl Gx {
     // ---------- input ----------
 
     fn touch_caret(&mut self) {
-        self.bench.code.reveal = self.bench.editing_code;
+        self.bench.file.code.reveal = self.bench.editing_code;
         self.caret_on = true;
         self.caret_since = Instant::now();
         self.flash = None;
@@ -1638,6 +1739,11 @@ impl Gx {
     fn edited(&mut self) {
         if let Some(p) = self.palette.as_mut() {
             p.selected = 0;
+            if matches!(p.mode, panels::PaletteMode::CodeSearch) {
+                self.queue_code_search();
+            } else if matches!(p.mode, panels::PaletteMode::FileName(_)) {
+                self.bench.file_error = None;
+            }
             self.caret_since = Instant::now();
             self.caret_on = true;
             return;
@@ -1667,7 +1773,7 @@ impl Gx {
         } else if self.bench.field_ref().is_some() {
             self.bench.field().unwrap()
         } else if self.bench.editing_code {
-            &mut self.bench.code
+            &mut self.bench.file.code
         } else {
             &mut self.editor
         }
@@ -2167,10 +2273,9 @@ impl Gx {
             cx.notify();
             return;
         }
-        if self.bench.code.selecting && ev.dragging() {
-            let ix = self.bench.code.index_for_mouse(ev.position);
-            self.bench.code.select_to(ix);
-            self.bench.code.reveal = true;
+        if self.bench.file.code.selecting && ev.dragging() {
+            self.bench.file.code.move_to_point(ev.position, true);
+            self.bench.file.code.reveal = true;
             cx.notify();
             return;
         }
@@ -2183,7 +2288,7 @@ impl Gx {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.editor.selecting = false;
-        self.bench.code.selecting = false;
+        self.bench.file.code.selecting = false;
         if self.picker.drag.take().is_some() {
             self.save_custom_theme();
         }
@@ -2264,7 +2369,7 @@ impl Gx {
             if this.palette.is_some() {
                 this.move_palette(false);
             } else if this.bench.editing_code {
-                this.bench.code.vertical(false, false);
+                this.bench.file.code.vertical(false, false);
                 this.touch_caret();
             } else if this.side_input() {
                 this.ed().doc_start(false);
@@ -2280,7 +2385,7 @@ impl Gx {
             if this.palette.is_some() {
                 this.move_palette(true);
             } else if this.bench.editing_code {
-                this.bench.code.vertical(true, false);
+                this.bench.file.code.vertical(true, false);
                 this.touch_caret();
             } else if this.side_input() {
                 this.ed().doc_end(false);
@@ -2407,13 +2512,15 @@ impl Gx {
             } else {
                 this.workspace.clone()
             };
-            cx.defer(move |cx| open_main_window(ws, cx));
+            cx.defer(move |cx| open_main_window(ws, false, cx));
         }))
         .on_action(cx.listener(|this, _: &OpenShortcuts, _, cx| {
             this.open_shortcuts();
             cx.notify();
         }))
         .on_action(cx.listener(|_, _: &ToggleSwitcher, _, cx| cx.emit(shell::ShellEvent::ToggleSwitcher)))
+        .on_action(cx.listener(|_, _: &NextWorkspace, _, cx| cx.emit(shell::ShellEvent::CycleWorkspace { back: false })))
+        .on_action(cx.listener(|_, _: &PreviousWorkspace, _, cx| cx.emit(shell::ShellEvent::CycleWorkspace { back: true })))
         .on_action(cx.listener(|_, _: &SplitRight, _, cx| cx.emit(shell::ShellEvent::Split(shell::Axis::Row))))
         .on_action(cx.listener(|_, _: &SplitDown, _, cx| cx.emit(shell::ShellEvent::Split(shell::Axis::Column))))
         .on_action(cx.listener(|this, _: &TogglePaneZoom, _, cx| {
@@ -2438,6 +2545,10 @@ impl Gx {
             this.open_find(true);
             cx.notify();
         }))
+        .on_action(cx.listener(|this, _: &SearchWorkspace, window, cx| {
+            this.open_code_search(window, cx);
+            cx.notify();
+        }))
         .on_action(cx.listener(|this, _: &SaveFile, _, cx| {
             this.save_file();
             cx.notify();
@@ -2451,7 +2562,7 @@ impl Gx {
                 this.picker.editing_hex = false;
             } else if std::mem::take(&mut this.shortcuts) {
                 this.recording = None;
-            } else if this.palette.take().is_some() || std::mem::take(&mut this.settings) {
+            } else if this.palette.take().is_some() || std::mem::take(&mut this.settings) || this.dismiss_file_menu() {
             } else if this.bench.editing_message {
                 this.bench.editing_message = false;
             } else if this.bench.editing_find || this.bench.editing_replace {
@@ -2459,9 +2570,9 @@ impl Gx {
             } else if this.bench.editing_repo {
                 this.cancel_publish();
             } else if this.bench.editing_code {
-                if this.bench.code.selected_text().is_some() {
-                    let c = this.bench.code.cursor();
-                    this.bench.code.move_to(c);
+                if this.bench.file.code.selected_text().is_some() {
+                    let c = this.bench.file.code.cursor();
+                    this.bench.file.code.move_to(c);
                 } else {
                     this.bench.editing_code = false;
                 }
@@ -2517,7 +2628,7 @@ impl Gx {
         .on_action(cx.listener(|this, _: &Paste, _, cx| {
             if this.bench.editing_code && this.palette.is_none() {
                 if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    this.bench.code.insert(&t);
+                    this.bench.file.code.insert(&t);
                 }
             } else if this.palette.is_some() || this.side_input() {
                 if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
@@ -2548,8 +2659,16 @@ impl Gx {
             }
             cx.notify();
         }))
+        .on_action(cx.listener(|this, _: &OpenExtensions, _, cx| {
+            if this.extensions_shown() {
+                this.settings = false;
+            } else {
+                this.open_extensions(cx);
+            }
+            cx.notify();
+        }))
         .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
-            if this.settings {
+            if this.settings && !this.exts.open {
                 this.settings = false;
             } else {
                 this.open_settings();
@@ -3539,6 +3658,12 @@ impl Gx {
                         })),
                 );
             }
+            list = list.child(
+                menu_row("agent-browse".into(), false).text_color(rgb(MUTED)).child("Browse agents…").on_click(cx.listener(|this, _, _, cx| {
+                    this.open_agent_registry(cx);
+                    cx.notify();
+                })),
+            );
             list = list.child(div().mx_2().my_1p5().h(px(1.)).bg(rgba(0x0000000f)));
             if self.models.is_empty() {
                 list = list.child(div().px_2().py_1p5().text_color(rgb(FAINT)).child("Models load once the agent starts"));
@@ -3601,105 +3726,132 @@ impl Gx {
         col.child(trigger).into_any_element()
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.session_id.clone();
-        let mut list = div().id("session-list").flex().flex_col().gap_0p5().px_2().flex_1().overflow_y_scroll();
-        if self.sessions_loading && self.sessions.is_empty() {
-            list = list.child(div().px_2().py_2().text_size(px(12.5)).text_color(rgb(FAINT)).child("Loading…"));
-        } else if self.sessions.is_empty() {
-            list = list.child(div().px_2().py_2().text_size(px(12.5)).text_color(rgb(FAINT)).child("No conversations yet"));
-        }
-        // Each project (and task) keeps its own conversations.
-        let here = self.workspace.clone();
-        let mine = |s: &&SessionRow| s.cwd.is_empty() || std::path::Path::new(&s.cwd) == here;
-        if !self.sessions.is_empty() && !self.sessions.iter().any(|s| mine(&s)) {
-            list = list.child(div().px_2().py_2().text_size(px(12.5)).text_color(rgb(FAINT)).child("No conversations in this folder yet"));
-        }
-        for (i, s) in self.sessions.iter().enumerate().filter(|(_, s)| mine(s)) {
-            let selected = current.as_deref() == Some(s.id.as_str());
-            let folder = s.cwd.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
-            let when = s.updated.as_deref().map(relative_time).unwrap_or_default();
-            let meta = [folder, when].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("  ·  ");
-            let (id, cwd) = (s.id.clone(), s.cwd.clone());
-            let group: SharedString = format!("session-{i}").into();
-            let confirming = self.confirm_delete.as_deref() == Some(s.id.as_str());
-            let small = |id: ElementId, label: &str, color: u32| {
-                div()
-                    .id(id)
-                    .px_1p5()
-                    .rounded_sm()
-                    .text_size(px(11.))
-                    .text_color(rgb(color))
-                    .hover(|d| d.text_color(rgb(INK)).bg(rgba(0x0000000a)))
-                    .cursor_pointer()
-                    .child(label.to_string())
-            };
-            let (rename_id, delete_id) = (s.id.clone(), s.id.clone());
-            let tools = div()
-                .flex()
-                .gap_0p5()
-                .when(!confirming, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
-                .child(small(ElementId::NamedInteger("rename".into(), i as u64), "Rename", MUTED).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.start_rename(rename_id.clone());
-                        cx.notify();
-                    },
-                )))
-                .child(
-                    small(ElementId::NamedInteger("delete".into(), i as u64), if confirming { "Delete?" } else { "Delete" }, if confirming {
-                        DANGER
+    fn render_session_row(&self, s: &SessionRow, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.session_id.as_deref() == Some(s.id.as_str());
+        let folder = s.cwd.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
+        let when = s.updated.as_deref().map(relative_time).unwrap_or_default();
+        let meta = [folder, when].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("  ·  ");
+        let (id, cwd) = (s.id.clone(), s.cwd.clone());
+        let group: SharedString = format!("session-{}", s.id).into();
+        let confirming = self.confirm_delete.as_deref() == Some(s.id.as_str());
+        let small = |id: &'static str, label: &str, color: u32| {
+            div()
+                .id(id)
+                .px_1p5()
+                .rounded_sm()
+                .text_size(px(11.))
+                .text_color(rgb(color))
+                .hover(|d| d.text_color(rgb(INK)).bg(rgba(0x0000000a)))
+                .cursor_pointer()
+                .child(label.to_string())
+        };
+        let (rename_id, delete_id) = (s.id.clone(), s.id.clone());
+        let tools = div()
+            .flex()
+            .gap_0p5()
+            .when(!confirming, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
+            .child(small("rename", "Rename", MUTED).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.start_rename(rename_id.clone());
+                    cx.notify();
+                },
+            )))
+            .child(
+                small("delete", if confirming { "Delete?" } else { "Delete" }, if confirming {
+                    DANGER
+                } else {
+                    MUTED
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.confirm_delete.as_deref() == Some(delete_id.as_str()) {
+                        this.delete_session(delete_id.clone());
                     } else {
-                        MUTED
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if this.confirm_delete.as_deref() == Some(delete_id.as_str()) {
-                            this.delete_session(delete_id.clone());
-                        } else {
-                            this.confirm_delete = Some(delete_id.clone());
-                        }
-                        cx.notify();
-                    })),
-                );
-            list = list.child(
+                        this.confirm_delete = Some(delete_id.clone());
+                    }
+                    cx.notify();
+                })),
+        );
+        div()
+            .id(group.clone())
+            .group(group)
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .when(selected, |d| d.bg(rgb(HOVER_BG)))
+            .hover(|d| d.bg(rgb(HOVER_BG)))
+            .cursor_pointer()
+            .child(
                 div()
-                    .id(ElementId::NamedInteger("session".into(), i as u64))
-                    .group(group.clone())
+                    .text_size(px(13.))
+                    .text_color(rgb(INK))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(s.title.clone()),
+            )
+            .child(
+                div()
                     .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .when(selected, |d| d.bg(rgb(HOVER_BG)))
-                    .hover(|d| d.bg(rgb(HOVER_BG)))
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(rgb(INK))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(s.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.)).text_color(rgb(0xa5a5aa)).child(meta))
-                            .child(tools),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.confirm_delete = None;
-                        this.load_session(id.clone(), cwd.clone());
-                        cx.notify();
-                    })),
-            );
-        }
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.)).text_color(rgb(0xa5a5aa)).child(meta))
+                    .child(tools),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.confirm_delete = None;
+                this.load_session(id.clone(), cwd.clone());
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let all_folders = self.remote_host.is_none() && self.all_history_folders;
+        let rows: Vec<_> = self.sessions.iter().enumerate().filter_map(|(i, s)| {
+            (all_folders || s.cwd.is_empty() || std::path::Path::new(&s.cwd) == self.workspace).then_some(i)
+        }).collect();
+        let scope = div().flex().gap_1().px_2().mb_2().children([
+            (false, "This folder"),
+            (true, "All folders"),
+        ].into_iter().map(|(all, label)| {
+            div().id(label).px_2().py_1().rounded_md().text_size(px(11.)).text_color(rgb(MUTED))
+                .when(all == all_folders, |d| d.text_color(rgb(INK)).bg(rgb(HOVER_BG)))
+                .hover(|d| d.bg(rgb(HOVER_BG))).cursor_pointer().child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.all_history_folders = all;
+                    this.confirm_delete = None;
+                    cx.notify();
+                }))
+        }));
+        let list = if rows.is_empty() {
+            let message = if self.sessions_loading || matches!(self.status, Status::Starting) {
+                "Loading…"
+            } else if all_folders {
+                "No conversations yet"
+            } else {
+                "No conversations in this folder yet"
+            };
+            div().px_4().py_2().text_size(px(12.5)).text_color(rgb(FAINT)).child(message).into_any_element()
+        } else {
+            let list_id = if all_folders { "all-folder-sessions" } else { "current-folder-sessions" };
+            gpui::uniform_list(
+                list_id,
+                rows.len(),
+                cx.processor(move |this: &mut Gx, range: Range<usize>, _, cx| {
+                    range.filter_map(|row| {
+                        let i = *rows.get(row)?;
+                        Some(this.render_session_row(this.sessions.get(i)?, cx))
+                    }).collect::<Vec<_>>()
+                }),
+            )
+            .px_2().flex_1().min_h_0().into_any_element()
+        };
 
         // The header repeats the top bar's left buttons in the same spot, so
         // they stay put while the list is open; the clock closes it.
@@ -3728,6 +3880,7 @@ impl Gx {
                 cx.notify();
             }))
             .child(header)
+            .when(self.remote_host.is_none(), |d| d.child(scope))
             .child(list)
             .with_animation("sidebar-in", Animation::new(Duration::from_millis(SWING_MS)), |el, t| {
                 el.opacity((t * 2.2).min(1.)).ml(px(-28. * (1. - theme::swing(t))))
@@ -3840,6 +3993,16 @@ impl Gx {
                         this.toggle_browser();
                         cx.notify();
                     })))
+                    .child(self.topbar_icon("top-extensions", "icons/extensions.svg", self.extensions_shown(), false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if this.extensions_shown() {
+                                this.settings = false;
+                            } else {
+                                this.open_extensions(cx);
+                            }
+                            cx.notify();
+                        },
+                    )))
 
                     .when(self.pane_multi, |d| {
                         d.child(
@@ -3905,12 +4068,20 @@ impl Gx {
     /// Split the chat pane with the keyboard, opening a new conversation
     /// (its own agent) in this workspace's folder beside or below it.
     fn split_chat(&mut self, axis: shell::Axis, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.add_chat(None, window, cx);
+        self.chat_tree.split(self.chat_focus, axis, id);
+        self.chat_focus = id;
+        cx.notify();
+    }
+
+    /// A chat pane in this workspace's folder, not yet in `chat_tree`.
+    fn add_chat(&mut self, saved: Option<session::SavedChat>, window: &mut Window, cx: &mut Context<Self>) -> u64 {
         let id = self.next_chat;
         self.next_chat += 1;
         let host = cx.entity().downgrade();
         let (path, place, machine) = (self.workspace.clone(), self.place.clone(), self.remote_host.clone());
         let chat = cx.new(|cx| {
-            let mut g = Gx::new(path, machine, window, cx);
+            let mut g = Gx::new_restored(path, machine, saved, window, cx);
             g.chat_only = true;
             g.host = Some(host);
             g.place = place;
@@ -3920,6 +4091,7 @@ impl Gx {
             match ev {
                 shell::ShellEvent::ClosePane => this.close_chat(id),
                 shell::ShellEvent::ToggleSwitcher => cx.emit(shell::ShellEvent::ToggleSwitcher),
+                shell::ShellEvent::CycleWorkspace { back } => cx.emit(shell::ShellEvent::CycleWorkspace { back: *back }),
                 shell::ShellEvent::OpenRemoteFolder(host, path) => cx.emit(shell::ShellEvent::OpenRemoteFolder(host.clone(), path.clone())),
                 _ => {}
             }
@@ -3927,9 +4099,7 @@ impl Gx {
         })
         .detach();
         self.split_chats.push((id, chat));
-        self.chat_tree.split(self.chat_focus, axis, id);
-        self.chat_focus = id;
-        cx.notify();
+        id
     }
 
     /// Close a split-off chat; its agent stops.
@@ -4019,7 +4189,7 @@ impl EntityInputHandler for Gx {
         Some(self.ed().ime_selection())
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        if self.terminal_has_focus() || self.browser_has_focus() {
+        if self.terminal_has_focus() || self.browser_has_focus() || self.ext_has_focus() {
             return None;
         }
         if self.palette.is_some() {
@@ -4033,7 +4203,7 @@ impl EntityInputHandler for Gx {
         } else if let Some(f) = self.bench.field_ref() {
             f.ime_marked()
         } else if self.bench.editing_code {
-            self.bench.code.ime_marked()
+            self.bench.file.code.ime_marked()
         } else {
             self.editor.ime_marked()
         }
@@ -4042,7 +4212,7 @@ impl EntityInputHandler for Gx {
         self.ed().ime_unmark();
     }
     fn replace_text_in_range(&mut self, r: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal_insert_text(text) || self.browser_insert_text(text) {
+        if self.terminal_insert_text(text) || self.browser_insert_text(text) || self.ext_insert_text(text) {
             cx.notify();
             return;
         }
@@ -4066,7 +4236,7 @@ impl EntityInputHandler for Gx {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.terminal_has_focus() || self.browser_has_focus() {
+        if self.terminal_has_focus() || self.browser_has_focus() || self.ext_has_focus() {
             return;
         }
         self.ed().ime_replace_and_mark(r, text, sel);
@@ -4170,6 +4340,7 @@ impl Render for Gx {
                     )))
                     .into_any_element(),
             })
+            .children(self.render_conversation_file_tabs(cx))
             .when(self.turns.len() > 1 && self.bench.doc.is_none(), |d| {
                 d.child(div().absolute().left(px(26.)).top(relative(0.36)).child(self.render_minimap(cx)))
             })
@@ -4303,6 +4474,9 @@ impl Render for Gx {
         if self.browser.open && !(left == Some(docks::Tool::Browser) || right == Some(docks::Tool::Browser) || bottom == Some(docks::Tool::Browser)) {
             self.browser.hide();
         }
+        if !(left == Some(docks::Tool::Extension) || right == Some(docks::Tool::Extension) || bottom == Some(docks::Tool::Extension)) {
+            self.ext_panels.hide();
+        }
         let center = div().flex_1().min_w_0().h_full().flex().flex_col().child(chat_area).children(bottom_el);
 
         // Each chat pane's own controls, in its top-right corner: split it,
@@ -4353,7 +4527,7 @@ impl Render for Gx {
             .font_family(".SystemUIFont")
             // While a web page has focus, gx's editing keys step aside so
             // typing, Backspace and ⌘C reach the page. App shortcuts stay.
-            .key_context(if self.browser_has_focus() {
+            .key_context(if self.browser_has_focus() || self.ext_has_focus() {
                 "GxPage"
             } else if self.term.open && self.term.focused {
                 // Keys go to the shell; only app shortcuts stay.
@@ -4366,6 +4540,7 @@ impl Render for Gx {
             })
             .on_key_down(cx.listener(Self::terminal_key_down))
             .on_key_down(cx.listener(Self::browser_key_down))
+            .on_key_down(cx.listener(Self::ext_key_down))
             .track_focus(&self.focus)
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -4378,6 +4553,7 @@ impl Render for Gx {
             .capture_any_mouse_down(cx.listener(|this, _, window, _| {
                 // The terminal takes focus back in its own mouse-down.
                 this.term.focused = false;
+                this.ext_panels.focused = false;
                 if this.browser.open {
                     this.browser.release_focus();
                     window.focus(&this.focus);
@@ -4939,6 +5115,8 @@ const BACK_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2
 const RELOAD_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5v4h-4"/></svg>"#;
 const GLOBE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.5 2.6 3.7 5.6 3.7 9s-1.2 6.4-3.7 9c-2.5-2.6-3.7-5.6-3.7-9S9.5 5.6 12 3z"/></svg>"#;
 
+const EXTENSIONS_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4.5a2 2 0 0 1 4 0V6h3.5a1.5 1.5 0 0 1 1.5 1.5V11h-1.5a2 2 0 0 0 0 4H19v3.5a1.5 1.5 0 0 1-1.5 1.5H14v-1.5a2 2 0 0 0-4 0V20H6.5A1.5 1.5 0 0 1 5 18.5V15h1.5a2 2 0 0 0 0-4H5V7.5A1.5 1.5 0 0 1 6.5 6H10z"/></svg>"#;
+
 const CHEVRON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg>"#;
 
 struct Assets;
@@ -4963,6 +5141,7 @@ impl AssetSource for Assets {
             "icons/back.svg" => Some(Cow::Borrowed(BACK_SVG.as_bytes())),
             "icons/reload.svg" => Some(Cow::Borrowed(RELOAD_SVG.as_bytes())),
             "icons/globe.svg" => Some(Cow::Borrowed(GLOBE_SVG.as_bytes())),
+            "icons/extensions.svg" => Some(Cow::Borrowed(EXTENSIONS_SVG.as_bytes())),
             _ => None,
         })
     }
@@ -4995,6 +5174,11 @@ fn save_workspace(path: &std::path::Path) {
 }
 
 fn main() {
+    // The background process that keeps terminal shells running (see pty_host).
+    if std::env::args().nth(1).as_deref() == Some("--pty-host") {
+        pty_host::serve();
+        return;
+    }
     // Desktop launchers commonly use the user's home or the filesystem root.
     // Reopen the last project there; explicit command-line folders still win.
     let launched_from_desktop = std::env::current_dir().map(|dir| {
@@ -5013,14 +5197,19 @@ fn main() {
     }
 
     Application::new().with_assets(Assets).run(move |cx: &mut App| {
+        updates::start();
         cx.set_global(workbench::EditorSettings::load());
         cx.bind_keys(keymap::bindings(&keymap::load()));
         if let Err(e) = cx.text_system().add_fonts(vec![Cow::Borrowed(file_icons::FONT)]) {
             eprintln!("gx: couldn't load the file icon font: {e}");
         }
         cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &CheckForUpdates, _cx| updates::check());
         // Headless Chromium goes when gx does.
         cx.on_app_quit(|_| {
+            // Terminal shells keep running for next time.
+            pty_host::quitting();
+            ext_panel::shutdown();
             cdp::shutdown();
             async {}
         })
@@ -5032,13 +5221,14 @@ fn main() {
         })
         .detach();
         cx.set_menus(panels::menus());
-        open_main_window(workspace.clone(), cx);
+        // The first window reopens the workspaces you left open.
+        open_main_window(workspace.clone(), true, cx);
         cx.activate(true);
     });
 }
 
 /// A gx window on a folder.
-pub fn open_main_window(workspace: PathBuf, cx: &mut App) {
+pub fn open_main_window(workspace: PathBuf, restore: bool, cx: &mut App) {
         let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
         cx.open_window(
             WindowOptions {
@@ -5051,7 +5241,7 @@ pub fn open_main_window(workspace: PathBuf, cx: &mut App) {
                 }),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| shell::Shell::new(workspace.clone(), window, cx)),
+            |window, cx| cx.new(|cx| shell::Shell::new(workspace.clone(), restore, window, cx)),
         )
         .unwrap();
 }

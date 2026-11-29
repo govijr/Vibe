@@ -29,14 +29,28 @@ pub struct Layout {
     origin: Point<Pixels>,
     line_height: Pixels,
     height: Pixels,
+    soft_wrap: bool,
+}
+
+fn wrap_index(line: &WrappedLine, boundary: &gpui::WrapBoundary) -> usize {
+    line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index
 }
 
 impl Layout {
     fn position_for(&self, offset: usize) -> Point<Pixels> {
+        self.position_with_affinity(offset, false)
+    }
+
+    fn position_with_affinity(&self, offset: usize, at_wrap_end: bool) -> Point<Pixels> {
         for (i, (start, top, line)) in self.lines.iter().enumerate() {
             let next = self.lines.get(i + 1).map(|l| l.0);
             if next.is_none_or(|n| offset < n) {
                 let local = offset.saturating_sub(*start).min(line.len());
+                if self.soft_wrap && !at_wrap_end
+                    && let Ok(row) = line.wrap_boundaries().binary_search_by_key(&local, |b| wrap_index(line, b))
+                {
+                    return point(px(0.), *top + self.line_height * (row + 1));
+                }
                 let p = line.position_for_index(local, self.line_height).unwrap_or_default();
                 return point(p.x, *top + p.y);
             }
@@ -46,9 +60,13 @@ impl Layout {
 
     /// Text offset nearest to a point given relative to the text's origin.
     fn index_for(&self, p: Point<Pixels>) -> usize {
-        let Some(first) = self.lines.first() else { return 0 };
+        self.hit_test(p).0
+    }
+
+    fn hit_test(&self, p: Point<Pixels>) -> (usize, bool) {
+        let Some(first) = self.lines.first() else { return (0, false) };
         if p.y < px(0.) {
-            return first.0;
+            return (first.0, false);
         }
         for (start, top, line) in &self.lines {
             let h = line.size(self.line_height).height;
@@ -57,11 +75,14 @@ impl Layout {
                 let ix = match line.closest_index_for_position(local, self.line_height) {
                     Ok(i) | Err(i) => i,
                 };
-                return start + ix.min(line.len());
+                let row = (local.y / self.line_height) as usize;
+                let at_wrap_end = self.soft_wrap && line.wrap_boundaries().get(row)
+                    .is_some_and(|b| wrap_index(line, b) == ix);
+                return (start + ix.min(line.len()), at_wrap_end);
             }
         }
         let (start, _, line) = self.lines.last().unwrap();
-        start + line.len()
+        (start + line.len(), false)
     }
 }
 
@@ -75,6 +96,7 @@ pub struct Editor {
     redo: Vec<Snapshot>,
     last_kind: Option<EditKind>,
     goal_x: Option<Pixels>,
+    at_wrap_end: bool,
     pub selecting: bool,
     /// Scroll so the caret is visible on the next paint (code editor only).
     pub reveal: bool,
@@ -122,6 +144,7 @@ impl Editor {
         self.sel = offset..offset;
         self.reversed = false;
         self.goal_x = None;
+        self.at_wrap_end = false;
         self.last_kind = None;
     }
 
@@ -137,6 +160,7 @@ impl Editor {
             self.sel = self.sel.end..self.sel.start;
         }
         self.goal_x = None;
+        self.at_wrap_end = false;
         self.last_kind = None;
     }
 
@@ -144,11 +168,13 @@ impl Editor {
         self.sel = r.start.min(self.text.len())..r.end.min(self.text.len());
         self.reversed = false;
         self.goal_x = None;
+        self.at_wrap_end = false;
     }
 
     pub fn select_all(&mut self) {
         self.sel = 0..self.text.len();
         self.reversed = false;
+        self.at_wrap_end = false;
     }
 
     pub fn select_word_at(&mut self, offset: usize) {
@@ -163,6 +189,7 @@ impl Editor {
         self.sel = start..end;
         self.reversed = false;
         self.goal_x = None;
+        self.at_wrap_end = false;
     }
 
     /// Collapse the selection to one side, or step one character.
@@ -198,6 +225,7 @@ impl Editor {
     pub fn line_end(&mut self, select: bool) {
         let target = self.visual_line_edge(true);
         self.go(target, select);
+        self.at_wrap_end = true;
     }
 
     pub fn doc_start(&mut self, select: bool) {
@@ -212,7 +240,7 @@ impl Editor {
     /// first (or last) line, so the caller can recall history instead.
     pub fn vertical(&mut self, down: bool, select: bool) -> bool {
         let Some(layout) = &self.layout else { return false };
-        let pos = layout.position_for(self.cursor());
+        let pos = layout.position_with_affinity(self.cursor(), self.at_wrap_end);
         let lh = layout.line_height;
         let y = if down { pos.y + lh * 1.5 } else { pos.y - lh * 0.5 };
         if y < px(0.) || y >= layout.height {
@@ -224,8 +252,9 @@ impl Editor {
             return false;
         }
         let goal = self.goal_x.unwrap_or(pos.x);
-        let target = layout.index_for(point(goal, y));
+        let (target, at_wrap_end) = layout.hit_test(point(goal, y));
         self.go(target, select);
+        self.at_wrap_end = at_wrap_end;
         self.goal_x = Some(goal);
         true
     }
@@ -244,7 +273,7 @@ impl Editor {
     fn visual_line_edge(&self, end: bool) -> usize {
         let cursor = self.cursor();
         if let Some(layout) = &self.layout {
-            let pos = layout.position_for(cursor);
+            let pos = layout.position_with_affinity(cursor, self.at_wrap_end);
             let x = if end { Pixels::MAX / 2. } else { px(0.) };
             return layout.index_for(point(x, pos.y + layout.line_height * 0.5));
         }
@@ -284,6 +313,7 @@ impl Editor {
     // ---------- editing ----------
 
     fn snapshot(&mut self, kind: EditKind) {
+        self.at_wrap_end = false;
         // Runs of typing (or of deleting) undo as one step.
         if self.last_kind != Some(kind) || kind == EditKind::Other {
             self.undo.push(Snapshot { text: self.text.clone(), sel: self.sel.clone() });
@@ -390,6 +420,7 @@ impl Editor {
         self.reversed = false;
         self.marked = None;
         self.last_kind = None;
+        self.at_wrap_end = false;
     }
 
     pub fn index_for_mouse(&self, p: Point<Pixels>) -> usize {
@@ -397,6 +428,13 @@ impl Editor {
             Some(l) => l.index_for(p - l.origin),
             None => self.text.len(),
         }
+    }
+
+    pub fn move_to_point(&mut self, p: Point<Pixels>, select: bool) {
+        let (target, at_wrap_end) = self.layout.as_ref()
+            .map_or((self.text.len(), false), |layout| layout.hit_test(p - layout.origin));
+        self.go(target, select);
+        self.at_wrap_end = at_wrap_end;
     }
 
     // ---------- IME (offsets in UTF-16, as the platform speaks) ----------
@@ -484,8 +522,9 @@ impl Editor {
     pub fn ime_bounds(&self, r: Range<usize>) -> Option<Bounds<Pixels>> {
         let layout = self.layout.as_ref()?;
         let range = self.range_from_utf16(&r);
-        let a = layout.position_for(range.start);
-        let b = layout.position_for(range.end);
+        let at_wrap_end = range.is_empty() && range.start == self.cursor() && self.at_wrap_end;
+        let a = layout.position_with_affinity(range.start, at_wrap_end);
+        let b = layout.position_with_affinity(range.end, at_wrap_end);
         Some(Bounds::from_corners(
             layout.origin + a,
             layout.origin + point(if b.y == a.y { b.x } else { a.x }, a.y + layout.line_height),
@@ -672,6 +711,7 @@ impl<V: EditorHost> gpui::Element for PromptElement<V> {
             origin: bounds.origin,
             line_height: state.line_height,
             height: state.height,
+            soft_wrap: false,
         };
         let lh = state.line_height;
         let mut quads = Vec::new();
@@ -757,6 +797,7 @@ impl<V: EditorHost> gpui::Element for PromptElement<V> {
             origin: bounds.origin,
             line_height: state.line_height,
             height: state.height,
+            soft_wrap: false,
         };
         // Chip icons sit over the hidden first character.
         if !(self.pick)(self.view.read(cx)).is_empty() {
@@ -795,7 +836,7 @@ impl<V: EditorHost> gpui::Element for PromptElement<V> {
     }
 }
 
-/// A code editor: one shaped line per hard line (no wrapping), syntax
+/// A code editor with optional soft wrapping, syntax
 /// colours, a line-number gutter, and only the visible lines painted.
 pub struct CodeElement<V: EditorHost> {
     pub view: Entity<V>,
@@ -814,6 +855,8 @@ pub struct CodeElement<V: EditorHost> {
     /// Background marks (find matches), as byte ranges and colours.
     pub marks: Vec<(Range<usize>, Hsla)>,
     pub gutter: Pixels,
+    pub viewport_width: Pixels,
+    pub word_wrap: bool,
     /// The scroll container this element sits in, to keep the caret in view.
     pub scroll: ScrollHandle,
 }
@@ -879,21 +922,28 @@ impl<V: EditorHost> gpui::Element for CodeElement<V> {
         }
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
-        let shaped = window.text_system().shape_text(text, font_size, &runs, None, None).unwrap_or_default();
+        let wrap_width = self.word_wrap.then(|| (self.viewport_width - self.gutter - px(16.)).max(font_size));
+        let shaped = window.text_system().shape_text(text, font_size, &runs, wrap_width, None).unwrap_or_default();
         let mut lines = Vec::new();
         let (mut start, mut top, mut width) = (0, px(0.), px(0.));
         for line in shaped {
             let len = line.len();
-            width = width.max(line.size(line_height).width);
+            let size = line.size(line_height);
+            width = width.max(size.width);
             lines.push((start, top, line));
             start += len + 1;
-            top += line_height;
+            top += size.height;
         }
-        let height = top.max(line_height) + line_height * 4.;
+        let height = top.max(line_height);
+        let content_width = if self.word_wrap {
+            self.viewport_width
+        } else {
+            self.viewport_width.max(self.gutter + width + px(48.))
+        };
         let mut layout_style = Style::default();
-        layout_style.size.width = (self.gutter + width + px(48.)).into();
-        layout_style.min_size.width = relative(1.).into();
-        layout_style.size.height = height.into();
+        layout_style.size.width = content_width.into();
+        layout_style.flex_shrink = 0.;
+        layout_style.size.height = (height + line_height * 4.).into();
         let id = window.request_layout(layout_style, [], cx);
         (id, CodeLayout { lines, line_height, height, font_size })
     }
@@ -912,8 +962,11 @@ impl<V: EditorHost> gpui::Element for CodeElement<V> {
             return;
         }
         let lh = state.line_height;
-        let layout = Layout { lines: state.lines.clone(), origin: point(px(0.), px(0.)), line_height: lh, height: state.height };
-        let p = layout.position_for(editor.cursor());
+        let layout = Layout {
+            lines: state.lines.clone(), origin: point(px(0.), px(0.)),
+            line_height: lh, height: state.height, soft_wrap: self.word_wrap,
+        };
+        let p = layout.position_with_affinity(editor.cursor(), editor.at_wrap_end);
         let view = self.scroll.bounds();
         let mut off = self.scroll.offset();
         let caret_top = bounds.origin.y + p.y;
@@ -923,13 +976,16 @@ impl<V: EditorHost> gpui::Element for CodeElement<V> {
         } else if caret_top + lh * 2. > view.origin.y + view.size.height {
             off.y -= caret_top + lh * 2. - (view.origin.y + view.size.height);
         }
-        if caret_x < view.origin.x + self.gutter + px(16.) {
+        if self.word_wrap {
+            off.x = px(0.);
+        } else if caret_x < view.origin.x + self.gutter + px(16.) {
             off.x += view.origin.x + self.gutter + px(16.) - caret_x;
         } else if caret_x + px(32.) > view.origin.x + view.size.width {
             off.x -= caret_x + px(32.) - (view.origin.x + view.size.width);
         }
-        off.y = off.y.min(px(0.));
-        off.x = off.x.min(px(0.));
+        let max = self.scroll.max_offset();
+        off.y = off.y.clamp(-max.height, px(0.));
+        off.x = off.x.clamp(-max.width, px(0.));
         if off != self.scroll.offset() {
             self.scroll.set_offset(off);
             window.refresh();
@@ -955,43 +1011,23 @@ impl<V: EditorHost> gpui::Element for CodeElement<V> {
         let lh = state.line_height;
         let text_origin = bounds.origin + point(self.gutter, px(0.));
         let mask = window.content_mask().bounds;
-        let first = ((mask.origin.y - bounds.origin.y) / lh).floor().max(0.) as usize;
-        let last = ((mask.origin.y + mask.size.height - bounds.origin.y) / lh).ceil().max(0.) as usize + 1;
+        let clip_top = mask.top() - bounds.origin.y;
+        let clip_bottom = mask.bottom() - bounds.origin.y;
+        let first = state.lines.partition_point(|(_, top, line)| *top + line.size(lh).height <= clip_top);
         let editor = (self.pick)(self.view.read(cx));
         let sel = editor.sel.clone();
         let cursor = editor.cursor();
+        let at_wrap_end = editor.at_wrap_end;
         let style = window.text_style();
         let number_font = style.font();
-        for (i, (start, top, line)) in state.lines.iter().enumerate().skip(first).take(last.saturating_sub(first)) {
+        for (i, (start, top, line)) in state.lines.iter().enumerate().skip(first).take_while(|(_, (_, top, _))| *top < clip_bottom) {
             let end = start + line.len();
             let on_line = cursor >= *start && cursor <= end;
             let y = bounds.origin.y + *top;
             if on_line && self.takes_input && sel.is_empty() {
-                window.paint_quad(fill(Bounds::new(point(bounds.origin.x, y), size(bounds.size.width, lh)), self.line_bg));
+                window.paint_quad(fill(Bounds::new(point(bounds.origin.x, y), size(bounds.size.width, line.size(lh).height)), self.line_bg));
             }
-            // Find matches on this line.
-            for (m, color) in self.marks.iter().filter(|(m, _)| m.start <= end && m.end >= *start && !m.is_empty()) {
-                let a = m.start.max(*start) - start;
-                let b = m.end.min(end) - start;
-                let xa = line.position_for_index(a, lh).map(|p| p.x).unwrap_or_default();
-                let xb = line.position_for_index(b, lh).map(|p| p.x).unwrap_or_default();
-                if xb > xa {
-                    window.paint_quad(fill(Bounds::new(point(text_origin.x + xa, y), size(xb - xa, lh)), *color));
-                }
-            }
-            // Selection on this line.
-            if !sel.is_empty() && sel.start <= end && sel.end >= *start {
-                let a = sel.start.max(*start) - start;
-                let b = sel.end.min(end) - start;
-                let xa = line.position_for_index(a, lh).map(|p| p.x).unwrap_or_default();
-                let mut xb = line.position_for_index(b, lh).map(|p| p.x).unwrap_or_default();
-                if sel.end > end {
-                    xb += px(6.);
-                }
-                if xb > xa {
-                    window.paint_quad(fill(Bounds::new(point(text_origin.x + xa, y), size(xb - xa, lh)), self.selection));
-                }
-            }
+            self.paint_code_highlights(line, *start, point(text_origin.x, y), lh, &sel, window);
             if self.line_numbers {
                 let n: SharedString = (i + 1).to_string().into();
                 let run = TextRun {
@@ -1008,23 +1044,61 @@ impl<V: EditorHost> gpui::Element for CodeElement<V> {
             }
             let _ = line.paint(point(text_origin.x, y), lh, gpui::TextAlign::Left, None, window, cx);
         }
+        let layout = Layout {
+            lines: std::mem::take(&mut state.lines),
+            origin: text_origin,
+            line_height: lh,
+            height: state.height,
+            soft_wrap: self.word_wrap,
+        };
         if self.takes_input && self.caret_on && sel.is_empty() {
-            let layout = Layout { lines: state.lines.clone(), origin: text_origin, line_height: lh, height: state.height };
-            let p = layout.position_for(cursor);
+            let p = layout.position_with_affinity(cursor, at_wrap_end);
             let caret_h = lh * 0.8;
             window.paint_quad(fill(
                 Bounds::new(text_origin + point(p.x, p.y + (lh - caret_h) / 2.), size(px(1.5), caret_h)),
                 self.caret,
             ));
         }
-        let layout = Layout {
-            lines: std::mem::take(&mut state.lines),
-            origin: text_origin,
-            line_height: lh,
-            height: state.height,
-        };
         let pick_mut = self.pick_mut;
         self.view.update(cx, |v, _| pick_mut(v).layout = Some(layout));
+    }
+}
+
+impl<V: EditorHost> CodeElement<V> {
+    fn paint_code_highlights(
+        &self, line: &WrappedLine, start: usize, origin: Point<Pixels>, lh: Pixels,
+        selection: &Range<usize>, window: &mut Window,
+    ) {
+        if selection.is_empty() && self.marks.is_empty() {
+            return;
+        }
+        let mut row_start = 0;
+        let ends = line.wrap_boundaries().iter().map(|b| wrap_index(line, b)).chain([line.len()]);
+        for (row, row_end) in ends.enumerate() {
+            let from = start + row_start;
+            let to = start + row_end;
+            let x0 = line.unwrapped_layout.x_for_index(row_start);
+            let mut paint_range = |range: &Range<usize>, extend: Pixels, color| {
+                let a = range.start.clamp(from, to) - start;
+                let b = range.end.clamp(from, to) - start;
+                let left = line.unwrapped_layout.x_for_index(a) - x0;
+                let right = line.unwrapped_layout.x_for_index(b) - x0 + extend;
+                if right > left {
+                    window.paint_quad(fill(
+                        Bounds::new(origin + point(left, lh * row), size(right - left, lh)), color,
+                    ));
+                }
+            };
+            let first = self.marks.partition_point(|(range, _)| range.end <= from);
+            for (range, color) in self.marks[first..].iter().take_while(|(range, _)| range.start < to) {
+                paint_range(range, px(0.), *color);
+            }
+            if !selection.is_empty() && selection.start <= to && selection.end > from {
+                let newline = row_end == line.len() && selection.end > to;
+                paint_range(selection, px(if newline { 6. } else { 0. }), self.selection);
+            }
+            row_start = row_end;
+        }
     }
 }
 

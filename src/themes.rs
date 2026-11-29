@@ -13,11 +13,12 @@ use crate::{
     editor::{Editor, PromptElement},
     save_state,
     theme::{self, from_hsv, px, rgb, rgba, to_hsv, Appearance, Palette},
-    Gx, ACCENT, BODY, FAINT, HOVER_BG, INK, MUTED,
+    Gx, ACCENT, BODY, HOVER_BG, INK, MUTED,
 };
 
 const SLOTS: [&str; 3] = ["Background", "Text", "Accent"];
-const SQUARE_W: f32 = 268.;
+const LIGHT: Palette = Palette { bg: 0xffffff, fg: INK, accent: ACCENT };
+const DARK: Palette = Palette { bg: 0x161618, fg: 0xf2f2f4, accent: 0x7b93ff };
 const SQUARE_H: f32 = 132.;
 
 #[derive(Default)]
@@ -120,71 +121,75 @@ impl Gx {
         self.set_appearance(a, cx);
     }
 
-    pub fn render_theme_settings(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut chips = div().flex().flex_wrap().gap_y_2();
-        for a in Appearance::all() {
-            chips = chips.child(self.chip(a, cx));
+    pub fn render_theme_settings(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        const GAP: f32 = 8.;
+        let columns = (((width + GAP) / (88. + GAP)).floor() as usize).clamp(1, 6);
+        let card_width = ((width - GAP * (columns - 1) as f32) / columns as f32).floor();
+        let mut cards = div().flex().flex_wrap().gap(px(GAP));
+        for appearance in Appearance::all() {
+            cards = cards.child(self.theme_card(appearance, card_width, cx));
         }
-        let mut col = div().flex().flex_col().gap_2().child(chips);
+
+        let mut picker = div().flex().flex_col().gap(px(10.)).child(cards);
         if self.appearance == Appearance::Custom {
-            let mut slots = div().flex().flex_col().gap_1().pt_1();
-            for i in 0..3 {
+            let mut slots = div().flex().flex_wrap().gap(px(8.));
+            for i in 0..SLOTS.len() {
                 slots = slots.child(self.slot_row(i, cx));
-                if self.picker.slot == Some(i) {
-                    slots = slots.child(self.render_picker(cx));
-                }
             }
-            col = col.child(slots);
+            let mut custom = div()
+                .p(px(12.))
+                .rounded_lg()
+                .bg(rgba(0x00000005))
+                .child(slots);
+            if self.picker.slot.is_some() {
+                custom = custom.child(self.render_picker((width - 24.).clamp(1., 340.), cx));
+            }
+            picker = picker.child(custom);
         }
-        col.into_any_element()
+        picker.into_any_element()
     }
 
-    fn chip(&self, a: Appearance, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = a == self.appearance;
-        let (bg, accent) = match a {
-            Appearance::System | Appearance::Light => (0xffffff, 0x4a6cf7),
-            Appearance::Dark => (0x161618, 0x7b93ff),
-            Appearance::Preset(i) => (theme::PRESETS[i].palette.bg, theme::PRESETS[i].palette.accent),
-            Appearance::Custom => (self.custom_theme.bg, self.custom_theme.accent),
+    fn theme_card(&self, appearance: Appearance, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = appearance == self.appearance;
+        let preview = match appearance {
+            Appearance::System => div().flex().child(theme_preview(LIGHT)).child(theme_preview(DARK)),
+            Appearance::Light => theme_preview(LIGHT),
+            Appearance::Dark => theme_preview(DARK),
+            Appearance::Preset(i) => theme_preview(theme::PRESETS[i].palette),
+            Appearance::Custom => theme_preview(self.live_custom_theme()),
         };
-        let face = div()
-            .size_full()
-            .rounded_full()
-            .border_1()
-            .border_color(rgba(0x0000001c))
-            .flex()
-            .items_center()
-            .justify_center()
-            .map(|d| {
-                if a == Appearance::System {
-                    // Half light, half dark.
-                    d.bg(linear_gradient(90., linear_color_stop(gpui::rgb(0xffffff), 0.5), linear_color_stop(gpui::rgb(0x161618), 0.5)))
-                } else {
-                    d.bg(gpui::rgb(bg))
-                }
-            })
-            .child(div().size(px(8.)).rounded_full().bg(gpui::rgb(accent)));
         div()
-            .id(ElementId::Name(format!("look-{}", a.id()).into()))
-            .w(px(54.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_1()
+            .id(ElementId::Name(format!("look-{}", appearance.id()).into()))
+            .w(px(width))
+            .flex_none()
+            .p(px(4.))
+            .rounded_md()
+            .when(active, |d| d.bg(rgba(0x4a6cf712)))
+            .hover(|s| s.bg(rgba(if active { 0x4a6cf71e } else { 0x0000000c })))
             .cursor_pointer()
-            .group("chip")
             .child(
                 div()
-                    .size(px(30.))
-                    .p(px(2.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(if active { rgb(ACCENT) } else { gpui::transparent_black().into() })
-                    .group_hover("chip", |s| if active { s } else { s.border_color(rgba(0x00000020)) })
-                    .child(face),
+                    .h(px(28.))
+                    .flex()
+                    .overflow_hidden()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgba(0x0000000e))
+                    .child(preview.flex_1()),
             )
-            .child(div().text_size(px(10.5)).text_color(rgb(if active { INK } else { MUTED })).child(a.label()))
-            .on_click(cx.listener(move |this, _, _, cx| this.choose_look(a, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(17.))
+                    .px(px(2.))
+                    .text_size(px(10.))
+                    .text_color(rgb(if active { INK } else { BODY }))
+                    .child(appearance.label())
+                    .when(active, |d| d.child(div().text_color(rgb(ACCENT)).child("✓"))),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.choose_look(appearance, cx)))
     }
 
     fn slot_row(&self, i: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -208,7 +213,7 @@ impl Gx {
                 .border_1()
                 .border_color(rgb(ACCENT))
                 .font_family(crate::platform::MONO_FONT)
-                .text_size(px(11.5))
+                .text_size(px(10.5))
                 .line_height(relative(1.4))
                 .text_color(rgb(INK))
                 .child(PromptElement {
@@ -235,7 +240,7 @@ impl Gx {
                 .items_center()
                 .rounded_md()
                 .font_family(crate::platform::MONO_FONT)
-                .text_size(px(11.5))
+                .text_size(px(10.5))
                 .text_color(rgb(BODY))
                 .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(INK)))
                 .cursor(gpui::CursorStyle::IBeam)
@@ -262,14 +267,14 @@ impl Gx {
         div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap_1()
             .child(
                 div()
                     .id(ElementId::Name(format!("slot-{i}").into()))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .w(px(124.))
+                    .w(px(100.))
                     .px_1p5()
                     .py_1()
                     .rounded_md()
@@ -286,7 +291,7 @@ impl Gx {
             .child(hex)
     }
 
-    fn render_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_picker(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let (h, s, v) = self.picker.hsv;
         let bounds = self.picker.bounds.clone();
         let bounds2 = self.picker.bounds.clone();
@@ -302,7 +307,7 @@ impl Gx {
         let square = div()
             .id("picker-square")
             .relative()
-            .w(px(SQUARE_W))
+            .w(px(width))
             .h(px(SQUARE_H))
             .rounded_lg()
             .bg(gpui::rgb(from_hsv(h, 1., 1.)))
@@ -333,7 +338,7 @@ impl Gx {
             )
             .child(
                 knob(14.)
-                    .left(px(s * SQUARE_W - 7.))
+                    .left(px(s * width - 7.))
                     .top(px((1. - v) * SQUARE_H - 7.))
                     .bg(gpui::rgb(from_hsv(h, s, v))),
             )
@@ -361,7 +366,7 @@ impl Gx {
         let hue = div()
             .id("picker-hue")
             .relative()
-            .w(px(SQUARE_W))
+            .w(px(width))
             .h(px(12.))
             .cursor_pointer()
             .child(strip)
@@ -379,7 +384,7 @@ impl Gx {
                 .left_0()
                 .size_full(),
             )
-            .child(knob(16.).left(px(h * SQUARE_W - 8.)).top(px(-2.)).bg(gpui::rgb(from_hsv(h, 1., 1.))))
+            .child(knob(16.).left(px(h * width - 8.)).top(px(-2.)).bg(gpui::rgb(from_hsv(h, 1., 1.))))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -396,7 +401,7 @@ impl Gx {
             1 => &[0x1d1d1f, 0x3a3128, 0x1e2833, 0xf2f2f4, 0xd9e0ee, 0xe4e4e4, 0xd5e4d9, 0xffffff],
             _ => &[0x4a6cf7, 0x2f74d0, 0xcf3f68, 0xc0612b, 0xf2a33a, 0x58cf94, 0x3ddc97, 0xb996ff],
         };
-        let mut swatches = div().flex().gap_1p5();
+        let mut swatches = div().flex().flex_wrap().gap_1p5();
         for (j, &c) in picks.iter().enumerate() {
             swatches = swatches.child(
                 div()
@@ -423,16 +428,54 @@ impl Gx {
                 .flex()
                 .flex_col()
                 .gap_2p5()
-                .p_3()
-                .my_1()
-                .rounded_lg()
-                .bg(rgba(0x0000000a))
+                .mt(px(12.))
                 .child(square)
                 .child(hue)
                 .child(swatches)
-                .child(div().text_size(px(10.5)).text_color(rgb(FAINT)).child("Drag to pick, or type a hex code. Saved as you go.")),
+                .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child("Drag to pick, or type a hex code. Saved as you go.")),
             format!("picker-{slot}"),
             6.,
         )
     }
+}
+
+// Use the candidate palette directly so previews stay accurate as gx's theme changes.
+fn theme_preview(palette: Palette) -> gpui::Div {
+    let sidebar = theme::mix(palette.bg, palette.fg, 0.08);
+    let muted = theme::mix(palette.bg, palette.fg, 0.38);
+    let bar = |width, height, color| {
+        div().w(relative(width)).h(px(height)).rounded_full().bg(gpui::rgb(color))
+    };
+
+    div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .bg(gpui::rgb(palette.bg))
+        .child(
+            div()
+                .w(relative(0.27))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(3.))
+                .bg(gpui::rgb(sidebar))
+                .child(bar(0.55, 3., palette.accent))
+                .child(bar(0.55, 2., muted))
+                .child(bar(0.55, 2., muted)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .flex_col()
+                .justify_center()
+                .gap(px(3.))
+                .px(px(5.))
+                .child(bar(0.68, 3., palette.fg))
+                .child(bar(0.90, 2., muted))
+                .child(bar(0.38, 5., palette.accent)),
+        )
 }
