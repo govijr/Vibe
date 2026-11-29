@@ -140,10 +140,11 @@ pub fn load(workspace: &Path) -> (Vec<Server>, Vec<String>) {
         let Some(path) = path else { continue };
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         match parse(&text, source) {
-            Ok(mut found) => {
+            Ok((mut found, problems)) => {
                 // A project server never shadows one of yours with the same name.
                 found.retain(|s| !servers.iter().any(|o: &Server| o.name == s.name));
                 servers.extend(found);
+                errors.extend(problems.into_iter().map(|e| format!("{}: {e}", path.display())));
             }
             Err(e) => errors.push(format!("{}: {e}", path.display())),
         }
@@ -151,7 +152,10 @@ pub fn load(workspace: &Path) -> (Vec<Server>, Vec<String>) {
     (servers, errors)
 }
 
-pub fn parse(text: &str, source: Source) -> Result<Vec<Server>, String> {
+/// The servers in a config file, plus a note for each entry that was
+/// skipped because it's malformed. Only a file that isn't a server map at
+/// all is an error, so one bad entry doesn't hide the rest.
+pub fn parse(text: &str, source: Source) -> Result<(Vec<Server>, Vec<String>), String> {
     let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     // Accept {"mcpServers": {...}}, {"servers": {...}} (VS Code) or a bare map.
     let map = v
@@ -161,7 +165,11 @@ pub fn parse(text: &str, source: Source) -> Result<Vec<Server>, String> {
         .as_object()
         .ok_or("expected an \"mcpServers\" object")?;
     let mut out = Vec::new();
+    let mut problems = Vec::new();
     for (name, cfg) in map {
+        if cfg.get("disabled").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
         let str_of = |k: &str| cfg.get(k).and_then(Value::as_str).map(expand);
         let kind = str_of("type").unwrap_or_default();
         let pairs = |k: &str| -> Vec<(String, String)> {
@@ -180,15 +188,13 @@ pub fn parse(text: &str, source: Source) -> Result<Vec<Server>, String> {
         } else if let Some(url) = str_of("url").or_else(|| str_of("serverUrl")) {
             Spec::Http { url, headers: pairs("headers"), sse: kind == "sse" }
         } else {
-            return Err(format!("\"{name}\" needs a \"command\" or a \"url\""));
-        };
-        if cfg.get("disabled").and_then(Value::as_bool) == Some(true) {
+            problems.push(format!("\"{name}\" needs a \"command\" or a \"url\", so it was skipped"));
             continue;
-        }
+        };
         out.push(Server { name: name.clone(), source, spec });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(out)
+    Ok((out, problems))
 }
 
 /// `${VAR}` and a leading `~/` in config values.
@@ -288,24 +294,38 @@ mod tests {
             "old": {"type": "sse", "url": "https://example.com/sse"},
             "off": {"command": "x", "disabled": true}
         }}"#;
-        let s = parse(text, Source::Global).unwrap();
+        let (s, problems) = parse(text, Source::Global).unwrap();
+        assert!(problems.is_empty());
         assert_eq!(s.len(), 3);
         let home = crate::platform::home_dir().unwrap().to_string_lossy().into_owned();
         assert!(matches!(&s[0].spec, Spec::Stdio { args, env, .. } if args[2] == format!("{home}/x") && env[0] == ("A".into(), "1".into())));
         assert!(matches!(&s[1].spec, Spec::Http { sse: true, .. }));
         assert!(matches!(&s[2].spec, Spec::Http { sse: false, headers, .. } if headers.len() == 1));
-        assert!(parse(r#"{"mcpServers": {"bad": {}}}"#, Source::Global).is_err());
+        assert!(parse("[]", Source::Global).is_err());
+    }
+
+    #[test]
+    fn bad_entry_is_skipped_not_fatal() {
+        let text = r#"{"mcpServers": {
+            "bad": {},
+            "good": {"command": "python3", "args": ["s.py"]},
+            "off": {"disabled": true}
+        }}"#;
+        let (s, problems) = parse(text, Source::Global).unwrap();
+        assert_eq!(s.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["good"]);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("\"bad\""));
     }
 
     #[test]
     fn docs_examples_parse() {
         // The configs shown in docs/extensions.md.
         let home = crate::platform::home_dir().unwrap().to_string_lossy().into_owned();
-        let notes = parse(r#"{"mcpServers": {"notes": {"command": "python3", "args": ["~/gx-extensions/notes/server.py"]}}}"#, Source::Global).unwrap();
+        let notes = parse(r#"{"mcpServers": {"notes": {"command": "python3", "args": ["~/gx-extensions/notes/server.py"]}}}"#, Source::Global).unwrap().0;
         assert!(matches!(&notes[0].spec, Spec::Stdio { args, .. } if args[0] == PathBuf::from(&home).join("gx-extensions/notes/server.py").to_string_lossy()));
         let docs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/extensions.md")).unwrap();
         let block = docs.split("```json").nth(2).and_then(|b| b.split("```").next()).unwrap();
-        let servers = parse(block, Source::Global).unwrap();
+        let servers = parse(block, Source::Global).unwrap().0;
         assert_eq!(servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["local-tool", "remote-tool"]);
     }
 

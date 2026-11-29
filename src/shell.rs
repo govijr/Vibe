@@ -9,6 +9,14 @@
 //! without stepping on each other. When a task is done, Merge brings its
 //! branch into the project's checkout; Remove deletes the worktree.
 //!
+//! ⌃Tab shows the open workspaces as cards, most recently used first, the
+//! way a browser shows its tabs. They stay up once the keys are let go:
+//! Tab, ⇧Tab or the arrows move along, Enter or a click switches, Escape
+//! stays put.
+//!
+//! The window's workspaces are saved as you work (see `session`) and the
+//! first window reopens them, panes and all, on the next launch.
+//!
 //! The switcher opens from the title at the top of the window. Panes split
 //! the window (side by side or stacked, any number deep) so several
 //! conversations, each with its own terminals and browser, show at once;
@@ -22,11 +30,12 @@ use std::{
 
 use gpui::{
     div, prelude::*, px as gpx, AnyElement, Context, CursorStyle, ElementId, Entity, EventEmitter, FocusHandle, FontWeight,
-    KeyDownEvent, MouseButton, MouseMoveEvent, SharedString, Subscription, Window,
+    KeyDownEvent, MouseButton, MouseMoveEvent, SharedString, Subscription, Task, Window,
 };
 
 use crate::{
     load_state, menu_row, save_state, save_workspace,
+    session::{Saved, SavedNode, SavedView},
     theme::{px, rgb, rgba},
     Gx, Status, ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED,
 };
@@ -34,6 +43,8 @@ use crate::{
 /// What a `Gx` asks of the window around it.
 pub enum ShellEvent {
     ToggleSwitcher,
+    /// ⌃Tab / ⌃⇧Tab: step through the open workspaces.
+    CycleWorkspace { back: bool },
     OpenProject(PathBuf),
     SelectMachine(crate::remote::Host),
     OpenRemoteFolder(crate::remote::Host, PathBuf),
@@ -62,10 +73,23 @@ struct View {
     _subs: Vec<Subscription>,
 }
 
-#[derive(Clone)]
+/// A worktree of a project: a checkout of its own, on its own `gx/…` branch.
+#[derive(Clone, Default)]
 struct Worktree {
     path: PathBuf,
     branch: String,
+    /// The branch it was made from, which Apply merges it into.
+    base: Option<String>,
+    /// Files changed in the worktree but not committed.
+    uncommitted: usize,
+    /// Commits on its branch that `base` doesn't have yet.
+    unapplied: usize,
+}
+
+impl Worktree {
+    fn has_work(&self) -> bool {
+        self.uncommitted > 0 || self.unapplied > 0
+    }
 }
 
 /// The window's panes: a binary tree of splits whose leaves are views.
@@ -221,17 +245,30 @@ pub struct Shell {
     /// A git operation in progress, shown in the switcher.
     working: Option<String>,
     error: Option<String>,
+    /// The result of the last git operation, when it went well.
+    notice: Option<String>,
     /// Holds the keyboard while the switcher is open, so Escape closes it
     /// rather than reaching the conversation behind (where it would stop
     /// the agent).
     focus: FocusHandle,
+    /// Views by when they last had the keyboard, most recent first.
+    recent: Vec<u64>,
+    /// The ⌃Tab cards: the views in the order shown, and the one picked.
+    cycler: Option<(Vec<u64>, usize)>,
+    /// This window saves its workspaces for the next launch.
+    persist: bool,
+    last_saved: String,
+    _saver: Vec<Subscription>,
+    _save_loop: Option<Task<()>>,
 }
 
 const MAX_PROJECTS: usize = 12;
 const LOCAL_MACHINE: &str = if cfg!(target_os = "macos") { "This Mac" } else { "This computer" };
 
 impl Shell {
-    pub fn new(workspace: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// The window's root. With `restore`, it reopens the workspaces saved
+    /// last time and keeps saving them; `workspace` is shown too.
+    pub fn new(workspace: PathBuf, restore: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let projects: Vec<PathBuf> = load_state("projects")
             .and_then(|s| serde_json::from_str::<Vec<PathBuf>>(&s).ok())
             .unwrap_or_default()
@@ -257,23 +294,53 @@ impl Shell {
             confirm_remove: None,
             working: None,
             error: None,
+            notice: None,
             focus: cx.focus_handle(),
+            recent: Vec::new(),
+            cycler: None,
+            persist: restore,
+            last_saved: String::new(),
+            _saver: Vec::new(),
+            _save_loop: None,
         };
-        let id = shell.open_view(workspace.clone(), None, window, cx);
-        shell.layout = Node::Leaf(id);
-        shell.focused = id;
-        if workspace.is_dir() && workspace != Path::new("/") {
+        // GX_FRESH=1 starts without the saved workspaces (and doesn't overwrite them).
+        let fresh = std::env::var_os("GX_FRESH").is_some();
+        let saved = if restore && !fresh { Saved::load() } else { None };
+        if restore && !fresh && crate::pty_host::enabled() {
+            // Shells from the last launch that won't come back end now.
+            let keep: Vec<u64> = saved.iter().flat_map(|s| s.views.iter().flat_map(|v| v.tools.terminal_ids.iter().copied())).collect();
+            crate::pty_host::retain(&keep);
+        }
+        let restored = saved.is_some_and(|saved| shell.restore(saved, window, cx));
+        if !restored {
+            let id = shell.open_view(workspace.clone(), None, window, cx);
+            shell.layout = Node::Leaf(id);
+            shell.focused = id;
+            shell.recent = vec![id];
+        }
+        let real_folder = workspace.is_dir() && workspace != Path::new("/");
+        if restored {
+            // A folder named on the command line opens beside what came back.
+            let named = std::env::args().nth(1).is_some();
+            let open = shell.views.iter().any(|v| v.machine.is_none() && v.path == workspace);
+            if named && real_folder && !open {
+                shell.activate_path(workspace.clone(), window, cx);
+            }
+        } else if real_folder {
             shell.remember_project(&workspace);
+        }
+        if restore && !fresh {
+            shell.start_saving(cx);
         }
         // Test hooks, like Gx's: GX_SHOW=switcher opens the switcher;
         // GX_SPLIT=row|column opens a second pane.
         if std::env::var("GX_SHOW").as_deref() == Ok("switcher") {
             shell.switcher = true;
-            shell.refresh_tasks();
+            shell.refresh_tasks(cx);
         }
         match std::env::var("GX_SPLIT").as_deref() {
-            Ok("row") => shell.split(id, Axis::Row, window, cx),
-            Ok("column") => shell.split(id, Axis::Column, window, cx),
+            Ok("row") => shell.split(shell.focused, Axis::Row, window, cx),
+            Ok("column") => shell.split(shell.focused, Axis::Column, window, cx),
             _ => {}
         }
         shell
@@ -291,9 +358,25 @@ impl Shell {
 
     /// A new view of `path`, with its own agent. It isn't in a pane yet.
     fn open_view(&mut self, path: PathBuf, machine: Option<crate::remote::Host>, window: &mut Window, cx: &mut Context<Self>) -> u64 {
+        self.open_saved_view(path, machine, None, window, cx)
+    }
+
+    /// A new view, reopening what `saved` had when there is one.
+    fn open_saved_view(
+        &mut self,
+        path: PathBuf,
+        machine: Option<crate::remote::Host>,
+        saved: Option<&SavedView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        let gx = cx.new(|cx| Gx::new(path.clone(), machine.clone(), window, cx));
+        let chat = saved.map(|s| s.chat.clone());
+        let gx = cx.new(|cx| Gx::new_restored(path.clone(), machine.clone(), chat, window, cx));
+        if let Some(saved) = saved {
+            gx.update(cx, |gx, cx| gx.restore_view(saved, window, cx));
+        }
         let subs = vec![
             cx.subscribe_in(&gx, window, move |this, gx, ev: &ShellEvent, window, cx| {
                 match ev {
@@ -330,6 +413,7 @@ impl Shell {
                         this.set_focus(id, window, cx);
                         this.activate_remote(host.clone(), path.clone(), window, cx);
                     }
+                    ShellEvent::CycleWorkspace { back } => this.cycle(*back, window, cx),
                     ShellEvent::Split(axis) => this.split(id, *axis, window, cx),
                     ShellEvent::ToggleZoom => {
                         this.set_focus(id, window, cx);
@@ -352,6 +436,8 @@ impl Shell {
 
     fn set_focus(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.focused = id;
+        self.recent.retain(|x| *x != id);
+        self.recent.insert(0, id);
         if let Some(v) = self.view(id) {
             window.focus(&v.gx.read(cx).focus);
             if v.machine.is_none() {
@@ -422,7 +508,10 @@ impl Shell {
         // A spare idle conversation goes; one that's working, or the only
         // view of its folder, stays reachable from the switcher.
         let (path, machine, busy) = match self.view(id) {
-            Some(v) => (v.path.clone(), v.machine.clone(), v.gx.read(cx).busy()),
+            Some(v) => {
+                let view = v.gx.read(cx);
+                (v.path.clone(), v.machine.clone(), view.busy() || view.has_unsettled_file_edits())
+            }
             None => return,
         };
         if !busy && self.views.iter().filter(|v| v.path == path && same_machine(v.machine.as_ref(), machine.as_ref())).count() > 1 {
@@ -444,6 +533,17 @@ impl Shell {
     /// Close a workspace; its agents stop. The last one stays.
     fn close_workspace(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.views.len() < 2 {
+            return;
+        }
+        if let Some(view) = self.view(id).map(|view| view.gx.clone())
+            && !view.update(cx, |view, cx| {
+                let ready = view.save_before_workspace_change();
+                cx.notify();
+                ready
+            })
+        {
+            self.error = Some("Finish saving the workspace’s open files before closing it.".into());
+            cx.notify();
             return;
         }
         self.hide(id, cx);
@@ -478,8 +578,9 @@ impl Shell {
         self.saved_hosts = crate::remote::load_hosts().unwrap_or_default();
         self.confirm_remove = None;
         self.error = None;
+        self.notice = None;
         if self.machine.is_none() {
-            self.refresh_tasks();
+            self.refresh_tasks(cx);
         }
         window.focus(&self.focus);
         cx.notify();
@@ -493,24 +594,64 @@ impl Shell {
         cx.notify();
     }
 
-    /// Read each project's worktrees and branch from git.
-    fn refresh_tasks(&mut self) {
+    /// Read each project's worktrees and branch from git. A worktree whose chat has
+    /// a title gets a branch named after it, in place of gx/task-k3x9a.
+    fn refresh_tasks(&mut self, cx: &gpui::App) {
         self.tasks.clear();
         self.branches.clear();
+        let titles: HashMap<PathBuf, String> = self
+            .views
+            .iter()
+            .filter(|v| v.machine.is_none())
+            .filter_map(|v| v.gx.read(cx).title.clone().map(|t| (v.path.clone(), t)))
+            .collect();
         for p in &self.projects {
             if let Ok(branch) = git(p, &["rev-parse", "--abbrev-ref", "HEAD"]) {
                 self.branches.insert(p.clone(), branch.trim().to_string());
-                self.tasks.insert(p.clone(), list_worktrees(p));
+                let mut copies = list_worktrees(p);
+                for wt in &mut copies {
+                    if let Some(new) = titles.get(&wt.path).and_then(|t| rename_task_branch(p, &wt.branch, t)) {
+                        wt.branch = new;
+                    }
+                }
+                self.tasks.insert(p.clone(), copies);
             }
         }
     }
 
-    fn new_task(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// Whether a chat is working (or saving edits) in this folder right now.
+    fn folder_busy(&self, path: &Path, cx: &gpui::App) -> bool {
+        self.views.iter().filter(|v| v.machine.is_none() && v.path == path).any(|v| {
+            let g = v.gx.read(cx);
+            g.busy() || g.has_unsettled_file_edits()
+        })
+    }
+
+    /// "+ New chat": a conversation in the project's folder. If another chat
+    /// is already working there, the new one gets a worktree (on its own
+    /// worktree on its own branch) so the two can't overwrite each other's
+    /// edits. "+ New chat in new worktree" asks for one regardless.
+    fn new_chat(&mut self, project: PathBuf, want_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let is_git = self.branches.contains_key(&project);
+        let busy = self.folder_busy(&project, cx);
+        if is_git && (want_copy || busy) {
+            let why = (busy && !want_copy).then(|| {
+                format!("Another chat is working in {}, so this one is in its own worktree. Apply it when it's done.", folder_name(&project))
+            });
+            self.new_task(project, why, window, cx);
+        } else {
+            self.new_workspace(project, window, cx);
+        }
+    }
+
+    /// A chat in a new worktree of `project`. `why` is shown in it.
+    fn new_task(&mut self, project: PathBuf, why: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.working.is_some() {
             return;
         }
         self.working = Some("Creating a worktree…".into());
         self.error = None;
+        self.notice = None;
         cx.notify();
         let task = cx.background_executor().spawn(async move { create_worktree(&project) });
         cx.spawn_in(window, async move |this, cx| {
@@ -519,8 +660,14 @@ impl Shell {
                 this.working = None;
                 match result {
                     Ok(path) => {
-                        this.refresh_tasks();
+                        this.refresh_tasks(cx);
                         this.activate_path(path, window, cx);
+                        if let (Some(why), Some(v)) = (why, this.view(this.focused)) {
+                            v.gx.update(cx, |g, cx| {
+                                g.flash = Some(why);
+                                cx.notify();
+                            });
+                        }
                     }
                     Err(e) => this.error = Some(e),
                 }
@@ -531,7 +678,8 @@ impl Shell {
         .detach();
     }
 
-    /// Commit what the task changed and merge its branch into the project.
+    /// Apply a worktree: commit what its chat changed and merge its branch into
+    /// the branch it came from.
     fn merge_task(&mut self, project: PathBuf, wt: Worktree, cx: &mut Context<Self>) {
         if self.working.is_some() {
             return;
@@ -541,14 +689,16 @@ impl Shell {
             .iter()
             .filter(|v| v.machine.is_none() && v.path == wt.path)
             .find_map(|v| v.gx.read(cx).title.clone())
-            .unwrap_or_else(|| wt.branch.clone());
-        if self.views.iter().any(|v| v.machine.is_none() && v.path == wt.path && v.gx.read(cx).busy()) {
-            self.error = Some("That task's agent is still working. Merge once it's done.".into());
+            .unwrap_or_else(|| wt.branch.trim_start_matches("gx/").to_string());
+        if self.folder_busy(&wt.path, cx) {
+            self.error = Some("This worktree's chat is still working. Apply it once it's done.".into());
+            self.notice = None;
             cx.notify();
             return;
         }
-        self.working = Some(format!("Merging {}…", wt.branch));
+        self.working = Some(format!("Applying to {}…", wt.base.as_deref().unwrap_or("your project")));
         self.error = None;
+        self.notice = None;
         cx.notify();
         let task = cx.background_executor().spawn(async move { merge_worktree(&project, &wt, &title) });
         cx.spawn(async move |this, cx| {
@@ -556,10 +706,10 @@ impl Shell {
             this.update(cx, |this, cx| {
                 this.working = None;
                 match result {
-                    Ok(msg) => this.error = Some(msg),
+                    Ok(msg) => this.notice = Some(msg),
                     Err(e) => this.error = Some(e),
                 }
-                this.refresh_tasks();
+                this.refresh_tasks(cx);
                 cx.notify();
             })
             .ok();
@@ -567,6 +717,7 @@ impl Shell {
         .detach();
     }
 
+    /// Discard a worktree (two clicks). Its unapplied work is backed up first.
     fn remove_task(&mut self, project: PathBuf, wt: Worktree, window: &mut Window, cx: &mut Context<Self>) {
         if self.confirm_remove.as_ref() != Some(&wt.path) {
             self.confirm_remove = Some(wt.path.clone());
@@ -605,17 +756,20 @@ impl Shell {
             self.switcher = true;
             window.focus(&self.focus);
         }
-        self.working = Some(format!("Removing {}…", wt.branch));
+        self.working = Some(if wt.has_work() { "Discarding…".to_string() } else { "Clearing…".to_string() });
+        self.error = None;
+        self.notice = None;
         cx.notify();
         let task = cx.background_executor().spawn(async move { remove_worktree(&project, &wt) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.working = None;
-                if let Err(e) = result {
-                    this.error = Some(e);
+                match result {
+                    Ok(msg) => this.notice = Some(msg),
+                    Err(e) => this.error = Some(e),
                 }
-                this.refresh_tasks();
+                this.refresh_tasks(cx);
                 cx.notify();
             })
             .ok();
@@ -662,7 +816,7 @@ impl Shell {
 
     fn select_machine(&mut self, host: Option<crate::remote::Host>, window: &mut Window, cx: &mut Context<Self>) {
         if host.is_none() && self.machine.is_some() {
-            self.refresh_tasks();
+            self.refresh_tasks(cx);
         }
         self.machine = host.clone();
         self.machine_menu = false;
@@ -715,6 +869,383 @@ impl Shell {
                 })));
         }
         header
+    }
+
+    // ---------- saving and reopening ----------
+
+    /// Reopen the saved workspaces. False if none of them could come back.
+    fn restore(&mut self, saved: Saved, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut ids: Vec<Option<u64>> = Vec::new();
+        for v in &saved.views {
+            let machine = match v.machine.as_deref().map(crate::remote::Host::parse) {
+                None => None,
+                Some(Ok(host)) => Some(host),
+                Some(Err(_)) => {
+                    ids.push(None);
+                    continue;
+                }
+            };
+            // A local folder that's gone (a removed task, say) stays closed.
+            if machine.is_none() && (!v.path.is_dir() || v.path == Path::new("/")) {
+                ids.push(None);
+                continue;
+            }
+            let path = if machine.is_none() { v.path.canonicalize().unwrap_or(v.path.clone()) } else { v.path.clone() };
+            ids.push(Some(self.open_saved_view(path, machine, Some(v), window, cx)));
+        }
+        let Some(first) = ids.iter().flatten().next().copied() else { return false };
+        let id_of = |i: usize| ids.get(i).copied().flatten();
+        let mut layout = saved.layout.as_ref().and_then(|l| l.to_node(&id_of)).unwrap_or(Node::Leaf(first));
+        let focused = id_of(saved.focused).filter(|id| layout.contains(*id)).unwrap_or_else(|| {
+            let mut leaves = Vec::new();
+            layout.leaves(&mut leaves);
+            leaves[0]
+        });
+        if !layout.contains(focused) {
+            layout = Node::Leaf(focused);
+        }
+        self.layout = layout;
+        self.zoomed = saved.zoomed && self.shown_ids().len() > 1;
+        self.recent = saved.recent.iter().filter_map(|i| id_of(*i)).collect();
+        for v in &self.views {
+            if !self.recent.contains(&v.id) {
+                self.recent.push(v.id);
+            }
+        }
+        let shown = self.shown_ids();
+        for v in self.views.iter().filter(|v| !shown.contains(&v.id)) {
+            v.gx.update(cx, |gx, _| gx.shown = false);
+        }
+        self.set_focus(focused, window, cx);
+        true
+    }
+
+    /// The window's workspaces as they are now.
+    fn snapshot(&self, cx: &gpui::App) -> Saved {
+        // Views still asking for a folder have nothing to reopen.
+        let kept: Vec<&View> = self.views.iter().filter(|v| !matches!(v.gx.read(cx).status, Status::NeedsFolder)).collect();
+        let index = |id: u64| kept.iter().position(|v| v.id == id);
+        Saved {
+            views: kept.iter().map(|v| v.gx.read(cx).saved_view(cx)).collect(),
+            layout: SavedNode::from_node(&self.layout, &index),
+            focused: index(self.focused).unwrap_or(0),
+            zoomed: self.zoomed,
+            recent: self.recent.iter().filter_map(|id| index(*id)).collect(),
+        }
+    }
+
+    /// Write the workspaces when they've changed: checked every couple of
+    /// seconds, and once more as gx quits.
+    fn start_saving(&mut self, cx: &mut Context<Self>) {
+        self.last_saved = Saved::load().map(|s| s.to_json()).unwrap_or_default();
+        self._save_loop = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+            if this.update(cx, |this, cx| this.save(cx)).is_err() {
+                break;
+            }
+        }));
+        self._saver.push(cx.on_app_quit(|this, cx| {
+            this.save(cx);
+            async {}
+        }));
+        // Closing the window (⌘W) also saves, and its shells stay for next launch.
+        self._saver.push(cx.on_release(|this, cx| {
+            crate::pty_host::quitting();
+            this.save(cx);
+        }));
+    }
+
+    fn save(&mut self, cx: &gpui::App) {
+        if !self.persist {
+            return;
+        }
+        let json = self.snapshot(cx).to_json();
+        if json != self.last_saved {
+            Saved::write(&json);
+            self.last_saved = json;
+        }
+    }
+
+    // ---------- ⌃Tab ----------
+
+    /// Open the cards on the next (or previous) workspace, or move along
+    /// when they're open.
+    fn cycle(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.switcher {
+            self.switcher = false;
+        }
+        match &mut self.cycler {
+            Some((order, i)) => {
+                let n = order.len().max(1);
+                *i = if back { (*i + n - 1) % n } else { (*i + 1) % n };
+            }
+            None => {
+                let mut order: Vec<u64> = vec![self.focused];
+                for id in self.recent.iter().chain(self.views.iter().map(|v| &v.id)) {
+                    if !order.contains(id) && self.view(*id).is_some() {
+                        order.push(*id);
+                    }
+                }
+                let n = order.len();
+                let i = if n < 2 { 0 } else if back { n - 1 } else { 1 };
+                self.cycler = Some((order, i));
+                window.focus(&self.focus);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Switch to the picked card.
+    fn commit_cycler(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.cycler.take().and_then(|(order, i)| order.get(i).copied()) {
+            Some(id) => self.show(id, window, cx),
+            None => self.cancel_cycler(window, cx),
+        }
+    }
+
+    fn cancel_cycler(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycler = None;
+        if let Some(v) = self.view(self.focused) {
+            window.focus(&v.gx.read(cx).focus);
+        }
+        cx.notify();
+    }
+
+    fn render_cycler(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some((order, picked)) = self.cycler.clone() else { return div().into_any_element() };
+        let width = f32::from(window.viewport_size().width);
+        let closable = self.views.len() > 1;
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap(px(10.))
+            .max_w(px((width - 48.).max(CARD_W + 16.)))
+            .max_h_full()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        for (i, id) in order.iter().enumerate() {
+            let Some(v) = self.view(*id) else { continue };
+            row = row.child(self.render_card(v, i, i == picked, closable, cx));
+        }
+        row = row.child(self.render_new_card(cx));
+        div()
+            .id("cycler-scrim")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.))
+            // A frosted veil over the window, light or dark with the theme.
+            .bg(rgba(0xffffffc4))
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &crate::NextWorkspace, window, cx| this.cycle(false, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::PreviousWorkspace, window, cx| this.cycle(true, window, cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                match ev.keystroke.key.as_str() {
+                    "escape" => this.cancel_cycler(window, cx),
+                    "enter" | "space" => this.commit_cycler(window, cx),
+                    "right" | "down" => this.cycle(false, window, cx),
+                    "left" | "up" => this.cycle(true, window, cx),
+                    "tab" => this.cycle(ev.keystroke.modifiers.shift, window, cx),
+                    _ => {}
+                }
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.cancel_cycler(window, cx)))
+            .child(row)
+            .into_any_element()
+    }
+
+    /// One workspace: a picture of it, its badge, and its name below.
+    fn render_card(&self, v: &View, index: usize, picked: bool, closable: bool, cx: &mut Context<Self>) -> AnyElement {
+        let g = v.gx.read(cx);
+        let id = v.id;
+        let title = g
+            .title
+            .clone()
+            .or_else(|| g.turns.first().map(|t| t.prompt.clone()).filter(|p| !p.trim().is_empty()))
+            .unwrap_or_else(|| "New conversation".into());
+        let title: String = title.lines().next().unwrap_or_default().to_string();
+        let place = g.place.clone();
+        let group: SharedString = format!("card-{id}").into();
+        let mut thumb = div()
+            .relative()
+            .w(px(CARD_W))
+            .h(px(CARD_H))
+            .rounded(px(10.))
+            .overflow_hidden()
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(rgba(0x00000014))
+            .shadow_md()
+            .child(card_preview(g));
+        if g.busy() {
+            thumb = thumb.child(div().absolute().top(px(7.)).right(px(7.)).size(px(7.)).rounded_full().bg(rgb(ACCENT)));
+        }
+        thumb = thumb.child(
+            div()
+                .absolute()
+                .left(px(7.))
+                .bottom(px(7.))
+                .size(px(26.))
+                .rounded(px(7.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(0xffffff))
+                .border_1()
+                .border_color(rgba(0x0000001a))
+                .shadow_sm()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(INK))
+                .child(monogram(&g.place, &g.workspace)),
+        );
+        if closable {
+            thumb = thumb.child(
+                div()
+                    .id(ElementId::NamedInteger("card-close".into(), id))
+                    .absolute()
+                    .top(px(5.))
+                    .left(px(5.))
+                    .size(px(18.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(rgba(0x0000001a))
+                    .text_size(px(9.))
+                    .text_color(rgb(MUTED))
+                    .opacity(0.)
+                    .group_hover(group.clone(), |s| s.opacity(1.))
+                    .hover(|s| s.text_color(rgb(INK)))
+                    .child("✕")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_workspace(id, window, cx);
+                        if let Some((order, i)) = this.cycler.as_mut() {
+                            order.retain(|x| *x != id);
+                            *i = (*i).min(order.len().saturating_sub(1));
+                        }
+                        window.focus(&this.focus);
+                    })),
+            );
+        }
+        div()
+            .id(ElementId::NamedInteger("card".into(), id))
+            .group(group)
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .w(px(CARD_W + 10.))
+            .cursor_pointer()
+            .child(
+                div()
+                    .p(px(4.))
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .when(picked, |d| d.bg(rgba(0x00000017)).border_color(rgba(0x00000024)))
+                    .child(thumb),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .max_w_full()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.))
+                            .text_color(rgb(if picked { INK } else { MUTED }))
+                            .when(picked, |d| d.font_weight(FontWeight::MEDIUM))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .max_w_full()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(10.5))
+                            .text_color(rgb(FAINT))
+                            .child(place),
+                    ),
+            )
+            // Pointing at a card picks it; only a real move does, so the
+            // pointer resting where the cards appear doesn't.
+            .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+                if let Some((_, i)) = this.cycler.as_mut() {
+                    if *i != index {
+                        *i = index;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some((_, i)) = this.cycler.as_mut() {
+                    *i = index;
+                }
+                this.commit_cycler(window, cx);
+            }))
+            .into_any_element()
+    }
+
+    /// The last card: another workspace in the current folder.
+    fn render_new_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("card-new")
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .w(px(CARD_W + 10.))
+            .cursor_pointer()
+            .child(
+                div().p(px(4.)).child(
+                    div()
+                        .w(px(CARD_W))
+                        .h(px(CARD_H))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgba(0x00000014))
+                        .bg(rgba(0xffffff99))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(22.))
+                        .text_color(rgb(FAINT))
+                        .hover(|s| s.bg(rgb(0xffffff)).text_color(rgb(MUTED)))
+                        .child("+"),
+                ),
+            )
+            .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child("New workspace"))
+            .child(div().text_size(px(10.5)).text_color(rgb(FAINT)).child(crate::keymap::hint("ToggleSwitcher")))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.cycler = None;
+                let here = this.view(this.focused).map(|v| (v.path.clone(), v.machine.clone()));
+                match here {
+                    Some((path, None)) if path.is_dir() && path != Path::new("/") => this.new_workspace(path, window, cx),
+                    Some((path, Some(host))) => {
+                        let id = this.open_view(path, Some(host), window, cx);
+                        this.show(id, window, cx);
+                    }
+                    _ => this.toggle_switcher(window, cx),
+                }
+            }))
+            .into_any_element()
     }
 
     // ---------- drawing ----------
@@ -790,9 +1321,7 @@ impl Shell {
             }
         }
         for (pi, project) in projects.iter().enumerate() {
-            let is_git = self.branches.contains_key(project);
             let name = folder_name(project);
-            let p2 = project.clone();
             let header = div()
                 .flex()
                 .items_center()
@@ -818,44 +1347,51 @@ impl Shell {
                         ),
                 )
                 .child({
-                    let p3 = project.clone();
+                    let (p, p2) = (project.clone(), project.clone());
                     let mut buttons = div().flex().gap_0p5().child(
-                        small_button(ElementId::NamedInteger("new-workspace".into(), pi as u64), "+ Workspace", MUTED).on_click(cx.listener(
+                        small_button(ElementId::NamedInteger("new-chat".into(), pi as u64), "+ New chat", ACCENT).on_click(cx.listener(
                             move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.new_workspace(p3.clone(), window, cx);
+                                this.new_chat(p.clone(), false, window, cx);
                             },
                         )),
                     );
-                    if is_git {
+                    if self.branches.contains_key(project) {
                         buttons = buttons.child(
-                            small_button(ElementId::NamedInteger("new-task".into(), pi as u64), "+ New task", ACCENT).on_click(cx.listener(
-                                move |this, _, window, cx| {
+                            small_button(ElementId::NamedInteger("new-worktree-chat".into(), pi as u64), "+ New worktree", BODY)
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.new_task(p2.clone(), window, cx);
-                                },
-                            )),
+                                    this.new_chat(p2.clone(), true, window, cx);
+                                })),
                         );
                     }
                     buttons
                 });
             list = list.child(header);
 
-            // The project's own checkout.
+            // The project's own folder.
             let branch = self.branches.get(project).cloned();
             list = list.child(self.render_place_row(
                 ElementId::NamedInteger("project".into(), pi as u64),
                 project.clone(),
-                branch.map(|b| format!("{b} · main checkout")).unwrap_or_else(|| "Folder".into()),
+                branch.map(|b| format!("on {b}")).unwrap_or_default(),
                 active_path.as_ref() == Some(project),
                 None,
                 cx,
             ));
             for (ti, wt) in self.tasks.get(project).into_iter().flatten().enumerate() {
+                let into = wt.base.clone().or_else(|| self.branches.get(project).cloned()).unwrap_or_else(|| "your project".into());
+                let detail = if wt.uncommitted > 0 {
+                    format!("worktree · {} changed file{}", wt.uncommitted, plural(wt.uncommitted))
+                } else if wt.unapplied > 0 {
+                    format!("worktree · {} commit{} to apply to {into}", wt.unapplied, plural(wt.unapplied))
+                } else {
+                    format!("worktree · nothing to apply to {into}")
+                };
                 list = list.child(self.render_place_row(
                     ElementId::Name(format!("task-{pi}-{ti}").into()),
                     wt.path.clone(),
-                    wt.branch.clone(),
+                    detail,
                     active_path.as_ref() == Some(&wt.path),
                     Some((project.clone(), wt.clone())),
                     cx,
@@ -888,7 +1424,12 @@ impl Shell {
         }
 
         let mut footer = div().flex().items_center().justify_between().gap_2().px_2().pt_2().mt_1().border_t_1().border_color(rgba(0x0000000d));
-        let status = self.working.clone().map(|w| (w, MUTED)).or_else(|| self.error.clone().map(|e| (e, BODY)));
+        let status = self
+            .working
+            .clone()
+            .map(|w| (w, MUTED))
+            .or_else(|| self.error.clone().map(|e| (e, DANGER)))
+            .or_else(|| self.notice.clone().map(|n| (n, BODY)));
         let open_machine = self.machine.clone();
         let open_label = if open_machine.is_some() { "Open remote folder…" } else { "Open folder…" };
         footer = footer
@@ -897,7 +1438,7 @@ impl Shell {
                     .min_w_0()
                     .text_size(px(11.5))
                     .text_color(rgb(status.as_ref().map(|s| s.1).unwrap_or(FAINT)))
-                    .child(status.map(|s| s.0).unwrap_or_else(|| if self.machine.is_some() { String::new() } else { "Tasks run side by side, each on its own branch".into() })),
+                    .child(status.map(|s| s.0).unwrap_or_default()),
             )
             .child(small_button("open-project".into(), open_label, BODY).on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(machine) = open_machine.clone() {
@@ -963,9 +1504,15 @@ impl Shell {
         let busy = views.iter().any(|g| g.busy());
         let loaded = !views.is_empty();
         let title = views.iter().find_map(|g| g.title.clone()).unwrap_or_else(|| match &task {
-            Some((_, wt)) => wt.branch.trim_start_matches("gx/").to_string(),
-            None => "Main".into(),
+            Some((_, wt)) if !wt.branch.starts_with("gx/task-") => wt.branch.trim_start_matches("gx/").replace('-', " "),
+            Some(_) => "New chat".into(),
+            None => folder_name(&path),
         });
+        let detail = match (busy, detail.is_empty()) {
+            (true, true) => "Working".to_string(),
+            (true, false) => format!("Working · {detail}"),
+            (false, _) => detail,
+        };
         let group: SharedString = format!("place-{}", path.display()).into();
         let dot = div().size(px(7.)).rounded_full().when(busy, |d| d.bg(rgb(ACCENT))).when(!busy && loaded, |d| d.border_1().border_color(rgb(MUTED)));
         let mut row = menu_row(id.clone(), current)
@@ -988,35 +1535,40 @@ impl Shell {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(if busy { format!("Working · {detail}") } else { detail }),
+                            .child(detail),
                     ),
             );
         if let Some((project, wt)) = task {
             let confirming = self.confirm_remove.as_ref() == Some(&wt.path);
-            let (p1, w1, p2, w2) = (project.clone(), wt.clone(), project, wt);
-            row = row.child(
-                div()
-                    .flex()
-                    .gap_0p5()
-                    .when(!confirming, |d| d.opacity(0.).group_hover(group, |s| s.opacity(1.)))
-                    .child(small_button(ElementId::Name(format!("{id:?}-merge").into()), "Merge", MUTED).on_click(cx.listener(
+            let into = wt.base.clone().or_else(|| self.branches.get(&project).cloned()).unwrap_or_else(|| "project".into());
+            // What Discard would lose, said on the second click.
+            let discard = match (confirming, wt.uncommitted, wt.unapplied) {
+                (false, 0, 0) => "Clear".to_string(),
+                (false, ..) => "Discard".to_string(),
+                (true, 0, 0) => "Clear?".to_string(),
+                (true, 0, n) => format!("Discard {n} unapplied commit{}?", plural(n)),
+                (true, n, _) => format!("Discard {n} changed file{}?", plural(n)),
+            };
+            let (p1, w1, p2, w2) = (project.clone(), wt.clone(), project, wt.clone());
+            let mut buttons = div().flex().gap_0p5().when(!confirming, |d| d.opacity(0.).group_hover(group, |s| s.opacity(1.)));
+            if wt.has_work() && !confirming {
+                buttons = buttons.child(
+                    small_button(ElementId::Name(format!("{id:?}-apply").into()), &format!("Apply to {into}"), ACCENT).on_click(cx.listener(
                         move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.merge_task(p1.clone(), w1.clone(), cx);
                         },
-                    )))
-                    .child(
-                        small_button(ElementId::Name(format!("{id:?}-remove").into()), if confirming { "Remove?" } else { "Remove" }, if confirming {
-                            DANGER
-                        } else {
-                            MUTED
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.remove_task(p2.clone(), w2.clone(), window, cx);
-                        })),
-                    ),
+                    )),
+                );
+            }
+            buttons = buttons.child(
+                small_button(ElementId::Name(format!("{id:?}-discard").into()), &discard, if confirming && wt.has_work() { DANGER } else { MUTED })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.remove_task(p2.clone(), w2.clone(), window, cx);
+                    })),
             );
+            row = row.child(buttons);
         }
         row.on_click(cx.listener(move |this, _, window, cx| this.activate_path(path.clone(), window, cx)))
             .into_any_element()
@@ -1140,7 +1692,12 @@ impl Render for Shell {
         if self.switcher {
             root = root.child(self.render_switcher(window, cx));
         }
-        root
+        if self.cycler.is_some() {
+            root = root.child(self.render_cycler(window, cx));
+        }
+        // ⌃Tab from the project switcher, which holds the keyboard itself.
+        root.on_action(cx.listener(|this, _: &crate::NextWorkspace, window, cx| this.cycle(false, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::PreviousWorkspace, window, cx| this.cycle(true, window, cx)))
     }
 }
 
@@ -1180,8 +1737,47 @@ pub fn project_of(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
+/// `git` with extra environment variables (used for a throwaway index).
+fn git_env(dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String, String> {
+    let mut cmd = crate::platform::background_command("git");
+    cmd.arg("-C").arg(dir).args(args);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().map_err(|e| format!("Couldn't run git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// The branch a checkout is on, or None when its HEAD is detached.
+fn current_branch(dir: &Path) -> Option<String> {
+    git(dir, &["symbolic-ref", "--short", "-q", "HEAD"]).ok().map(|b| b.trim().to_string()).filter(|b| !b.is_empty())
+}
+
+/// Number of files changed but not committed in a checkout.
+fn uncommitted_count(dir: &Path) -> usize {
+    git(dir, &["status", "--porcelain"]).map(|s| s.lines().filter(|l| !l.trim().is_empty()).count()).unwrap_or(0)
+}
+
+/// Fill in what a worktree holds: the branch it came from, its uncommitted
+/// files, and its commits that branch doesn't have yet.
+fn inspect_worktree(project: &Path, wt: &mut Worktree) {
+    wt.uncommitted = uncommitted_count(&wt.path);
+    if wt.branch == "detached" {
+        return;
+    }
+    wt.base = git(project, &["config", "--get", &format!("branch.{}.gxBase", wt.branch)]).ok().map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+    let base = wt.base.clone().unwrap_or_else(|| "HEAD".into());
+    wt.unapplied = git(project, &["rev-list", "--count", &format!("{base}..{}", wt.branch)]).ok().and_then(|n| n.trim().parse().ok()).unwrap_or(0);
+}
+
 /// A project's worktrees other than its main checkout.
 fn list_worktrees(project: &Path) -> Vec<Worktree> {
+    // Forget copies whose folders were deleted outside gx.
+    let _ = git(project, &["worktree", "prune"]);
     let Ok(out) = git(project, &["worktree", "list", "--porcelain"]) else { return Vec::new() };
     let mut all = Vec::new();
     for block in out.split("\n\n") {
@@ -1196,10 +1792,51 @@ fn list_worktrees(project: &Path) -> Vec<Worktree> {
         }
         if let Some(path) = path {
             let path = path.canonicalize().unwrap_or(path);
-            all.push(Worktree { branch: branch.unwrap_or_else(|| "detached".into()), path });
+            all.push(Worktree { branch: branch.unwrap_or_else(|| "detached".into()), path, ..Default::default() });
         }
     }
-    all.into_iter().skip(1).filter(|w| w.path.is_dir()).collect()
+    let mut copies: Vec<Worktree> = all.into_iter().skip(1).filter(|w| w.path.is_dir()).collect();
+    for wt in &mut copies {
+        inspect_worktree(project, wt);
+    }
+    copies
+}
+
+/// A branch name from a chat title: "Fix the login redirect!" → "fix-the-login-redirect".
+fn branch_slug(title: &str) -> String {
+    let mut slug = String::new();
+    for c in title.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+    }
+    let mut slug = slug.trim_end_matches('-').to_string();
+    if slug.len() > 40 {
+        slug.truncate(40);
+        if let Some(cut) = slug.rfind('-').filter(|&i| i > 10) {
+            slug.truncate(cut);
+        }
+    }
+    slug
+}
+
+/// Give a worktree's placeholder branch (gx/task-k3x9a) a name from its chat's
+/// title. git keeps the branch's settings, base included, and updates the
+/// worktree's checkout. Returns the new name.
+fn rename_task_branch(project: &Path, branch: &str, title: &str) -> Option<String> {
+    if !branch.starts_with("gx/task-") {
+        return None;
+    }
+    let slug = branch_slug(title);
+    if slug.is_empty() {
+        return None;
+    }
+    let free = (1..50)
+        .map(|n| if n == 1 { format!("gx/{slug}") } else { format!("gx/{slug}-{n}") })
+        .find(|name| git(project, &["rev-parse", "--verify", "-q", &format!("refs/heads/{name}")]).is_err())?;
+    git(project, &["branch", "-m", branch, &free]).ok().map(|_| free)
 }
 
 fn worktrees_root() -> Option<PathBuf> {
@@ -1219,6 +1856,10 @@ fn create_worktree_at(project: &Path, root: &Path) -> Result<PathBuf, String> {
     git(project, &["rev-parse", "--verify", "HEAD"]).map_err(|_| "This project has no commits yet. Commit once, then tasks can branch from it.".to_string())?;
     let branch = format!("gx/{slug}");
     git(project, &["worktree", "add", "-b", &branch, &dir.to_string_lossy()])?;
+    // Remember which branch the worktree came from: that's where Apply puts it.
+    if let Some(base) = current_branch(project) {
+        let _ = git(project, &["config", &format!("branch.{branch}.gxBase"), &base]);
+    }
     // Files a fresh checkout lacks but the task needs to run: gx's Run
     // targets and local env files, when git doesn't track them.
     for rel in [".gx/run.json", ".env", ".env.local", ".env.development.local"] {
@@ -1233,38 +1874,196 @@ fn create_worktree_at(project: &Path, root: &Path) -> Result<PathBuf, String> {
     Ok(dir.canonicalize().unwrap_or(dir))
 }
 
+/// Apply a worktree: commit what its agent left uncommitted, then merge its
+/// branch into the branch it was made from, in the project's own checkout.
+///
+/// It refuses rather than risk the project's work: the checkout must be on
+/// that branch and have no uncommitted changes to tracked files (a failed
+/// merge is undone with `merge --abort`, which can't always put such
+/// changes back).
 fn merge_worktree(project: &Path, wt: &Worktree, title: &str) -> Result<String, String> {
     if wt.branch == "detached" {
-        return Err("That task isn't on a branch, so there's nothing to merge.".into());
+        return Err("This worktree isn't on a branch, so there's nothing to apply.".into());
     }
-    // Commit what the agent left uncommitted in the task.
+    let current = current_branch(project);
+    let Some(target) = wt.base.clone().or_else(|| current.clone()) else {
+        return Err("Your project isn't on a branch right now. Switch it to one, then apply.".into());
+    };
+    if current.as_deref() != Some(target.as_str()) {
+        return Err(format!(
+            "This worktree was started from {target}, but {} is on {} now. Switch back to {target}, then apply.",
+            folder_name(project),
+            current.as_deref().unwrap_or("no branch"),
+        ));
+    }
+    if !git(project, &["status", "--porcelain", "--untracked-files=no"])?.trim().is_empty() {
+        return Err(format!(
+            "{} has uncommitted changes on {target}. Commit or stash them first, so applying can't mix with them.",
+            folder_name(project)
+        ));
+    }
+    // Commit what the agent left uncommitted in the worktree.
     if !git(&wt.path, &["status", "--porcelain"])?.trim().is_empty() {
         git(&wt.path, &["add", "-A"])?;
         git(&wt.path, &["commit", "-m", title])?;
     }
     let ahead = git(project, &["rev-list", "--count", &format!("HEAD..{}", wt.branch)])?;
     if ahead.trim() == "0" {
-        return Ok(format!("{} has nothing new to merge.", wt.branch));
+        return Ok(format!("Nothing new to apply: {target} already has everything from this worktree."));
     }
-    match git(project, &["merge", "--no-ff", "-m", &format!("Merge task: {title}"), &wt.branch]) {
-        Ok(_) => Ok(format!("Merged {} into {}.", wt.branch, folder_name(project))),
+    match git(project, &["merge", "--no-ff", "-m", &format!("{title} (from {})", wt.branch), &wt.branch]) {
+        Ok(_) => Ok(format!("Applied “{title}” to {target}.")),
         Err(e) => {
             let _ = git(project, &["merge", "--abort"]);
             let why = e.lines().find(|l| l.contains("CONFLICT") || l.contains("overwritten") || l.contains("error")).unwrap_or(&e).to_string();
-            Err(format!("Couldn't merge {}: {why}. Ask the task's agent to merge the project's branch into it and fix the conflicts, then try again.", wt.branch))
+            Err(format!(
+                "Couldn't apply: {why}. {target} is unchanged. Ask this worktree's chat to merge {target} into its branch and fix the conflicts, then apply again."
+            ))
         }
     }
 }
 
-fn remove_worktree(project: &Path, wt: &Worktree) -> Result<(), String> {
+/// A commit holding everything in a checkout, uncommitted and untracked
+/// files included, on top of its HEAD. It's built in a throwaway index, so
+/// the checkout's own staging area is left alone.
+fn snapshot_commit(dir: &Path, message: &str) -> Result<String, String> {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let index = std::env::temp_dir().join(format!("gx-snapshot-{}-{stamp}", std::process::id()));
+    let env = [("GIT_INDEX_FILE", index.as_path())];
+    let result = (|| {
+        git_env(dir, &["read-tree", "HEAD"], &env)?;
+        git_env(dir, &["add", "-A"], &env)?;
+        let tree = git_env(dir, &["write-tree"], &env)?;
+        let commit = git_env(
+            dir,
+            &["-c", "user.name=gx", "-c", "user.email=gx@localhost", "commit-tree", tree.trim(), "-p", "HEAD", "-m", message],
+            &env,
+        )?;
+        Ok(commit.trim().to_string())
+    })();
+    let _ = std::fs::remove_file(&index);
+    result
+}
+
+/// Delete a worktree and its branch. Work that was never applied is first kept
+/// under `refs/gx/discarded/…`, so a mistaken Discard can be undone; the
+/// returned message says how.
+fn remove_worktree(project: &Path, wt: &Worktree) -> Result<String, String> {
+    let mut kept = None;
+    if wt.uncommitted > 0 || wt.unapplied > 0 {
+        let tip = if wt.uncommitted > 0 {
+            snapshot_commit(&wt.path, &format!("Discarded work from {}", wt.branch))
+        } else {
+            git(&wt.path, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string())
+        }
+        .map_err(|e| format!("Couldn't keep a backup of this worktree's work, so nothing was discarded: {e}"))?;
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let name = format!("refs/gx/discarded/{}-{}", wt.branch.trim_start_matches("gx/").replace('/', "-"), base36(stamp % 36u64.pow(5)));
+        git(project, &["update-ref", &name, &tip]).map_err(|e| format!("Couldn't keep a backup of this worktree's work, so nothing was discarded: {e}"))?;
+        kept = Some(name);
+    }
     git(project, &["worktree", "remove", "--force", &wt.path.to_string_lossy()])?;
     if wt.branch.starts_with("gx/") {
         let _ = git(project, &["branch", "-D", &wt.branch]);
     }
-    Ok(())
+    Ok(match kept {
+        Some(name) => format!("Discarded. Its work is kept in case you need it: git branch restored {name}"),
+        None => "Cleared.".into(),
+    })
 }
 
 // ---------- helpers ----------
+
+/// Size of a workspace card's picture.
+const CARD_W: f32 = 184.;
+const CARD_H: f32 = 116.;
+
+/// A small picture of a workspace: its browser page when that's open,
+/// else the latest exchange of its conversation.
+fn card_preview(g: &Gx) -> AnyElement {
+    if g.browser.open {
+        if let Some(frame) = g.browser.snapshot() {
+            return gpui::img(gpui::ImageSource::Render(frame))
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(gpui::ObjectFit::Cover)
+                .into_any_element();
+        }
+    }
+    let mut page = div().size_full().flex().flex_col().gap(px(5.)).px(px(9.)).pt(px(8.)).pb(px(36.)).overflow_hidden();
+    let Some(turn) = g.turns.iter().rev().find(|t| !t.prompt.trim().is_empty() || !t.items.is_empty()) else {
+        return page
+            .items_center()
+            .justify_center()
+            .pb(px(8.))
+            .text_size(px(9.5))
+            .text_color(rgb(FAINT))
+            .child(match g.status {
+                Status::Starting if g.restore_session.is_some() || g.restoring => "Reopening…".to_string(),
+                Status::Starting => format!("Starting {}…", g.agent.label()),
+                _ => g.agent.label().to_string(),
+            })
+            .into_any_element();
+    };
+    let clip = |s: &str, n: usize| {
+        let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if s.chars().count() > n { format!("{}…", s.chars().take(n).collect::<String>()) } else { s }
+    };
+    if !turn.prompt.trim().is_empty() {
+        page = page.child(
+            div().flex().justify_end().child(
+                div()
+                    .max_w(px(CARD_W * 0.78))
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(rgb(HOVER_BG))
+                    .text_size(px(8.))
+                    .line_height(px(10.5))
+                    .text_color(rgb(INK))
+                    .max_h(px(24.))
+                    .overflow_hidden()
+                    .child(clip(&turn.prompt, 90)),
+            ),
+        );
+    }
+    let reply = turn.items.iter().rev().find_map(|i| match i {
+        crate::Item::Text { text, .. } if !text.trim().is_empty() => Some(text.clone()),
+        _ => None,
+    });
+    let steps = turn.items.iter().filter(|i| matches!(i, crate::Item::Tool(_))).count();
+    if let Some(reply) = reply {
+        page = page.child(div().text_size(px(8.)).line_height(px(11.)).text_color(rgb(BODY)).overflow_hidden().child(clip(&reply, 260)));
+    } else if steps > 0 {
+        page = page.child(div().text_size(px(8.)).text_color(rgb(MUTED)).child(format!("{steps} step{}", if steps == 1 { "" } else { "s" })));
+    }
+    page.into_any_element()
+}
+
+/// One or two letters for a workspace's badge, from its project's name
+/// (the title's "project › task" or "host · folder"): "gx" → "Gx", "my-app" → "MA".
+fn monogram(place: &str, path: &Path) -> String {
+    let name = place.split(" › ").next().map(|s| s.rsplit(" · ").next().unwrap_or(s)).filter(|s| !s.is_empty());
+    let name = name.map(str::to_string).unwrap_or_else(|| folder_name(path));
+    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let letters: String = match words.as_slice() {
+        [] => "•".into(),
+        [one] => one.chars().take(2).collect(),
+        [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
+    };
+    let mut out = letters.to_uppercase();
+    if words.len() == 1 && out.chars().count() == 2 {
+        // "gx" → "Gx": a single word reads better with one capital.
+        let mut c = out.chars();
+        out = c.next().into_iter().collect::<String>() + &c.as_str().to_lowercase();
+    }
+    out
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
 
 fn folder_name(p: &Path) -> String {
     p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned())
@@ -1360,18 +2159,88 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         let wt = tasks[0].clone();
         assert!(wt.branch.starts_with("gx/task-"));
+        assert_eq!(wt.base.as_deref(), Some("main"), "the branch it came from is remembered");
+        assert!(!wt.has_work());
 
-        // The agent changes a file without committing; Merge commits and merges it.
+        // The chat gets a title: the branch is named after it.
+        let renamed = rename_task_branch(&project, &wt.branch, "Change the A file!").unwrap();
+        assert_eq!(renamed, "gx/change-the-a-file");
+        assert_eq!(current_branch(&wt.path).as_deref(), Some("gx/change-the-a-file"));
+
+        // The agent changes a file without committing.
         std::fs::write(wt.path.join("a.txt"), "two\n").unwrap();
+        let wt = list_worktrees(&project).remove(0);
+        assert_eq!(wt.branch, "gx/change-the-a-file");
+        assert_eq!(wt.base.as_deref(), Some("main"), "the base survives the rename");
+        assert_eq!(wt.uncommitted, 1);
+
+        // Apply refuses while the project has uncommitted changes, and leaves them be.
+        std::fs::write(project.join(".gitignore"), ".gx/\nmine\n").unwrap();
+        let err = merge_worktree(&project, &wt, "Change a").unwrap_err();
+        assert!(err.contains("uncommitted changes"), "{err}");
+        assert_eq!(std::fs::read_to_string(project.join(".gitignore")).unwrap(), ".gx/\nmine\n");
+        sh(&project, &["commit", "-qam", "mine"]);
+
+        // Apply refuses when the project moved to another branch.
+        sh(&project, &["checkout", "-q", "-b", "other"]);
+        let err = merge_worktree(&project, &wt, "Change a").unwrap_err();
+        assert!(err.contains("Switch back to main"), "{err}");
+        sh(&project, &["checkout", "-q", "main"]);
+
+        // Apply commits what the worktree changed and merges it.
         let msg = merge_worktree(&project, &wt, "Change a").unwrap();
-        assert!(msg.starts_with("Merged"), "{msg}");
+        assert!(msg.starts_with("Applied"), "{msg}");
         let merged = std::fs::read_to_string(project.join("a.txt")).unwrap();
         assert_eq!(merged.replace("\r\n", "\n"), "two\n");
+        let wt = list_worktrees(&project).remove(0);
+        assert!(!wt.has_work(), "nothing left to apply");
 
-        remove_worktree(&project, &wt).unwrap();
+        // Clearing an applied copy needs no backup.
+        let msg = remove_worktree(&project, &wt).unwrap();
+        assert_eq!(msg, "Cleared.");
         assert!(list_worktrees(&project).is_empty());
         assert!(git(&project, &["rev-parse", "--verify", &wt.branch]).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discard_keeps_a_backup() {
+        let base = std::env::temp_dir().join(format!("gx-shell-discard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        sh(&project, &["init", "-q", "-b", "main"]);
+        sh(&project, &["config", "user.email", "t@t"]);
+        sh(&project, &["config", "user.name", "t"]);
+        std::fs::write(project.join("a.txt"), "one\n").unwrap();
+        sh(&project, &["add", "-A"]);
+        sh(&project, &["commit", "-qm", "init"]);
+
+        let path = create_worktree_at(&project, &base.join("worktrees")).unwrap();
+        std::fs::write(path.join("a.txt"), "edited\n").unwrap();
+        std::fs::write(path.join("new.txt"), "untracked\n").unwrap();
+        sh(&path, &["add", "a.txt"]);
+        let wt = list_worktrees(&project).remove(0);
+        assert_eq!(wt.uncommitted, 2);
+
+        let msg = remove_worktree(&project, &wt).unwrap();
+        let backup = msg.rsplit(' ').next().unwrap();
+        assert!(backup.starts_with("refs/gx/discarded/"), "{msg}");
+        assert!(!path.exists());
+        // Both the edit and the untracked file are in the backup.
+        assert_eq!(git(&project, &["show", &format!("{backup}:a.txt")]).unwrap(), "edited\n");
+        assert_eq!(git(&project, &["show", &format!("{backup}:new.txt")]).unwrap(), "untracked\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn branch_slugs() {
+        assert_eq!(branch_slug("Fix the login redirect!"), "fix-the-login-redirect");
+        assert_eq!(branch_slug("  --Añadir modo oscuro  "), "a-adir-modo-oscuro");
+        assert_eq!(branch_slug("✨"), "");
+        let long = branch_slug("Refactor the entire authentication module to use the new session store");
+        assert!(long.len() <= 40 && !long.ends_with('-'), "{long}");
     }
 
     #[test]
@@ -1402,6 +2271,14 @@ mod tests {
         let t = t.remove(0).unwrap();
         assert_eq!(t, Node::Leaf(2));
         assert_eq!(t.remove(2), None);
+    }
+
+    #[test]
+    fn monograms() {
+        assert_eq!(monogram("gx", Path::new("/a/gx")), "Gx");
+        assert_eq!(monogram("my-app › task-1x", Path::new("/w/task-1x")), "MA");
+        assert_eq!(monogram("me@box · site", Path::new("/srv/site")), "Si");
+        assert_eq!(monogram("", Path::new("/a/k&t")), "KT");
     }
 
     #[test]

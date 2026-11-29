@@ -25,7 +25,7 @@ use alacritty_terminal::{
     sync::FairMutex,
     term::{cell::Flags, Config, Term, TermMode},
     tty,
-    vte::ansi::{Color, NamedColor},
+    vte::ansi::{Color, CursorShape, NamedColor},
 };
 use gpui::{
     canvas, div, prelude::*, Bounds, ClipboardItem, Context, ElementId, FontStyle, FontWeight, Hsla, KeyDownEvent,
@@ -79,7 +79,9 @@ impl Dimensions for Size {
 pub struct Session {
     id: u64,
     term: Arc<FairMutex<Term<Listener>>>,
-    tx: EventLoopSender,
+    tx: Tx,
+    /// Pictures the program drew (kitty graphics), for shells in the terminal host.
+    graphics: Arc<std::sync::Mutex<crate::kitty::Graphics>>,
     events: Receiver<Event>,
     title: String,
     remote: Option<crate::remote::Host>,
@@ -93,25 +95,228 @@ pub struct Session {
     command: Option<String>,
     /// Where a mouse drag started selecting, while it's held.
     selecting: bool,
+    /// Where the selection last ended, so a move within the same cell doesn't redraw.
+    sel_last: Option<(GridPoint, Side)>,
+    /// The cell and button last reported to a program that asked for the mouse.
+    mouse_last: Option<(usize, usize, u8)>,
+    /// Whether the program was last told it has focus (for focus reporting).
+    focus_in: Option<bool>,
+    /// The terminal host's id for this shell, when it runs there.
+    keep: Option<u64>,
+    /// Where its pane was drawn last frame, for mapping mouse positions.
+    origin: Rc<StdCell<Point<Pixels>>>,
+}
+
+/// What a tab runs.
+struct Launch {
+    program: String,
+    args: Vec<String>,
+    cwd: Option<std::path::PathBuf>,
+    drain_on_exit: bool,
+    #[cfg(windows)]
+    escape_args: bool,
+}
+
+/// Where a tab's keystrokes and size changes go: alacritty's own loop, or
+/// gx's (for shells in the terminal host, which also reads pictures).
+enum Tx {
+    Loop(EventLoopSender),
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    Own(Sender<IoMsg>),
+}
+
+enum IoMsg {
+    Input(Cow<'static, [u8]>),
+    Resize(WindowSize),
+    Shutdown,
+}
+
+impl Tx {
+    fn input(&self, bytes: Cow<'static, [u8]>) {
+        match self {
+            Tx::Loop(tx) => {
+                let _ = tx.send(Msg::Input(bytes));
+            }
+            Tx::Own(tx) => {
+                let _ = tx.send(IoMsg::Input(bytes));
+            }
+        }
+    }
+
+    fn resize(&self, ws: WindowSize) {
+        match self {
+            Tx::Loop(tx) => {
+                let _ = tx.send(Msg::Resize(ws));
+            }
+            Tx::Own(tx) => {
+                let _ = tx.send(IoMsg::Resize(ws));
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        match self {
+            Tx::Loop(tx) => {
+                let _ = tx.send(Msg::Shutdown);
+            }
+            Tx::Own(tx) => {
+                let _ = tx.send(IoMsg::Shutdown);
+            }
+        }
+    }
+}
+
+/// A shell in the terminal host, read and written by two threads of gx's
+/// own: the reader feeds alacritty's parser and pulls out picture commands
+/// in step with the text, so each lands where the cursor was. None if the
+/// host can't be reached.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn start_hosted(
+    spawn: &crate::pty_host::Spawn,
+    term: Arc<FairMutex<Term<Listener>>>,
+    listener: Listener,
+    graphics: Arc<std::sync::Mutex<crate::kitty::Graphics>>,
+) -> Option<Tx> {
+    let (out, mut input) = crate::pty_host::connect_shell(spawn).ok()?;
+    let closer = out.try_clone().ok()?;
+    let (tx, rx) = mpsc::channel::<IoMsg>();
+    std::thread::Builder::new()
+        .name("gx-term-write".into())
+        .spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    IoMsg::Input(b) => {
+                        if crate::pty_host::send_input(&mut input, &b).is_err() {
+                            break;
+                        }
+                    }
+                    IoMsg::Resize(ws) => {
+                        let _ = crate::pty_host::send_resize(&mut input, ws);
+                    }
+                    IoMsg::Shutdown => break,
+                }
+            }
+            // Ends the reader too.
+            let _ = closer.shutdown(std::net::Shutdown::Both);
+        })
+        .ok()?;
+    let replies = tx.clone();
+    std::thread::Builder::new()
+        .name("gx-term-read".into())
+        .spawn(move || read_loop(out, term, listener, graphics, replies))
+        .ok()?;
+    Some(Tx::Own(tx))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn start_hosted(
+    _: &crate::pty_host::Spawn,
+    _: Arc<FairMutex<Term<Listener>>>,
+    _: Listener,
+    _: Arc<std::sync::Mutex<crate::kitty::Graphics>>,
+) -> Option<Tx> {
+    None
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read_loop(
+    mut out: std::os::unix::net::UnixStream,
+    term: Arc<FairMutex<Term<Listener>>>,
+    listener: Listener,
+    graphics: Arc<std::sync::Mutex<crate::kitty::Graphics>>,
+    replies: Sender<IoMsg>,
+) {
+    use std::io::{ErrorKind, Read};
+
+    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+    use crate::kitty::{Cursor, Piece, Splitter};
+
+    let mut parser: Processor<StdSyncHandler> = Processor::new();
+    let mut split = Splitter::default();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut alt = false;
+    loop {
+        // A synchronized update (mode 2026) is shown when it ends or times out.
+        let deadline = parser.sync_timeout().sync_timeout();
+        let wait = deadline.map(|t| t.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
+        let _ = out.set_read_timeout(wait);
+        match out.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let mut t = term.lock();
+                for piece in split.feed(&buf[..n]) {
+                    match piece {
+                        Piece::Text(bytes) => parser.advance(&mut *t, &bytes),
+                        Piece::Graphics(body) => {
+                            // Text held back for a synchronized update goes first,
+                            // so the cursor is where the program put it.
+                            if parser.sync_timeout().sync_timeout().is_some() {
+                                parser.stop_sync(&mut *t);
+                            }
+                            let cursor = {
+                                let g = t.grid();
+                                Cursor {
+                                    row: g.history_size() as i64 + g.cursor.point.line.0 as i64,
+                                    col: g.cursor.point.column.0,
+                                    alt: t.mode().contains(TermMode::ALT_SCREEN),
+                                }
+                            };
+                            let done = graphics.lock().unwrap().handle(&body, &cursor);
+                            if let Some(reply) = done.reply {
+                                let _ = replies.send(IoMsg::Input(reply.into_bytes().into()));
+                            }
+                            // Past the picture: its last row, the column after it.
+                            if let Some((rows, cols)) = done.advance {
+                                let mut mv = "\n".repeat(rows.saturating_sub(1) as usize);
+                                mv.push_str(&format!("\x1b[{cols}C"));
+                                parser.advance(&mut *t, mv.as_bytes());
+                            }
+                        }
+                    }
+                }
+                let now_alt = t.mode().contains(TermMode::ALT_SCREEN);
+                if alt && !now_alt {
+                    graphics.lock().unwrap().clear_alt();
+                }
+                alt = now_alt;
+                drop(t);
+                listener.send_event(Event::Wakeup);
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if deadline.is_some_and(|t| t <= Instant::now()) {
+                    parser.stop_sync(&mut *term.lock());
+                    listener.send_event(Event::Wakeup);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    // The shell ended (or the tab closed).
+    term.lock().exit();
 }
 
 impl Session {
     /// A login shell, or with `command`, that one command run by the shell.
-    fn spawn(id: u64, dir: &Path, cols: usize, rows: usize, command: Option<&str>) -> Result<Self, String> {
+    /// With `keep`, the shell runs in the terminal host under that id and
+    /// outlives gx (see `pty_host`); if it's already running there, this
+    /// connects back to it.
+    fn spawn(id: u64, dir: &Path, cols: usize, rows: usize, command: Option<&str>, keep: Option<u64>) -> Result<Self, String> {
         let shell = crate::platform::Shell::detect();
         let title = match command {
             Some(c) => c.to_string(),
             None => shell.program.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         };
-        let opts = tty::Options {
-            shell: Some(tty::Shell::new(shell.tty_program(), shell.args(command))),
-            working_directory: Some(dir.to_path_buf()),
+        let launch = Launch {
+            program: shell.tty_program(),
+            args: shell.args(command),
+            cwd: Some(dir.to_path_buf()),
             drain_on_exit: command.is_some(),
             #[cfg(windows)]
             escape_args: shell.escape_args(),
-            ..Default::default()
         };
-        Self::spawn_pty(id, (cols, rows), opts, title, command, None)
+        Self::spawn_pty(id, (cols, rows), launch, title, command, None, keep)
     }
 
     fn spawn_remote(
@@ -120,6 +325,7 @@ impl Session {
         host: crate::remote::Host,
         folder: Option<&Path>,
         command: Option<&str>,
+        keep: Option<u64>,
     ) -> Result<Self, String> {
         let ssh = crate::remote::ssh_program()?;
         let program = ssh.to_string_lossy();
@@ -130,41 +336,76 @@ impl Session {
             let script = command.unwrap_or(r#"exec "${SHELL:-/bin/sh}" -l"#);
             args.push(crate::remote::in_folder(folder, script));
         }
-        let opts = tty::Options {
-            shell: Some(tty::Shell::new(program, args)),
-            working_directory: crate::platform::home_dir(),
+        let launch = Launch {
+            program,
+            args,
+            cwd: crate::platform::home_dir(),
             drain_on_exit: true,
             #[cfg(windows)]
             escape_args: true,
-            ..Default::default()
         };
-        Self::spawn_pty(id, size, opts, command.map(str::to_string).unwrap_or_else(|| format!("SSH {}", host.target())), command, Some(host))
+        let title = command.map(str::to_string).unwrap_or_else(|| format!("SSH {}", host.target()));
+        Self::spawn_pty(id, size, launch, title, command, Some(host), keep)
     }
 
     fn spawn_pty(
         id: u64,
         (cols, rows): (usize, usize),
-        mut opts: tty::Options,
+        launch: Launch,
         title: String,
         command: Option<&str>,
         remote: Option<crate::remote::Host>,
+        keep: Option<u64>,
     ) -> Result<Self, String> {
-        opts.env.insert("TERM".into(), "xterm-256color".into());
-        opts.env.insert("COLORTERM".into(), "truecolor".into());
-        opts.env.insert("TERM_PROGRAM".into(), "gx".into());
+        let env = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "gx")];
         let ws = WindowSize { num_lines: rows as u16, num_cols: cols as u16, cell_width: 8, cell_height: 16 };
-        let pty = tty::new(&opts, ws, id).map_err(|e| format!("Couldn't start {title}: {e}"))?;
         let (etx, erx) = mpsc::channel();
         let listener = Listener(etx);
         let config = Config { scrolling_history: 10_000, ..Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &Size { cols, rows }, listener.clone())));
-        let ev = EventLoop::new(term.clone(), listener, pty, false, false).map_err(|e| e.to_string())?;
-        let tx = ev.channel();
-        ev.spawn();
+        let graphics: Arc<std::sync::Mutex<crate::kitty::Graphics>> = Default::default();
+        // In the terminal host when asked (and it can start); else right here.
+        let hosted = keep.filter(|_| crate::pty_host::enabled()).and_then(|keep| {
+            let spawn = crate::pty_host::Spawn {
+                id: keep,
+                program: launch.program.clone(),
+                args: launch.args.clone(),
+                cwd: launch.cwd.clone(),
+                env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                cols: cols as u16,
+                rows: rows as u16,
+                cell_w: 8,
+                cell_h: 16,
+            };
+            start_hosted(&spawn, term.clone(), listener.clone(), graphics.clone())
+        });
+        let hosted_ok = hosted.is_some();
+        let tx = match hosted {
+            Some(tx) => tx,
+            None => {
+                let mut opts = tty::Options {
+                    shell: Some(tty::Shell::new(launch.program, launch.args)),
+                    working_directory: launch.cwd,
+                    drain_on_exit: launch.drain_on_exit,
+                    #[cfg(windows)]
+                    escape_args: launch.escape_args,
+                    ..Default::default()
+                };
+                for (k, v) in env {
+                    opts.env.insert(k.into(), v.into());
+                }
+                let pty = tty::new(&opts, ws, id).map_err(|e| format!("Couldn't start {title}: {e}"))?;
+                let ev = EventLoop::new(term.clone(), listener, pty, false, false).map_err(|e| e.to_string())?;
+                let tx = ev.channel();
+                ev.spawn();
+                Tx::Loop(tx)
+            }
+        };
         Ok(Self {
             id,
             term,
             tx,
+            graphics,
             events: erx,
             title,
             remote,
@@ -174,26 +415,36 @@ impl Session {
             exit_code: None,
             command: command.map(str::to_string),
             selecting: false,
+            sel_last: None,
+            mouse_last: None,
+            focus_in: None,
+            keep: keep.filter(|_| hosted_ok),
+            origin: Default::default(),
         })
     }
 
     fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
-        let _ = self.tx.send(Msg::Input(bytes.into()));
+        self.tx.input(bytes.into());
     }
 
+    /// `cell`: one cell's size in device pixels, which is what programs drawing
+    /// pictures are told.
     fn resize(&mut self, cols: usize, rows: usize, cell: (f32, f32)) {
+        if cell != self.cell {
+            self.cell = cell;
+            self.graphics.lock().unwrap().cell_px = cell;
+        }
         if (cols, rows) == self.size || cols == 0 || rows == 0 {
             return;
         }
         self.size = (cols, rows);
-        self.cell = cell;
         self.term.lock().resize(Size { cols, rows });
-        let _ = self.tx.send(Msg::Resize(WindowSize {
+        self.tx.resize(WindowSize {
             num_lines: rows as u16,
             num_cols: cols as u16,
-            cell_width: cell.0 as u16,
-            cell_height: cell.1 as u16,
-        }));
+            cell_width: cell.0.round() as u16,
+            cell_height: cell.1.round() as u16,
+        });
     }
 
     /// Applies what the shell reported since last frame. True if the screen changed.
@@ -284,7 +535,11 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.tx.send(Msg::Shutdown);
+        self.tx.shutdown();
+        // A tab closed (or its workspace) ends its shell; quitting gx keeps it.
+        if let Some(id) = self.keep.filter(|_| !crate::pty_host::is_quitting()) {
+            crate::pty_host::kill(id);
+        }
     }
 }
 
@@ -311,6 +566,28 @@ pub struct Terminal {
     avail_w: f32,
     /// Agent `terminal_run` calls waiting for their command to finish.
     runs: Vec<Run>,
+    /// Scrolling not yet a whole line (trackpads send fractions).
+    scroll_acc: f32,
+    pictures: Pictures,
+    /// The header's tabs, each a set of panes side by side or stacked
+    /// (leaves are tab ids in `tabs`).
+    groups: Vec<Group>,
+    /// A divider between panes being dragged: which split, its axis, its area.
+    pane_drag: Option<(Vec<bool>, crate::shell::Axis, crate::shell::Rect)>,
+}
+
+struct Group {
+    tree: crate::shell::Node,
+    /// The pane last used, which gets the keyboard when the tab comes back.
+    focus: u64,
+}
+
+/// Programs' pictures uploaded for drawing, by tab and image id.
+#[derive(Default)]
+struct Pictures {
+    uploaded: std::collections::HashMap<(u64, u32), (u64, Arc<gpui::RenderImage>)>,
+    /// Replaced uploads, freed on the next draw.
+    retired: Vec<Arc<gpui::RenderImage>>,
 }
 
 struct Run {
@@ -321,6 +598,116 @@ struct Run {
 }
 
 impl Terminal {
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    fn index_of(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|s| s.id == id)
+    }
+
+    fn by_id_mut(&mut self, id: u64) -> Option<&mut Session> {
+        self.tabs.iter_mut().find(|s| s.id == id)
+    }
+
+    fn group_of(&self, id: u64) -> Option<usize> {
+        self.groups.iter().position(|g| g.tree.contains(id))
+    }
+
+    fn active_id(&self) -> Option<u64> {
+        self.tabs.get(self.active).map(|s| s.id)
+    }
+
+    /// Give pane `id` the keyboard (and its tab the front).
+    fn focus_session(&mut self, id: u64) {
+        if let Some(i) = self.index_of(id) {
+            self.active = i;
+        }
+        if let Some(g) = self.group_of(id) {
+            self.groups[g].focus = id;
+        }
+    }
+
+    /// Add a shell: as a new tab, or with `split` beside the pane in front.
+    fn add(&mut self, s: Session, split: Option<crate::shell::Axis>) {
+        let id = s.id;
+        let beside = self.active_id().and_then(|a| self.group_of(a).map(|g| (a, g)));
+        self.tabs.push(s);
+        match (split, beside) {
+            (Some(axis), Some((at, g))) => self.groups[g].tree.split(at, axis, id),
+            _ => self.groups.push(Group { tree: crate::shell::Node::Leaf(id), focus: id }),
+        }
+        self.focus_session(id);
+    }
+
+    /// A new shell in place of tab `i` (a closed SSH session reconnecting).
+    fn replace_at(&mut self, i: usize, s: Session) {
+        let (old, new) = (self.tabs[i].id, s.id);
+        self.tabs[i] = s;
+        for g in &mut self.groups {
+            g.tree.replace(old, new);
+            if g.focus == old {
+                g.focus = new;
+            }
+        }
+    }
+
+    /// Take tab `i` away; its pane's room goes to its neighbour, which gets the keyboard.
+    fn remove_at(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let id = self.tabs[i].id;
+        let was_active = i == self.active;
+        self.tabs.remove(i);
+        if i < self.active {
+            self.active -= 1;
+        }
+        let mut next = None;
+        self.groups.retain_mut(|g| {
+            if !g.tree.contains(id) {
+                return true;
+            }
+            match g.tree.clone().remove(id) {
+                Some(t) => {
+                    g.tree = t;
+                    if g.focus == id {
+                        let mut l = Vec::new();
+                        g.tree.leaves(&mut l);
+                        g.focus = l[0];
+                    }
+                    next = Some(g.focus);
+                    true
+                }
+                None => false,
+            }
+        });
+        if self.tabs.is_empty() {
+            self.active = 0;
+        } else {
+            self.active = self.active.min(self.tabs.len() - 1);
+            if let Some(n) = next.filter(|_| was_active).and_then(|n| self.index_of(n)) {
+                self.active = n;
+            }
+        }
+    }
+
+    /// The panes of the tab in front.
+    fn front_group(&self) -> Option<&Group> {
+        self.active_id().and_then(|a| self.group_of(a)).map(|g| &self.groups[g])
+    }
+
+    /// Move the keyboard to the next (or previous) pane in the tab.
+    fn cycle_pane(&mut self, back: bool) {
+        let Some(g) = self.front_group() else { return };
+        let mut l = Vec::new();
+        g.tree.leaves(&mut l);
+        let Some(at) = self.active_id().and_then(|a| l.iter().position(|x| *x == a)) else { return };
+        let n = l.len();
+        let next = l[if back { (at + n - 1) % n } else { (at + 1) % n }];
+        self.focus_session(next);
+    }
+
     fn current(&mut self) -> Option<&mut Session> {
         self.tabs.get_mut(self.active)
     }
@@ -368,22 +755,81 @@ impl Gx {
     }
 
     pub fn new_terminal_tab(&mut self) {
+        self.open_terminal_tab(rand::random(), None);
+    }
+
+    /// Split the pane in front, starting a shell beside (or below) it.
+    pub fn split_terminal(&mut self, axis: crate::shell::Axis) {
+        if self.term.tabs.is_empty() {
+            self.open_terminal();
+            return;
+        }
+        self.make_room(crate::docks::Tool::Terminal);
+        self.open_terminal_tab(rand::random(), Some(axis));
+    }
+
+    /// A shell kept in the terminal host as `keep`: a new shell, or the one
+    /// already running there under that id. A tab of its own, or with
+    /// `split`, a pane beside the one in front.
+    fn open_terminal_tab(&mut self, keep: u64, split: Option<crate::shell::Axis>) {
         self.term.next_id += 1;
         let (cols, rows) = self.term.tabs.get(self.term.active).map(|s| s.size).unwrap_or((100, 14));
         let session = match &self.remote_host {
-            Some(host) => Session::spawn_remote(self.term.next_id, (cols, rows), host.shell_only(), Some(&self.workspace), None),
-            None => Session::spawn(self.term.next_id, &self.workspace, cols, rows, None),
+            Some(host) => Session::spawn_remote(self.term.next_id, (cols, rows), host.shell_only(), Some(&self.workspace), None, Some(keep)),
+            None => Session::spawn(self.term.next_id, &self.workspace, cols, rows, None, Some(keep)),
         };
         match session {
             Ok(s) => {
-                self.term.tabs.push(s);
-                self.term.active = self.term.tabs.len() - 1;
+                self.term.add(s, split);
                 self.term.error = None;
             }
             Err(e) => self.term.error = Some(e),
         }
         self.term.open = true;
         self.term.focused = true;
+    }
+
+    /// The terminal host's ids for this workspace's shells, which of those
+    /// is in front, and how each tab's panes split (leaves index the ids).
+    pub(crate) fn kept_terminals(&self) -> (Vec<u64>, usize, Vec<crate::session::SavedNode>) {
+        let kept: Vec<(u64, u64)> = self.term.tabs.iter().filter(|s| !s.exited).filter_map(|s| s.keep.map(|k| (s.id, k))).collect();
+        let front = self.term.active_id().and_then(|a| kept.iter().position(|(id, _)| *id == a)).unwrap_or(0);
+        let index = |id: u64| kept.iter().position(|(t, _)| *t == id);
+        let layouts = self.term.groups.iter().filter_map(|g| crate::session::SavedNode::from_node(&g.tree, &index)).collect();
+        (kept.into_iter().map(|(_, k)| k).collect(), front, layouts)
+    }
+
+    /// Connect back to shells from the last launch, `front` in front, split
+    /// as `layouts` says. One that's gone starts afresh in the same folder.
+    pub(crate) fn reopen_terminals(&mut self, ids: &[u64], front: usize, layouts: &[crate::session::SavedNode]) {
+        let first = self.term.tabs.len();
+        for id in ids {
+            self.open_terminal_tab(*id, None);
+        }
+        let opened: Vec<u64> = self.term.tabs[first..].iter().map(|s| s.id).collect();
+        if !layouts.is_empty() && opened.len() == ids.len() {
+            let id_of = |i: usize| opened.get(i).copied();
+            let mut groups: Vec<Group> = layouts
+                .iter()
+                .filter_map(|l| l.to_node(&id_of))
+                .map(|tree| {
+                    let mut l = Vec::new();
+                    tree.leaves(&mut l);
+                    Group { focus: l[0], tree }
+                })
+                .collect();
+            // Shells the layouts don't place get tabs of their own.
+            for id in &opened {
+                if !groups.iter().any(|g| g.tree.contains(*id)) {
+                    groups.push(Group { tree: crate::shell::Node::Leaf(*id), focus: *id });
+                }
+            }
+            self.term.groups.retain(|g| !opened.iter().any(|id| g.tree.contains(*id)));
+            self.term.groups.extend(groups);
+        }
+        if let Some(id) = opened.get(front).or(opened.first()) {
+            self.term.focus_session(*id);
+        }
     }
 
     pub(crate) fn connect_remote(&mut self, host: crate::remote::Host) -> Result<(), String> {
@@ -396,14 +842,13 @@ impl Gx {
             self.term.next_id += 1;
             let size = tabs.get(self.term.active).map(|s| s.size).unwrap_or((100, 14));
             let folder = self.remote_host.as_ref().filter(|current| current.target() == host.target()).map(|_| self.workspace.as_path());
-            let session = Session::spawn_remote(self.term.next_id, size, host, folder, None)?;
-            self.term.active = if let Some(index) = previous {
-                self.term.tabs[index] = session;
-                index
+            let session = Session::spawn_remote(self.term.next_id, size, host, folder, None, Some(rand::random()))?;
+            if let Some(index) = previous {
+                self.term.replace_at(index, session);
+                self.term.active = index;
             } else {
-                self.term.tabs.push(session);
-                self.term.tabs.len() - 1
-            };
+                self.term.add(session, None);
+            }
         }
         self.make_room(crate::docks::Tool::Terminal);
         self.term.error = None;
@@ -422,12 +867,7 @@ impl Gx {
     }
 
     fn close_terminal_tab(&mut self, i: usize) {
-        if i < self.term.tabs.len() {
-            self.term.tabs.remove(i);
-            if i < self.term.active {
-                self.term.active -= 1;
-            }
-        }
+        self.term.remove_at(i);
         if self.term.tabs.is_empty() {
             self.term.open = false;
             self.term.focused = false;
@@ -447,6 +887,7 @@ impl Gx {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
         changed |= self.service_runs();
+        self.report_terminal_focus();
         let before = self.term.tabs.len();
         let mut i = 0;
         while i < self.term.tabs.len() {
@@ -458,6 +899,23 @@ impl Gx {
         }
         if changed || before != self.term.tabs.len() {
             cx.notify();
+        }
+    }
+
+    /// Tell programs that asked (vim, tmux, TUIs) when the terminal gains or loses the keyboard.
+    fn report_terminal_focus(&mut self) {
+        let want = self.term.open && self.term.focused && self.has_focus && self.window_active;
+        let active = self.term.active;
+        for (i, s) in self.term.tabs.iter_mut().enumerate() {
+            let f = want && i == active;
+            if s.focus_in == Some(f) {
+                continue;
+            }
+            let first = s.focus_in.is_none();
+            s.focus_in = Some(f);
+            if (!first || !f) && s.term.lock().mode().contains(TermMode::FOCUS_IN_OUT) {
+                s.write(if f { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] });
+            }
         }
     }
 
@@ -496,6 +954,19 @@ impl Gx {
                     cx.stop_propagation();
                     cx.notify();
                 }
+                // ⌘D splits right, ⇧⌘D down (Ctrl+Shift+D / Ctrl+Shift+E elsewhere).
+                "d" | "e" if macos == (ks.key == "d") || !macos => {
+                    let down = if macos { m.shift } else { ks.key == "e" };
+                    self.split_terminal(if down { crate::shell::Axis::Column } else { crate::shell::Axis::Row });
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                // ⌘[ / ⌘]: the previous or next pane.
+                "[" | "]" => {
+                    self.term.cycle_pane(ks.key == "[");
+                    cx.stop_propagation();
+                    cx.notify();
+                }
                 "left" | "right" | "backspace" if macos => {
                     let bytes: &'static [u8] = match ks.key.as_str() {
                         "left" => b"\x01",
@@ -510,8 +981,8 @@ impl Gx {
             return;
         }
         if m.platform { return; }
-        let app_cursor = self.term.current().is_some_and(|s| s.term.lock().mode().contains(TermMode::APP_CURSOR));
-        if let Some(bytes) = key_bytes(ks, app_cursor) {
+        let mode = self.term.current().map(|s| *s.term.lock().mode()).unwrap_or_default();
+        if let Some(bytes) = key_bytes(ks, mode.contains(TermMode::APP_CURSOR), mode.contains(TermMode::DISAMBIGUATE_ESC_CODES)) {
             self.send_to_terminal(bytes);
             cx.stop_propagation();
             cx.notify();
@@ -567,24 +1038,83 @@ impl Gx {
         let grid_h = height * zoom - HEADER_H * zoom - 8. * zoom;
         let grid_w = main_w - 2. * PAD_X * zoom;
         self.term.avail_w = grid_w;
-        let cols = ((grid_w / cell_w).floor() as usize).max(10);
-        let rows = ((grid_h / line_h).floor() as usize).max(2);
-        for s in &mut self.term.tabs {
-            s.resize(cols, rows, (cell_w, line_h));
+        let scale = window.scale_factor();
+        for old in self.term.pictures.retired.drain(..) {
+            let _ = window.drop_image(old);
+        }
+
+        // The tab in front, split into panes.
+        let area = crate::shell::Rect { x: 0., y: 0., w: grid_w, h: grid_h };
+        let (mut leaves, mut dividers) = (Vec::new(), Vec::new());
+        if let Some(g) = self.term.front_group() {
+            g.tree.layout(area, &mut Vec::new(), &mut leaves, &mut dividers);
+        }
+        // A little room around each pane when there are several.
+        let inset = if leaves.len() > 1 { 4. * zoom } else { 0. };
+        for (id, r) in &mut leaves {
+            *r = crate::shell::Rect { x: r.x + inset, y: r.y + inset, w: (r.w - 2. * inset).max(cell_w), h: (r.h - 2. * inset).max(line_h) };
+            let cols = ((r.w / cell_w).floor() as usize).max(2);
+            let rows = ((r.h / line_h).floor() as usize).max(1);
+            if let Some(s) = self.term.by_id_mut(*id) {
+                s.resize(cols, rows, (cell_w * scale, line_h * scale));
+            }
         }
 
         let header = self.render_terminal_header(cx);
-        let grid = match self.term.tabs.get(self.term.active) {
-            Some(s) => render_grid(s, self.term.focused, cell_w, line_h, font_size),
-            None => div()
-                .p(px(PAD_X))
-                .text_size(px(12.5))
-                .text_color(rgb(MUTED))
-                .child(self.term.error.clone().unwrap_or_else(|| "No shell running".into()))
-                .into_any_element(),
-        };
+        let active = self.term.active_id();
+        let mut panes: Vec<gpui::AnyElement> = Vec::new();
+        for (id, r) in leaves.clone() {
+            panes.push(self.render_terminal_pane(id, r, active == Some(id), cell_w, line_h, font_size, scale, cx));
+        }
+        if panes.is_empty() {
+            panes.push(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(rgb(MUTED))
+                    .child(self.term.error.clone().unwrap_or_else(|| "No shell running".into()))
+                    .into_any_element(),
+            );
+        }
+        let lines: Vec<gpui::AnyElement> = dividers
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let (path, axis, area) = (d.path.clone(), d.axis, d.area);
+                let grab = match d.axis {
+                    crate::shell::Axis::Row => crate::shell::Rect { x: d.line.x - 3., w: d.line.w + 6., ..d.line },
+                    crate::shell::Axis::Column => crate::shell::Rect { y: d.line.y - 3., h: d.line.h + 6., ..d.line },
+                };
+                div()
+                    .id(ElementId::NamedInteger("term-pane-divider".into(), i as u64))
+                    .absolute()
+                    .left(gpui::px(grab.x))
+                    .top(gpui::px(grab.y))
+                    .w(gpui::px(grab.w))
+                    .h(gpui::px(grab.h))
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .cursor(match axis {
+                        crate::shell::Axis::Row => gpui::CursorStyle::ResizeLeftRight,
+                        crate::shell::Axis::Column => gpui::CursorStyle::ResizeUpDown,
+                    })
+                    .child(
+                        div()
+                            .bg(rgba(0x0000001a))
+                            .when(axis == crate::shell::Axis::Row, |d| d.w(gpui::px(1.)).h_full())
+                            .when(axis == crate::shell::Axis::Column, |d| d.h(gpui::px(1.)).w_full()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.term.pane_drag = Some((path.clone(), axis, area));
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
 
-        let pill = self.render_add_to_chat(cell_w, line_h, grid_w, cx);
         let origin = self.term.grid_origin.clone();
         let divider = div()
             .id("term-divider")
@@ -622,11 +1152,28 @@ impl Gx {
                     this.term.height = Some((top + h - f32::from(ev.position.y)) / theme::zoom());
                     cx.notify();
                 }
+                // Resizing panes.
+                if let Some((path, axis, area)) = this.term.pane_drag.clone() {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.term.pane_drag = None;
+                        return;
+                    }
+                    let o = this.term.grid_origin.get();
+                    let r = match axis {
+                        crate::shell::Axis::Row => (f32::from(ev.position.x - o.x) - area.x) / area.w,
+                        crate::shell::Axis::Column => (f32::from(ev.position.y - o.y) - area.y) / area.h,
+                    };
+                    if let Some(g) = this.term.active_id().and_then(|a| this.term.group_of(a)) {
+                        this.term.groups[g].tree.set_ratio(&path, r);
+                    }
+                    cx.notify();
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
                     this.term.dragging_divider = false;
+                    this.term.pane_drag = None;
                 }),
             )
             .when(fill_h.is_none(), |d| d.child(divider))
@@ -643,20 +1190,60 @@ impl Gx {
                     .child(
                         div()
                             .relative()
+                            .size_full()
                             .child(
                                 canvas(move |b: Bounds<Pixels>, _, _| origin.set(b.origin), |_, _, _, _| {})
                                     .absolute()
                                     .size_full(),
                             )
-                            .child(grid)
-                            .children(pill),
-                    )
+                            .children(panes)
+                            .children(lines),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// One pane: a shell's screen, where the mouse selects, scrolls or goes
+    /// to the program.
+    #[allow(clippy::too_many_arguments)]
+    fn render_terminal_pane(
+        &mut self,
+        id: u64,
+        r: crate::shell::Rect,
+        active: bool,
+        cell_w: f32,
+        line_h: f32,
+        font_size: f32,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some(i) = self.term.index_of(id) else { return div().into_any_element() };
+        let focused = self.term.focused && active;
+        let grid = render_grid(&self.term.tabs[i], focused, cell_w, line_h, font_size, scale, &mut self.term.pictures);
+        let origin = self.term.tabs[i].origin.clone();
+        let pill = if active { self.render_add_to_chat(cell_w, line_h, r.w, cx) } else { None };
+        div()
+            .id(ElementId::NamedInteger("term-pane".into(), id))
+            .absolute()
+            .left(gpui::px(r.x))
+            .top(gpui::px(r.y))
+            .w(gpui::px(r.w))
+            .h(gpui::px(r.h))
+            .overflow_hidden()
+            .child(canvas(move |b: Bounds<Pixels>, _, _| origin.set(b.origin), |_, _, _, _| {}).absolute().size_full())
+            .child(grid)
+            .children(pill)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                             this.term.focused = true;
-                            let p = this.grid_point(ev.position, cell_w, line_h);
-                            if let Some(s) = this.term.current() {
+                            this.term.focus_session(id);
+                            if this.report_mouse(id, ev.position, Some(MouseButton::Left), true, ev.modifiers, cell_w, line_h) {
+                                cx.notify();
+                                return;
+                            }
+                            let p = this.grid_point(id, ev.position, cell_w, line_h);
+                            if let Some(s) = this.term.by_id_mut(id) {
                                 let mut t = s.term.lock();
                                 t.selection = p.map(|(pt, side)| {
                                     let kind = match ev.click_count {
@@ -668,20 +1255,57 @@ impl Gx {
                                 });
                                 drop(t);
                                 s.selecting = true;
+                                s.sel_last = p;
                             }
                             cx.notify();
                         }),
                     )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.term.focused = true;
+                            this.term.focus_session(id);
+                            this.report_mouse(id, ev.position, Some(MouseButton::Middle), true, ev.modifiers, cell_w, line_h);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.term.focused = true;
+                            this.term.focus_session(id);
+                            this.report_mouse(id, ev.position, Some(MouseButton::Right), true, ev.modifiers, cell_w, line_h);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Middle,
+                        cx.listener(move |this, ev: &gpui::MouseUpEvent, _, _| {
+                            this.report_mouse(id, ev.position, Some(MouseButton::Middle), false, ev.modifiers, cell_w, line_h);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseUpEvent, _, _| {
+                            this.report_mouse(id, ev.position, Some(MouseButton::Right), false, ev.modifiers, cell_w, line_h);
+                        }),
+                    )
                     .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                        // Motion and drags go to a program that asked for the mouse.
+                        if this.report_mouse(id, ev.position, ev.pressed_button, true, ev.modifiers, cell_w, line_h) {
+                            return;
+                        }
                         if ev.pressed_button != Some(MouseButton::Left) {
-                            if let Some(s) = this.term.current() {
+                            if let Some(s) = this.term.by_id_mut(id) {
                                 s.selecting = false;
                             }
                             return;
                         }
-                        let p = this.grid_point(ev.position, cell_w, line_h);
-                        if let (Some((pt, side)), Some(s)) = (p, this.term.current()) {
-                            if s.selecting {
+                        let p = this.grid_point(id, ev.position, cell_w, line_h);
+                        if let (Some((pt, side)), Some(s)) = (p, this.term.by_id_mut(id)) {
+                            // Only redraw when the selection reaches another cell.
+                            if s.selecting && s.sel_last != Some((pt, side)) {
+                                s.sel_last = Some((pt, side));
                                 if let Some(sel) = s.term.lock().selection.as_mut() {
                                     sel.update(pt, side);
                                 }
@@ -691,9 +1315,13 @@ impl Gx {
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(s) = this.term.current() {
+                        cx.listener(move |this, ev: &gpui::MouseUpEvent, _, cx| {
+                            if this.report_mouse(id, ev.position, Some(MouseButton::Left), false, ev.modifiers, cell_w, line_h) {
+                                return;
+                            }
+                            if let Some(s) = this.term.by_id_mut(id) {
                                 s.selecting = false;
+                                s.sel_last = None;
                                 let mut t = s.term.lock();
                                 if t.selection.as_ref().is_some_and(|sel| sel.is_empty()) {
                                     t.selection = None;
@@ -703,33 +1331,116 @@ impl Gx {
                         }),
                     )
                     .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
+                        // Trackpads send fractions of a line: keep the rest for next time.
                         let dy = f32::from(ev.delta.pixel_delta(gpui::px(line_h)).y);
-                        let lines = (dy / line_h).round() as i32;
+                        this.term.scroll_acc += dy / line_h;
+                        let lines = this.term.scroll_acc.trunc() as i32;
+                        cx.stop_propagation();
                         if lines == 0 {
                             return;
                         }
-                        if let Some(s) = this.term.current() {
-                            let alt = s.term.lock().mode().contains(TermMode::ALT_SCREEN);
-                            if alt {
-                                // Full-screen programs (less, vim) scroll with arrow keys.
-                                let key: &'static [u8] = if lines > 0 { b"\x1bOA" } else { b"\x1bOB" };
-                                for _ in 0..lines.unsigned_abs().min(10) {
+                        this.term.scroll_acc -= lines as f32;
+                        let cell = this.screen_cell(id, ev.position, cell_w, line_h);
+                        if let Some(s) = this.term.by_id_mut(id) {
+                            let mode = *s.term.lock().mode();
+                            let n = lines.unsigned_abs().min(10);
+                            if mode.intersects(TermMode::MOUSE_MODE) && !ev.modifiers.shift {
+                                // The wheel as mouse buttons 4 and 5.
+                                if let Some((col, row)) = cell {
+                                    let button = if lines > 0 { 64 } else { 65 };
+                                    for _ in 0..n {
+                                        if let Some(b) = mouse_bytes(mode, button, col, row, true, ev.modifiers) {
+                                            s.write(b);
+                                        }
+                                    }
+                                }
+                            } else if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+                                // Full-screen programs (less, man) scroll with arrow keys.
+                                let app = mode.contains(TermMode::APP_CURSOR);
+                                let key: &'static [u8] = match (lines > 0, app) {
+                                    (true, true) => b"\x1bOA",
+                                    (true, false) => b"\x1b[A",
+                                    (false, true) => b"\x1bOB",
+                                    (false, false) => b"\x1b[B",
+                                };
+                                for _ in 0..n {
                                     s.write(key);
                                 }
                             } else {
                                 s.term.lock().scroll_display(Scroll::Delta(lines));
                             }
                         }
-                        cx.stop_propagation();
                         cx.notify();
-                    })),
-            )
+                    }))
             .into_any_element()
     }
 
-    fn grid_point(&self, pos: Point<Pixels>, cell_w: f32, line_h: f32) -> Option<(GridPoint, Side)> {
-        let s = self.term.tabs.get(self.term.active)?;
-        let o = self.term.grid_origin.get();
+    /// The cell under `pos` on screen (scrollback not counted), for mouse reports.
+    fn screen_cell(&self, id: u64, pos: Point<Pixels>, cell_w: f32, line_h: f32) -> Option<(usize, usize)> {
+        let s = self.term.tabs.iter().find(|s| s.id == id)?;
+        let o = s.origin.get();
+        let x = f32::from(pos.x - o.x).max(0.);
+        let y = f32::from(pos.y - o.y).max(0.);
+        let (cols, rows) = s.size;
+        Some((((x / cell_w) as usize).min(cols.saturating_sub(1)), ((y / line_h) as usize).min(rows.saturating_sub(1))))
+    }
+
+    /// Send a mouse press, release or move to a program that turned on mouse
+    /// reporting. False when it didn't (or Shift is held, which always
+    /// selects text), so the caller selects instead.
+    fn report_mouse(
+        &mut self,
+        id: u64,
+        pos: Point<Pixels>,
+        button: Option<MouseButton>,
+        pressed: bool,
+        mods: gpui::Modifiers,
+        cell_w: f32,
+        line_h: f32,
+    ) -> bool {
+        if mods.shift {
+            return false;
+        }
+        let cell = self.screen_cell(id, pos, cell_w, line_h);
+        let Some(s) = self.term.by_id_mut(id) else { return false };
+        let mode = *s.term.lock().mode();
+        if !mode.intersects(TermMode::MOUSE_MODE) {
+            return false;
+        }
+        let Some((col, row)) = cell else { return true };
+        let code = match button {
+            Some(MouseButton::Left) => 0,
+            Some(MouseButton::Middle) => 1,
+            Some(MouseButton::Right) => 2,
+            Some(_) => return true,
+            None => 3,
+        };
+        // A move is a press with 32 added: with a button held (drag) or without (motion).
+        let moving = s.mouse_last.is_some_and(|(_, _, b)| b == code) && pressed || button.is_none();
+        let wanted = if !moving {
+            true
+        } else if button.is_some() {
+            mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+        } else {
+            mode.contains(TermMode::MOUSE_MOTION)
+        };
+        if moving && s.mouse_last == Some((col, row, code)) {
+            return true;
+        }
+        if wanted {
+            let b = if moving { code + 32 } else { code };
+            if let Some(bytes) = mouse_bytes(mode, b, col, row, pressed, mods) {
+                s.write(bytes);
+            }
+        }
+        s.mouse_last = if pressed { Some((col, row, code)) } else { None };
+        s.term.lock().selection = None;
+        true
+    }
+
+    fn grid_point(&self, id: u64, pos: Point<Pixels>, cell_w: f32, line_h: f32) -> Option<(GridPoint, Side)> {
+        let s = self.term.tabs.iter().find(|s| s.id == id)?;
+        let o = s.origin.get();
         let x = f32::from(pos.x - o.x).max(0.);
         let y = f32::from(pos.y - o.y).max(0.);
         let (cols, rows) = s.size;
@@ -742,12 +1453,18 @@ impl Gx {
 
     fn render_terminal_header(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let mut tabs = div().flex().items_center().gap_0p5().min_w_0().overflow_hidden();
-        for (i, s) in self.term.tabs.iter().enumerate() {
-            let on = i == self.term.active;
-            let group: SharedString = format!("term-tab-{}", s.id).into();
+        let front = self.term.active_id().and_then(|a| self.term.group_of(a));
+        for (gi, g) in self.term.groups.iter().enumerate() {
+            let Some(s) = self.term.tabs.iter().find(|s| s.id == g.focus) else { continue };
+            let on = front == Some(gi);
+            let mut leaves = Vec::new();
+            g.tree.leaves(&mut leaves);
+            let panes = leaves.len();
+            let (focus, gid) = (g.focus, s.id);
+            let group: SharedString = format!("term-tab-{gid}").into();
             tabs = tabs.child(
                 div()
-                    .id(ElementId::NamedInteger("term-tab".into(), s.id))
+                    .id(ElementId::NamedInteger("term-tab".into(), gid))
                     .group(group.clone())
                     .flex()
                     .items_center()
@@ -773,9 +1490,11 @@ impl Gx {
                         div().text_size(px(10.)).text_color(rgb(FAINT)).child("Closed"),
                     ))
                     .child(div().max_w(px(160.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(s.title.clone()))
+                    // How many panes the tab is split into.
+                    .when(panes > 1, |d| d.child(div().text_size(px(10.)).text_color(rgb(FAINT)).child(format!("{panes}"))))
                     .child(
                         div()
-                            .id(ElementId::NamedInteger("term-tab-close".into(), s.id))
+                            .id(ElementId::NamedInteger("term-tab-close".into(), gid))
                             .size(px(14.))
                             .flex()
                             .items_center()
@@ -788,18 +1507,31 @@ impl Gx {
                             .hover(|d| d.text_color(rgb(INK)))
                             .child("✕")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.close_terminal_tab(i);
+                                // The whole tab: every pane in it.
+                                for id in &leaves {
+                                    if let Some(i) = this.term.index_of(*id) {
+                                        this.close_terminal_tab(i);
+                                    }
+                                }
                                 cx.stop_propagation();
                                 cx.notify();
                             })),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.term.active = i;
+                        this.term.focus_session(focus);
                         this.term.focused = true;
                         cx.notify();
                     })),
             );
         }
+        let split_in_front = self.term.front_group().is_some_and(|g| matches!(g.tree, crate::shell::Node::Split { .. }));
+        let split = |this: &Self, key: &'static str, icon: &'static str, axis: crate::shell::Axis| {
+            this.topbar_icon(key, icon, false, false).on_click(cx.listener(move |this, _, _, cx| {
+                this.split_terminal(axis);
+                this.term.focused = true;
+                cx.notify();
+            }))
+        };
         let button = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
@@ -829,6 +1561,16 @@ impl Gx {
                 cx.notify();
             })))
             .child(div().flex_1())
+            .child(split(self, "term-split-right", "icons/split-right.svg", crate::shell::Axis::Row))
+            .child(split(self, "term-split-down", "icons/split-down.svg", crate::shell::Axis::Column))
+            // Close the pane with the keyboard, when the tab has several.
+            .when(split_in_front, |d| {
+                d.child(self.topbar_icon("term-close-pane", "icons/close.svg", false, false).on_click(cx.listener(|this, _, _, cx| {
+                    let i = this.term.active;
+                    this.close_terminal_tab(i);
+                    cx.notify();
+                })))
+            })
             .child(button("term-hosts", "Hosts").w(px(44.)).flex_none().text_size(px(11.))
                 .on_click(cx.listener(|this, _, _, cx| this.open_remote_hosts(cx))))
             .child(button("term-hide", "⌄").on_click(cx.listener(|this, _, _, cx| {
@@ -1004,19 +1746,18 @@ impl Gx {
     pub(crate) fn spawn_command_tab(&mut self, command: &str) -> Result<u64, String> {
         let finished: Vec<u64> = self.term.tabs.iter().filter(|s| s.command.is_some() && s.exited).map(|s| s.id).collect();
         for id in finished.iter().take(finished.len().saturating_sub(KEEP_FINISHED - 1)) {
-            if let Some(i) = self.term.tabs.iter().position(|s| s.id == *id) {
-                self.term.tabs.remove(i);
+            if let Some(i) = self.term.index_of(*id) {
+                self.term.remove_at(i);
             }
         }
         self.term.next_id += 1;
         let id = self.term.next_id;
         let (cols, rows) = self.term.tabs.get(self.term.active).map(|s| s.size).unwrap_or((100, 14));
         let s = match &self.remote_host {
-            Some(host) => Session::spawn_remote(id, (cols, rows), host.shell_only(), Some(&self.workspace), Some(command)),
-            None => Session::spawn(id, &self.workspace, cols, rows, Some(command)),
+            Some(host) => Session::spawn_remote(id, (cols, rows), host.shell_only(), Some(&self.workspace), Some(command), None),
+            None => Session::spawn(id, &self.workspace, cols, rows, Some(command), None),
         }?;
-        self.term.tabs.push(s);
-        self.term.active = self.term.tabs.len() - 1;
+        self.term.add(s, None);
         self.term.open = true;
         Ok(id)
     }
@@ -1054,24 +1795,33 @@ impl Gx {
 
 // ---------- drawing ----------
 
-fn render_grid(s: &Session, focused: bool, cell_w: f32, line_h: f32, font_size: f32) -> gpui::AnyElement {
+fn render_grid(s: &Session, focused: bool, cell_w: f32, line_h: f32, font_size: f32, scale: f32, pics: &mut Pictures) -> gpui::AnyElement {
+    let (below, above) = render_pictures(s, cell_w, line_h, scale, pics);
     let term = s.term.lock();
     let content = term.renderable_content();
     let offset = content.display_offset as i32;
     let selection = content.selection;
     let cursor = content.cursor.point;
-    let show_cursor = content.mode.contains(TermMode::SHOW_CURSOR) && offset == 0;
+    let shape = content.cursor.shape;
+    let show_cursor = content.mode.contains(TermMode::SHOW_CURSOR) && offset == 0 && shape != CursorShape::Hidden;
+    // A focused block cursor inverts its cell; other shapes are drawn over it.
+    let block = show_cursor && focused && shape == CursorShape::Block;
     let colors = content.colors;
     let grid = term.grid();
     let (cols, rows) = (grid.columns(), grid.screen_lines());
     let default_fg = term_fg();
     let font = gpui::font(FONT);
+    let bold = gpui::Font { weight: FontWeight::BOLD, ..font.clone() };
 
     let mut lines = Vec::with_capacity(rows);
     for row in 0..rows {
         let line = Line(row as i32 - offset);
-        let mut text = String::with_capacity(cols);
-        let mut runs: Vec<TextRun> = Vec::new();
+        // A row is drawn in pieces, each pinned to its column: plain text in
+        // one piece, and each run of wide or uncommon characters (CJK, emoji,
+        // icons) in its own, so a glyph from a fallback font that's wider or
+        // narrower than a cell can't push the rest of the row out of line.
+        let mut pieces: Vec<gpui::AnyElement> = Vec::new();
+        let mut piece = Piece::new(0, false);
         for col in 0..cols {
             let cell = &grid[line][Column(col)];
             if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
@@ -1094,7 +1844,7 @@ fn render_grid(s: &Session, focused: bool, cell_w: f32, line_h: f32, font_size: 
             if selection.is_some_and(|r| r.contains(point)) {
                 bg = Some(selection_bg());
             }
-            if show_cursor && point == cursor && focused {
+            if block && point == cursor {
                 bg = Some(default_fg);
                 fg = term_bg();
             }
@@ -1102,18 +1852,21 @@ fn render_grid(s: &Session, focused: bool, cell_w: f32, line_h: f32, font_size: 
                 fg = bg.unwrap_or_else(term_bg);
             }
             let c = if cell.c == '\0' || cell.c == '\t' { ' ' } else { cell.c };
-            let start = text.len();
-            text.push(c);
+            let wide = cell.flags.contains(Flags::WIDE_CHAR);
+            let odd = wide || !fits_cell(c);
+            if odd != piece.odd || wide {
+                piece.flush(&mut pieces, cell_w);
+                piece = Piece::new(col, odd);
+            }
+            let start = piece.text.len();
+            piece.text.push(c);
             if let Some(z) = cell.zerowidth() {
-                for zc in z {
-                    text.push(*zc);
-                }
+                piece.text.extend(z.iter());
             }
-            let len = text.len() - start;
-            let mut f = font.clone();
-            if cell.flags.intersects(Flags::BOLD | Flags::DIM_BOLD) {
-                f.weight = FontWeight::BOLD;
-            }
+            piece.cells += if wide { 2 } else { 1 };
+            let len = piece.text.len() - start;
+            let f = if cell.flags.intersects(Flags::BOLD | Flags::DIM_BOLD) { &bold } else { &font };
+            let mut f = f.clone();
             if cell.flags.contains(Flags::ITALIC) {
                 f.style = FontStyle::Italic;
             }
@@ -1126,8 +1879,11 @@ fn render_grid(s: &Session, focused: bool, cell_w: f32, line_h: f32, font_size: 
                 .flags
                 .contains(Flags::STRIKEOUT)
                 .then_some(StrikethroughStyle { thickness: gpui::px(1.), color: Some(fg) });
+            if piece.odd && piece.bg.is_none() {
+                piece.bg = bg;
+            }
             let run = TextRun { len, font: f, color: fg, background_color: bg, underline, strikethrough: strike };
-            match runs.last_mut() {
+            match piece.runs.last_mut() {
                 Some(last)
                     if last.font == run.font
                         && last.color == run.color
@@ -1137,30 +1893,31 @@ fn render_grid(s: &Session, focused: bool, cell_w: f32, line_h: f32, font_size: 
                 {
                     last.len += len
                 }
-                _ => runs.push(run),
+                _ => piece.runs.push(run),
+            }
+            // Anything after a wide character starts a new piece at its own column.
+            if wide {
+                piece.flush(&mut pieces, cell_w);
+                piece = Piece::new(col + 2, false);
             }
         }
-        lines.push(
-            div()
-                .h(gpui::px(line_h))
-                .whitespace_nowrap()
-                .child(StyledText::new(text).with_runs(runs))
-                .into_any_element(),
-        );
+        piece.flush(&mut pieces, cell_w);
+        lines.push(div().relative().h(gpui::px(line_h)).w_full().children(pieces).into_any_element());
     }
 
-    // Unfocused: a hollow cursor, so you can tell where typing would go.
-    let hollow = (show_cursor && !focused).then(|| {
-        let row = cursor.line.0 + offset;
-        div()
-            .absolute()
-            .left(gpui::px(cursor.column.0 as f32 * cell_w))
-            .top(gpui::px(row as f32 * line_h))
-            .w(gpui::px(cell_w))
-            .h(gpui::px(line_h))
-            .border_1()
-            .border_color(term_fg().opacity(0.5))
-    });
+    // The cursor when it isn't an inverted block: a bar, an underline, or a
+    // hollow box (also how it shows while the terminal doesn't have the keyboard).
+    let overlay = show_cursor.then(|| {
+        let x = cursor.column.0 as f32 * cell_w;
+        let y = (cursor.line.0 + offset) as f32 * line_h;
+        let base = div().absolute().left(gpui::px(x)).top(gpui::px(y));
+        match (focused, shape) {
+            (true, CursorShape::Block) => None,
+            (true, CursorShape::Beam) => Some(base.w(gpui::px(2.)).h(gpui::px(line_h)).bg(default_fg)),
+            (true, CursorShape::Underline) => Some(base.top(gpui::px(y + line_h - 2.)).w(gpui::px(cell_w)).h(gpui::px(2.)).bg(default_fg)),
+            _ => Some(base.w(gpui::px(cell_w)).h(gpui::px(line_h)).border_1().border_color(default_fg.opacity(0.5))),
+        }
+    }).flatten();
 
     div()
         .relative()
@@ -1168,9 +1925,151 @@ fn render_grid(s: &Session, focused: bool, cell_w: f32, line_h: f32, font_size: 
         .text_size(gpui::px(font_size))
         .line_height(gpui::px(line_h))
         .text_color(default_fg)
+        .children(below)
         .children(lines)
-        .children(hollow)
+        .children(above)
+        .children(overlay)
         .into_any_element()
+}
+
+/// The pictures on screen, as elements under the text (z < 0) and over it.
+fn render_pictures(s: &Session, cell_w: f32, line_h: f32, scale: f32, pics: &mut Pictures) -> (Vec<gpui::AnyElement>, Vec<gpui::AnyElement>) {
+    let (history, offset, rows, alt) = {
+        let t = s.term.lock();
+        let g = t.grid();
+        (g.history_size() as i64, g.display_offset() as i64, g.screen_lines() as i64, t.mode().contains(TermMode::ALT_SCREEN))
+    };
+    let gfx = s.graphics.lock().unwrap();
+    // Forget uploads of images the program has deleted.
+    let gone: Vec<(u64, u32)> = pics.uploaded.keys().filter(|(tab, id)| *tab == s.id && !gfx.images.contains_key(id)).copied().collect();
+    for key in gone {
+        if let Some((_, img)) = pics.uploaded.remove(&key) {
+            pics.retired.push(img);
+        }
+    }
+    if gfx.placements.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut shown: Vec<&crate::kitty::Placement> = gfx.placements.iter().filter(|p| p.alt == alt).collect();
+    shown.sort_by_key(|p| p.z);
+    let (mut below, mut above) = (Vec::new(), Vec::new());
+    for p in shown {
+        let Some(img) = gfx.images.get(&p.image) else { continue };
+        let row = p.row - history + offset;
+        let (sx, sy) = (p.src.0.min(img.w), p.src.1.min(img.h));
+        let sw = if p.src.2 == 0 { img.w - sx } else { p.src.2.min(img.w - sx) };
+        let sh = if p.src.3 == 0 { img.h - sy } else { p.src.3.min(img.h - sy) };
+        if sw == 0 || sh == 0 {
+            continue;
+        }
+        let w = if p.cols > 0 { p.cols as f32 * cell_w } else { sw as f32 / scale };
+        let h = if p.rows > 0 { p.rows as f32 * line_h } else { sh as f32 / scale };
+        let top = row as f32 * line_h + p.y_off as f32 / scale;
+        if top + h < 0. || top > rows as f32 * line_h {
+            continue;
+        }
+        let key = (s.id, p.image);
+        let current = pics.uploaded.get(&key).filter(|(v, _)| *v == img.version).map(|(_, r)| r.clone());
+        let render = match current {
+            Some(r) => r,
+            None => {
+                let Some(buf) = image::RgbaImage::from_raw(img.w, img.h, img.bgra.clone()) else { continue };
+                let r = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buf)]));
+                if let Some((_, old)) = pics.uploaded.insert(key, (img.version, r.clone())) {
+                    pics.retired.push(old);
+                }
+                r
+            }
+        };
+        // Show the chosen part of the image, scaled to the area it covers.
+        let (kx, ky) = (w / sw as f32, h / sh as f32);
+        let el = div()
+            .absolute()
+            .left(gpui::px(p.col as f32 * cell_w + p.x_off as f32 / scale))
+            .top(gpui::px(top))
+            .w(gpui::px(w))
+            .h(gpui::px(h))
+            .overflow_hidden()
+            .child(
+                gpui::img(gpui::ImageSource::Render(render))
+                    .absolute()
+                    .left(gpui::px(-(sx as f32) * kx))
+                    .top(gpui::px(-(sy as f32) * ky))
+                    .w(gpui::px(img.w as f32 * kx))
+                    .h(gpui::px(img.h as f32 * ky))
+                    .object_fit(gpui::ObjectFit::Fill),
+            )
+            .into_any_element();
+        if p.z < 0 { below.push(el) } else { above.push(el) }
+    }
+    (below, above)
+}
+
+/// Part of a terminal row, drawn from the column it starts at.
+struct Piece {
+    col: usize,
+    /// How many cells it covers.
+    cells: usize,
+    /// Wide or uncommon characters, whose glyphs may not be a cell wide.
+    odd: bool,
+    text: String,
+    runs: Vec<TextRun>,
+    /// For odd pieces: fills the cells, which the glyph alone might not.
+    bg: Option<Hsla>,
+}
+
+impl Piece {
+    fn new(col: usize, odd: bool) -> Self {
+        Piece { col, cells: 0, odd, text: String::new(), runs: Vec::new(), bg: None }
+    }
+
+    fn flush(&mut self, out: &mut Vec<gpui::AnyElement>, cell_w: f32) {
+        if self.text.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.text);
+        let runs = std::mem::take(&mut self.runs);
+        let mut d = div().absolute().top_0().left(gpui::px(self.col as f32 * cell_w)).whitespace_nowrap();
+        if self.odd {
+            d = d.w(gpui::px(self.cells as f32 * cell_w)).overflow_hidden();
+            if let Some(bg) = self.bg {
+                d = d.bg(bg);
+            }
+        }
+        out.push(d.child(StyledText::new(text).with_runs(runs)).into_any_element());
+    }
+}
+
+/// Characters monospaced fonts draw a cell wide: ASCII, Latin-1, common
+/// punctuation, box drawing and blocks (what TUIs draw their frames with).
+fn fits_cell(c: char) -> bool {
+    matches!(c, ' '..='~' | '\u{a0}'..='\u{17f}' | '\u{2010}'..='\u{2027}' | '\u{2500}'..='\u{259f}')
+}
+
+/// The bytes for a mouse event, in the encoding the program turned on.
+/// `button`: 0–2 for left, middle, right (+32 while moving, 3 for no button),
+/// 64/65 for the wheel.
+fn mouse_bytes(mode: TermMode, button: u8, col: usize, row: usize, pressed: bool, mods: gpui::Modifiers) -> Option<Vec<u8>> {
+    let mut b = button;
+    if mods.shift {
+        b += 4;
+    }
+    if mods.alt {
+        b += 8;
+    }
+    if mods.control {
+        b += 16;
+    }
+    if mode.contains(TermMode::SGR_MOUSE) {
+        return Some(format!("\x1b[<{b};{};{}{}", col + 1, row + 1, if pressed { 'M' } else { 'm' }).into_bytes());
+    }
+    // The old encoding: one byte each, so only the first 223 columns and rows.
+    if col >= 223 || row >= 223 {
+        return None;
+    }
+    // A release doesn't say which button.
+    let b = if pressed { b } else { (b & !3) | 3 };
+    Some(vec![0x1b, b'[', b'M', 32 + b, 33 + col as u8, 33 + row as u8])
 }
 
 fn term_fg() -> Hsla {
@@ -1246,10 +2145,34 @@ fn palette(i: usize) -> alacritty_terminal::vte::ansi::Rgb {
 // ---------- keys ----------
 
 /// The bytes a terminal sends for a keystroke (⌘ combos are handled by the caller).
-fn key_bytes(ks: &Keystroke, app_cursor: bool) -> Option<Cow<'static, [u8]>> {
+/// `kitty`: the program turned on the kitty keyboard protocol's first level,
+/// which tells apart keys the old encoding can't (Shift+Enter, Ctrl+I vs Tab, Escape).
+fn key_bytes(ks: &Keystroke, app_cursor: bool, kitty: bool) -> Option<Cow<'static, [u8]>> {
     let m = ks.modifiers;
     let key = ks.key.as_str();
     let modcode = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.control as u8;
+    if kitty {
+        let code = match key {
+            "enter" => Some(13),
+            "tab" => Some(9),
+            "backspace" => Some(127),
+            "escape" => Some(27),
+            "space" if m.control || m.alt => Some(32),
+            _ => None,
+        };
+        match code {
+            Some(c) if modcode > 1 => return Some(format!("\x1b[{c};{modcode}u").into_bytes().into()),
+            Some(27) => return Some(b"\x1b[27u"[..].into()),
+            Some(_) => {}
+            None if (m.control || m.alt) && key.chars().count() == 1 => {
+                let ch = key.chars().next()?;
+                if ch.is_ascii_graphic() {
+                    return Some(format!("\x1b[{};{modcode}u", ch.to_ascii_lowercase() as u32).into_bytes().into());
+                }
+            }
+            None => {}
+        }
+    }
     let csi = |c: char| -> Cow<'static, [u8]> {
         if modcode > 1 {
             format!("\x1b[1;{modcode}{c}").into_bytes().into()
@@ -1341,7 +2264,7 @@ mod tests {
     #[test]
     fn command_tab_captures_output_and_exit_code() {
         let dir = std::env::temp_dir();
-        let mut s = Session::spawn(1, &dir, 80, 10, Some(if cfg!(windows) { "Write-Output one; Write-Output two; exit 3" } else { "printf 'one\\ntwo\\n'; exit 3" })).unwrap();
+        let mut s = Session::spawn(1, &dir, 80, 10, Some(if cfg!(windows) { "Write-Output one; Write-Output two; exit 3" } else { "printf 'one\\ntwo\\n'; exit 3" }), None).unwrap();
         let end = Instant::now() + Duration::from_secs(15);
         while !s.exited && Instant::now() < end {
             s.drain();
@@ -1353,14 +2276,107 @@ mod tests {
         assert!(text.contains("one\ntwo"), "got: {text:?}");
     }
 
+    /// The reader puts a picture where the cursor was when its command
+    /// arrived (after the text before it), answers the program, and keeps
+    /// the text after it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn reader_places_pictures_in_step_with_text() {
+        use std::io::Write;
+        let (etx, _erx) = mpsc::channel();
+        let listener = Listener(etx);
+        let term = Arc::new(FairMutex::new(Term::new(Config::default(), &Size { cols: 20, rows: 5 }, listener.clone())));
+        let graphics: Arc<std::sync::Mutex<crate::kitty::Graphics>> = Default::default();
+        graphics.lock().unwrap().cell_px = (10., 20.);
+        let (ours, mut shell) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (t2, g2) = (term.clone(), graphics.clone());
+        let reader = std::thread::spawn(move || read_loop(ours, t2, listener, g2, tx));
+        shell.write_all(b"hello\r\nab\x1b_Ga=T,i=3,f=24,s=1,v=1;AAAA\x1b\\cd").unwrap();
+        let reply = match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            IoMsg::Input(b) => String::from_utf8(b.into_owned()).unwrap(),
+            _ => panic!("expected a reply"),
+        };
+        assert_eq!(reply, "\x1b_Gi=3;OK\x1b\\");
+        drop(shell);
+        reader.join().unwrap();
+        let g = graphics.lock().unwrap();
+        assert_eq!(g.placements.len(), 1);
+        assert_eq!((g.placements[0].row, g.placements[0].col), (1, 2), "after \"ab\" on the second line");
+        // The picture covers one cell; "cd" follows it.
+        let t = term.lock();
+        let line: String = (0..6).map(|c| t.grid()[Line(1)][Column(c)].c).collect();
+        assert_eq!(line, "ab cd ");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn panes_split_close_and_hand_over_the_keyboard() {
+        use crate::shell::{Axis, Node};
+        let dir = std::env::temp_dir();
+        let shell = |id| Session::spawn(id, &dir, 20, 5, Some("sleep 2"), None).unwrap();
+        let mut t = Terminal::default();
+        t.add(shell(1), None);
+        t.add(shell(2), Some(Axis::Row));
+        t.add(shell(3), Some(Axis::Column));
+        assert_eq!(t.groups.len(), 1, "splits stay in one tab");
+        assert_eq!(t.active_id(), Some(3));
+        let mut l = Vec::new();
+        t.groups[0].tree.leaves(&mut l);
+        assert_eq!(l, vec![1, 2, 3]);
+        t.add(shell(4), None);
+        assert_eq!(t.groups.len(), 2, "a new tab of its own");
+        // Back to the first tab: its last pane gets the keyboard.
+        t.focus_session(t.groups[0].focus);
+        assert_eq!(t.active_id(), Some(3));
+        t.cycle_pane(false);
+        assert_eq!(t.active_id(), Some(1));
+        // Closing the pane in front gives the keyboard to the tab's next one.
+        t.remove_at(t.index_of(1).unwrap());
+        assert_eq!(t.active_id(), Some(2));
+        assert_eq!(t.groups[0].tree, Node::Split { axis: Axis::Column, ratio: 0.5, a: Box::new(Node::Leaf(2)), b: Box::new(Node::Leaf(3)) });
+        t.remove_at(t.index_of(2).unwrap());
+        t.remove_at(t.index_of(3).unwrap());
+        assert_eq!(t.groups.len(), 1, "an emptied tab goes");
+        assert_eq!(t.active_id(), Some(4));
+    }
+
     #[test]
     fn maps_control_and_arrows() {
-        assert_eq!(key_bytes(&ks("ctrl-c"), false).as_deref(), Some(&b"\x03"[..]));
-        assert_eq!(key_bytes(&ks("up"), false).as_deref(), Some(&b"\x1b[A"[..]));
-        assert_eq!(key_bytes(&ks("up"), true).as_deref(), Some(&b"\x1bOA"[..]));
-        assert_eq!(key_bytes(&ks("shift-up"), false).as_deref(), Some(&b"\x1b[1;2A"[..]));
-        assert_eq!(key_bytes(&ks("enter"), false).as_deref(), Some(&b"\r"[..]));
-        assert_eq!(key_bytes(&ks("alt-left"), false).as_deref(), Some(&b"\x1bb"[..]));
-        assert_eq!(key_bytes(&ks("alt-f"), false).as_deref(), Some(&b"\x1bf"[..]));
+        assert_eq!(key_bytes(&ks("ctrl-c"), false, false).as_deref(), Some(&b"\x03"[..]));
+        assert_eq!(key_bytes(&ks("up"), false, false).as_deref(), Some(&b"\x1b[A"[..]));
+        assert_eq!(key_bytes(&ks("up"), true, false).as_deref(), Some(&b"\x1bOA"[..]));
+        assert_eq!(key_bytes(&ks("shift-up"), false, false).as_deref(), Some(&b"\x1b[1;2A"[..]));
+        assert_eq!(key_bytes(&ks("enter"), false, false).as_deref(), Some(&b"\r"[..]));
+        assert_eq!(key_bytes(&ks("alt-left"), false, false).as_deref(), Some(&b"\x1bb"[..]));
+        assert_eq!(key_bytes(&ks("alt-f"), false, false).as_deref(), Some(&b"\x1bf"[..]));
+    }
+
+    #[test]
+    fn kitty_keys_tell_apart_what_legacy_cannot() {
+        assert_eq!(key_bytes(&ks("shift-enter"), false, true).as_deref(), Some(&b"\x1b[13;2u"[..]));
+        assert_eq!(key_bytes(&ks("enter"), false, true).as_deref(), Some(&b"\r"[..]));
+        assert_eq!(key_bytes(&ks("escape"), false, true).as_deref(), Some(&b"\x1b[27u"[..]));
+        assert_eq!(key_bytes(&ks("ctrl-c"), false, true).as_deref(), Some(&b"\x1b[99;5u"[..]));
+        assert_eq!(key_bytes(&ks("up"), false, true).as_deref(), Some(&b"\x1b[A"[..]));
+    }
+
+    #[test]
+    fn mouse_reports() {
+        let none = gpui::Modifiers::default();
+        let sgr = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+        assert_eq!(mouse_bytes(sgr, 0, 4, 2, true, none).unwrap(), b"\x1b[<0;5;3M");
+        assert_eq!(mouse_bytes(sgr, 0, 4, 2, false, none).unwrap(), b"\x1b[<0;5;3m");
+        assert_eq!(mouse_bytes(sgr, 64, 0, 0, true, none).unwrap(), b"\x1b[<64;1;1M");
+        let old = TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(mouse_bytes(old, 0, 0, 0, true, none).unwrap(), vec![0x1b, b'[', b'M', 32, 33, 33]);
+        assert_eq!(mouse_bytes(old, 0, 0, 0, false, none).unwrap(), vec![0x1b, b'[', b'M', 35, 33, 33]);
+        assert!(mouse_bytes(old, 0, 300, 0, true, none).is_none());
+    }
+
+    #[test]
+    fn cell_safe_characters() {
+        assert!(fits_cell('a') && fits_cell('─') && fits_cell('é'));
+        assert!(!fits_cell('\u{e0b0}') && !fits_cell('⠿') && !fits_cell('日'));
     }
 }
