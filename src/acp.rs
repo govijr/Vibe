@@ -175,6 +175,9 @@ impl AuthMethod {
             .as_array()
             .into_iter()
             .flatten()
+            // Gateway logins are only offered to clients that ask for them
+            // (`auth._meta.gateway`); gx doesn't, so leave out any that slip through.
+            .filter(|m| m["_meta"].get("gateway").is_none())
             .filter_map(|m| {
                 let id = m["id"].as_str()?.to_string();
                 let terminal_args = (m["type"].as_str() == Some("terminal")).then(|| {
@@ -224,6 +227,9 @@ pub struct Agent {
     /// Message text starting with one of these is housekeeping, shown as a
     /// quiet hint rather than part of the reply.
     notices: Vec<String>,
+    /// Messages the agent sends as it starts, before anything is asked
+    /// (config warnings): left out of the conversation.
+    startup_noise: Vec<String>,
     /// An environment variable the adapter reads to find the agent's own
     /// CLI, and that CLI's name: when you have it installed, gx points the
     /// adapter at it, so it uses your login and version rather than the copy
@@ -244,6 +250,7 @@ impl Agent {
                 env: vec![],
                 install_hint: "Install fx for your operating system from fx.sh".into(),
                 notices: vec!["skill discovery warning".into(), "[context]".into()],
+                startup_noise: vec![],
                 cli: None,
             },
             Agent {
@@ -254,6 +261,7 @@ impl Agent {
                 env: vec![],
                 install_hint: "Install it from opencode.ai".into(),
                 notices: vec![],
+                startup_noise: vec![],
                 cli: None,
             },
             Agent {
@@ -267,6 +275,7 @@ impl Agent {
                 env: vec![],
                 install_hint: "It needs Node.js. Install Node, or run: npm i -g @agentclientprotocol/claude-agent-acp".into(),
                 notices: vec![],
+                startup_noise: vec![],
                 cli: Some(("CLAUDE_CODE_EXECUTABLE".into(), "claude".into())),
             },
             Agent {
@@ -280,7 +289,24 @@ impl Agent {
                 env: vec![],
                 install_hint: "It needs Node.js. Install Node, or run: npm i -g @agentclientprotocol/codex-acp".into(),
                 notices: vec![],
+                // e.g. "Warning: loading hooks from both … hooks.json and … config.toml".
+                startup_noise: vec!["Warning: ".into()],
                 cli: Some(("CODEX_PATH".into(), "codex".into())),
+            },
+            Agent {
+                id: "gemini".into(),
+                label: "Gemini CLI".into(),
+                // Gemini CLI speaks ACP itself; no adapter needed.
+                launches: vec![
+                    Launch::new("gemini", &["--acp"]),
+                    Launch::new("npx", &["-y", "@google/gemini-cli", "--acp"]),
+                ],
+                bin_env: Some("GEMINI_BIN".into()),
+                env: vec![],
+                install_hint: "It needs Node.js. Install Node, or run: npm i -g @google/gemini-cli".into(),
+                notices: vec![],
+                startup_noise: vec![],
+                cli: None,
             },
         ]
     }
@@ -289,6 +315,9 @@ impl Agent {
     /// id replaces it.
     pub fn all() -> Vec<Agent> {
         let mut agents = Self::builtins();
+        // Agents installed from the ACP registry, then your own agents.json,
+        // which can replace either.
+        agents.extend(Self::from_registry());
         for a in user_agents() {
             match agents.iter_mut().find(|b| b.id == a.id) {
                 Some(b) => *b = a,
@@ -296,6 +325,24 @@ impl Agent {
             }
         }
         agents
+    }
+
+    /// Agents installed from the ACP registry ("Browse agents…").
+    fn from_registry() -> Vec<Agent> {
+        crate::registry::installed()
+            .into_iter()
+            .map(|(r, dir)| Agent {
+                launches: vec![Launch { bin: r.program(&dir).to_string_lossy().into_owned(), args: r.args.clone() }],
+                id: r.id,
+                label: r.name,
+                bin_env: None,
+                env: r.env,
+                install_hint: "Install it again from Browse agents…".into(),
+                notices: vec![],
+                startup_noise: vec![],
+                cli: None,
+            })
+            .collect()
     }
 
     pub fn default_agent() -> Agent {
@@ -335,6 +382,10 @@ impl Agent {
 
     pub fn is_notice(&self, text: &str) -> bool {
         self.notices.iter().any(|p| text.starts_with(p.as_str()))
+    }
+
+    pub fn is_startup_noise(&self, text: &str) -> bool {
+        self.startup_noise.iter().any(|p| text.starts_with(p.as_str()))
     }
 
     /// The program to run and its arguments: the env override, else the
@@ -435,6 +486,7 @@ pub fn parse_agents(text: &str) -> Result<Vec<Agent>, String> {
             env,
             install_hint: cfg["installHint"].as_str().map(str::to_string).unwrap_or_else(|| format!("gx couldn't find `{command}`.")),
             notices: vec![],
+            startup_noise: vec![],
             cli: None,
         });
     }
@@ -481,9 +533,9 @@ mod tests {
     }
 
     #[test]
-    fn builtins_include_claude_and_codex() {
+    fn builtins_include_claude_codex_gemini() {
         let ids: Vec<String> = Agent::builtins().iter().map(|a| a.id().to_string()).collect();
-        assert_eq!(ids, ["fx", "opencode", "claude", "codex"]);
+        assert_eq!(ids, ["fx", "opencode", "claude", "codex", "gemini"]);
         assert!(Agent::default_agent().is_notice("[context] 40%"));
     }
 
@@ -491,9 +543,11 @@ mod tests {
     fn auth_methods_parse() {
         let init = json!({"authMethods": [
             {"id": "claude-ai-login", "name": "Claude Subscription", "type": "terminal", "args": ["--cli", "auth", "login"]},
-            {"id": "chat-gpt", "name": "ChatGPT", "description": "Use ChatGPT"}
+            {"id": "chat-gpt", "name": "ChatGPT", "description": "Use ChatGPT"},
+            {"id": "gateway", "name": "AI API Gateway", "_meta": {"gateway": {"protocol": "google"}}}
         ]});
         let m = AuthMethod::parse_all(&init);
+        assert_eq!(m.len(), 2);
         assert_eq!(m[0].terminal_args.as_deref(), Some(&["--cli".to_string(), "auth".into(), "login".into()][..]));
         assert_eq!(m[1].terminal_args, None);
         assert_eq!(m[1].description, "Use ChatGPT");
