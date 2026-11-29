@@ -5179,6 +5179,8 @@ fn main() {
         pty_host::serve();
         return;
     }
+    // Velopack install/update hooks; may apply a downloaded update and relaunch.
+    updates::init();
     // Desktop launchers commonly use the user's home or the filesystem root.
     // Reopen the last project there; explicit command-line folders still win.
     let launched_from_desktop = std::env::current_dir().map(|dir| {
@@ -5197,14 +5199,14 @@ fn main() {
     }
 
     Application::new().with_assets(Assets).run(move |cx: &mut App| {
-        updates::start();
+        updates::start(cx);
         cx.set_global(workbench::EditorSettings::load());
         cx.bind_keys(keymap::bindings(&keymap::load()));
         if let Err(e) = cx.text_system().add_fonts(vec![Cow::Borrowed(file_icons::FONT)]) {
             eprintln!("gx: couldn't load the file icon font: {e}");
         }
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_action(|_: &CheckForUpdates, _cx| updates::check());
+        cx.on_action(|_: &CheckForUpdates, cx| updates::check(cx));
         // Headless Chromium goes when gx does.
         cx.on_app_quit(|_| {
             // Terminal shells keep running for next time.

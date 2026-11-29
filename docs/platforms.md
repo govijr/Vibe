@@ -83,16 +83,21 @@ With Python 3.9 or newer, run this on the destination OS:
 python3 packaging/package.py
 ```
 
-On Windows use `python` and install Inno Setup 6 to create the installer.
-Outputs go to `target/packages` with SHA-256 checksums:
+On Windows use `python`. Self-updating packages are built with the Velopack CLI
+(`dotnet tool install -g vpk --version 1.3.39-g8d2844f`, needs the .NET SDK);
+keep its version in step with the `velopack` crate. `--no-updater` skips it and
+builds plain archives only. Outputs go to `target/packages` with SHA-256
+checksums, and the update feed and installers go to `target/packages/velopack`:
 
-- macOS: app bundle, archive and drag-to-Applications DMG, signed ad hoc.
-  `python3 packaging/package.py --with-updater` also embeds Sparkle and emits
-  the ZIP used by the macOS update feed. This remains an ad-hoc build until a
-  Developer ID signature and notarization are applied.
-- Linux: archive with the executable, desktop entry and icon; Debian/Ubuntu
-  also get a `.deb` when `dpkg-deb` and `dpkg-shlibdeps` are installed (`dpkg-dev`).
-- Windows: portable ZIP and per-user installer with a Start menu shortcut.
+- macOS: drag-to-Applications DMG holding the self-updating app, plus
+  Velopack's `.pkg`, portable ZIP and update packages. Signed ad hoc unless the
+  `GX_MACOS_*` signing variables are set (see RELEASING.md).
+- Linux: self-updating `.AppImage`, plus an archive with the executable, desktop
+  entry and icon; Debian/Ubuntu also get a `.deb` when `dpkg-deb` and
+  `dpkg-shlibdeps` are installed (`dpkg-dev`). The archive and `.deb` do not
+  update themselves.
+- Windows: Velopack `Setup.exe` (per user, `%LocalAppData%\gx`, Start menu
+  shortcut) and a self-updating portable ZIP.
 
 The packaging command does not install or launch gx. `--skip-build` packages an
 existing binary; `--profile debug` is available for local packaging checks.

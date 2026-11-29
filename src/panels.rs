@@ -1549,9 +1549,7 @@ pub fn menus() -> Vec<Menu> {
         Menu {
             name: "gx".into(),
             items: vec![
-                #[cfg(all(target_os = "macos", feature = "macos-updates"))]
                 MenuItem::action("Check for Updates…", CheckForUpdates),
-                #[cfg(all(target_os = "macos", feature = "macos-updates"))]
                 MenuItem::separator(),
                 MenuItem::action("Settings…", OpenSettings),
                 MenuItem::action("Keyboard Shortcuts…", OpenShortcuts),
