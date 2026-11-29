@@ -175,11 +175,11 @@ It's a good model for your own servers: a few small tools, short text results, a
 
 A ref keeps naming the same element for as long as it stays on the page, so the agent doesn't need to list the page again before every action. Ref numbers are never reused, even after a navigation, so a ref from an old page fails with a clear error instead of hitting something else. If a framework replaces an element, its old ref fails and the agent must call `browser_find` again.
 
-The panel streams a Chromium page over CDP. Clicks and key presses are trusted Chromium input events. Browser calls execute in order so typing, clicking and navigation cannot race with another agent call. A fallback to script input is reported in the result.
+The panel is the system web view (WKWebView on macOS, WebView2 on Windows, WebKitGTK on Linux). On macOS clicks and key presses are real AppKit events, so pages see trusted input; elsewhere gx sends script events. Browser calls execute in order so typing, clicking and navigation cannot race with another agent call. A fallback to script input is reported in the result. `browser_console` and `browser_network` come from a script gx adds to each page: they see console output, uncaught errors, `fetch`, `XMLHttpRequest` (with response bodies) and the resources the page loaded. They don't see requests made by workers or iframes, and they see nothing on `data:` pages.
 
-Each conversation uses an isolated browser context. Popups stay in separate tabs and retain their browser-defined relationship to the opener. JavaScript alerts, confirmations and prompts appear in the panel for the user to answer.
+Pages a link opens in a new window open in a new tab of the panel; they don't keep a `window.opener` link to the page that opened them. JavaScript alerts, confirmations and prompts appear as native sheets for the user to answer (macOS); while one is open, browser calls report that the page is waiting.
 
-Use **Browser: sign in** in the command palette to sign in directly while agent access is paused. Sign-ins are shared by tabs in that conversation and end when the conversation's browser context closes. Starting or loading another conversation closes the old context and rotates its MCP credential.
+Use **Browser: sign in** in the command palette to sign in directly while agent access is paused. Sign-ins are kept in the system web view's store for gx, like a normal browser's, so they last across conversations. Starting or loading another conversation closes the panel's tabs and rotates its MCP credential.
 
 To try the tools by hand while working on gx, start it with `GX_PRINT_BROWSER_MCP=1`; it prints the server's address and token to the terminal.
 
@@ -194,7 +194,7 @@ A panel is a web page the extension serves, shown in its own dock (the right one
 ```
 
 - gx runs the command when you press **Open**, in the extension's folder, with `{dir}` and `{port}` filled in and the port also in `GX_PANEL_PORT`. Serve the page on `127.0.0.1` at that port; gx waits up to 20 seconds for it to listen.
-- The page runs in gx's headless Chromium, in a browser context of its own, so it never sees the browser panel's sign-ins. Clicks, scrolling and typing reach it as they do in the browser panel.
+- The page runs in a web view of its own with a private, in-memory data store, so it never sees the browser panel's sign-ins. Clicks, scrolling and typing go to it directly, as in the browser panel.
 - gx gives the page its look: a `<style id="gx-theme">` with CSS custom properties, kept current when you change theme or text size (a `gx-theme` event fires on `window` when it does), and `prefers-color-scheme` set to match. Style the page with them so it fits the app: `--gx-bg`, `--gx-surface`, `--gx-hover`, `--gx-border`, `--gx-text`, `--gx-body`, `--gx-muted`, `--gx-faint`, `--gx-accent`, `--gx-on-accent`, `--gx-danger`, `--gx-font`, `--gx-mono`, `--gx-font-size`, `--gx-small`, `--gx-radius` and `--gx-zoom`. It also sets `html, body` to gx's background, text colour, font and size, which your own CSS can build on. Give each property a fallback (`var(--gx-bg, #fff)`) so the page still looks right in a plain browser.
 - Output goes to `panel.log` in the extension's folder. If the process stops, the panel shows the end of the log and a **Restart** button.
 - Closing the panel with × stops the process, and so does quitting gx. Opening another tool in the same dock only hides it.
