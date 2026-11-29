@@ -2404,14 +2404,20 @@ name = "gx"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "async-channel 2.5.0",
  "base64 0.22.1",
+ "cc",
  "dirs 5.0.1",
+ "flate2",
  "gpui",
  "image",
  "notify-rust",
  "rand 0.8.8",
+ "regex",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "trash",
  "tungstenite",
  "ureq",
@@ -2419,6 +2425,8 @@ dependencies = [
  "which",
  "windows-sys 0.61.2",
  "zip",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

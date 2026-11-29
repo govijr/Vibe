@@ -1,0 +1,55 @@
+{
+  "extensions": [
+    {
+      "id": "ios-simulator",
+      "name": "iOS Simulator",
+      "description": "See a simulator's screen live in a panel, and let the agent boot, screenshot, open URLs and launch apps on it.",
+      "author": "gx",
+      "reviewed": true,
+      "needs": ["python3", "xcrun"],
+      "files": ["extensions/ios-simulator/server.py"],
+      "server": { "command": "python3", "args": ["{dir}/server.py"] },
+      "panel": { "command": "python3", "args": ["{dir}/server.py", "--panel", "{port}"] }
+    },
+    {
+      "id": "memory",
+      "name": "Memory",
+      "description": "A knowledge graph the agent can store facts in and recall them from across conversations.",
+      "author": "Model Context Protocol",
+      "reviewed": true,
+      "needs": ["npx"],
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/memory",
+      "server": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-memory"] }
+    },
+    {
+      "id": "sequential-thinking",
+      "name": "Sequential Thinking",
+      "description": "Lets the agent work through hard problems step by step, revising earlier steps as it goes.",
+      "author": "Model Context Protocol",
+      "reviewed": true,
+      "needs": ["npx"],
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/sequentialthinking",
+      "server": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-sequential-thinking"] }
+    },
+    {
+      "id": "fetch",
+      "name": "Fetch",
+      "description": "Fetch a web page and return it as Markdown, without opening the browser panel.",
+      "author": "Model Context Protocol",
+      "reviewed": true,
+      "needs": ["uvx"],
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/fetch",
+      "server": { "command": "uvx", "args": ["mcp-server-fetch"] }
+    },
+    {
+      "id": "time",
+      "name": "Time",
+      "description": "Current time and time zone conversions.",
+      "author": "Model Context Protocol",
+      "reviewed": true,
+      "needs": ["uvx"],
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/time",
+      "server": { "command": "uvx", "args": ["mcp-server-time"] }
+    }
+  ]
+}

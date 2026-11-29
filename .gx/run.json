@@ -1,4 +1,8 @@
 {
-  "command": "cargo run",
-  "label": "Run"
+  "targets": [
+    {
+      "name": "gx app",
+      "command": "cargo run"
+    }
+  ]
 }

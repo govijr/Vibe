@@ -87,6 +87,9 @@ On Windows use `python` and install Inno Setup 6 to create the installer.
 Outputs go to `target/packages` with SHA-256 checksums:
 
 - macOS: app bundle, archive and drag-to-Applications DMG, signed ad hoc.
+  `python3 packaging/package.py --with-updater` also embeds Sparkle and emits
+  the ZIP used by the macOS update feed. This remains an ad-hoc build until a
+  Developer ID signature and notarization are applied.
 - Linux: archive with the executable, desktop entry and icon; Debian/Ubuntu
   also get a `.deb` when `dpkg-deb` and `dpkg-shlibdeps` are installed (`dpkg-dev`).
 - Windows: portable ZIP and per-user installer with a Start menu shortcut.

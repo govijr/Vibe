@@ -4,7 +4,17 @@ gx gives agents new abilities through **MCP servers**: small programs that offer
 
 The built-in browser works the same way: gx runs its own MCP server, and that's how an agent opens pages, reads them and clicks around in the browser panel.
 
-> **Coming later:** extensions that add their own panel to gx, like the browser has, plus a manifest to install them with. For now an extension is an MCP server, and it shows its results in the conversation.
+An extension can also have a [panel](#panels): a web page gx shows in a dock, next to the browser and terminal.
+
+## The Extensions panel
+
+Click the puzzle piece in the top bar (or press ⇧⌘X) to open it.
+
+- **Browse** lists the gx catalog. **Install** shows the command it will run, then adds the extension to `~/.gx/mcp.json` and puts any files it ships in `~/.gx/extensions/<id>/`. Start a new conversation to use it.
+- **Installed** is the same list as Settings → Tools, with an On/Off switch for each server and **Open** for each one with a panel. In Browse, installed extensions with a panel show **Open** too, and ones whose catalog entry gained a panel show **Update**, which refreshes their files and leaves your `mcp.json` entry alone.
+- **Create** either fills in the message box so the agent builds an extension for you, or copies the template to `~/.gx/extensions/my-extension/` and adds it to your tools.
+
+The catalog is `index.json` in the public [gx-extensions](https://github.com/govijr/gx-extensions) repository, read from GitHub. To list your extension, add an entry there with a pull request; its README describes the fields. [`catalog/index.json`](../catalog/index.json) here is the copy built into gx for when GitHub can't be reached: update it when releasing, along with `BUNDLED_FILES` in `src/extensions.rs` for any files an entry ships.
 
 ## Contents
 
@@ -13,6 +23,7 @@ The built-in browser works the same way: gx runs its own MCP server, and that's 
 - [Writing tools agents use well](#writing-tools-agents-use-well)
 - [Testing](#testing)
 - [The built-in browser tools](#the-built-in-browser-tools)
+- [Panels](#panels)
 - [Example: iOS Simulator](#example-ios-simulator)
 - [Using an agent to build extensions](#using-an-agent-to-build-extensions)
 - [Reference](#reference)
@@ -174,6 +185,23 @@ To try the tools by hand while working on gx, start it with `GX_PRINT_BROWSER_MC
 
 gx serves MCP over HTTP on `127.0.0.1`, on a random port, with a credential scoped to the conversation. Browser-origin requests are rejected, and access is checked when a call is admitted. Disabling browser access or taking control cancels queued and active browser calls.
 
+## Panels
+
+A panel is a web page the extension serves, shown in its own dock (the right one by default; drag its grip to move it). Declare it in `~/.gx/extensions/<id>/gx-extension.json`, where `<id>` is the extension's name in `mcp.json`:
+
+```json
+{ "name": "iOS Simulator", "panel": { "command": "python3", "args": ["{dir}/server.py", "--panel", "{port}"] } }
+```
+
+- gx runs the command when you press **Open**, in the extension's folder, with `{dir}` and `{port}` filled in and the port also in `GX_PANEL_PORT`. Serve the page on `127.0.0.1` at that port; gx waits up to 20 seconds for it to listen.
+- The page runs in gx's headless Chromium, in a browser context of its own, so it never sees the browser panel's sign-ins. Clicks, scrolling and typing reach it as they do in the browser panel.
+- gx gives the page its look: a `<style id="gx-theme">` with CSS custom properties, kept current when you change theme or text size (a `gx-theme` event fires on `window` when it does), and `prefers-color-scheme` set to match. Style the page with them so it fits the app: `--gx-bg`, `--gx-surface`, `--gx-hover`, `--gx-border`, `--gx-text`, `--gx-body`, `--gx-muted`, `--gx-faint`, `--gx-accent`, `--gx-on-accent`, `--gx-danger`, `--gx-font`, `--gx-mono`, `--gx-font-size`, `--gx-small`, `--gx-radius` and `--gx-zoom`. It also sets `html, body` to gx's background, text colour, font and size, which your own CSS can build on. Give each property a fallback (`var(--gx-bg, #fff)`) so the page still looks right in a plain browser.
+- Output goes to `panel.log` in the extension's folder. If the process stops, the panel shows the end of the log and a **Restart** button.
+- Closing the panel with × stops the process, and so does quitting gx. Opening another tool in the same dock only hides it.
+- The panel and the agent's MCP server are separate processes. Keep shared state somewhere both can see it (the simulator itself, a file, a local database).
+
+In a catalog entry, `panel` has the same shape, and installing writes the manifest for you.
+
 ## Example: iOS Simulator
 
 [`examples/ios-simulator/server.py`](../examples/ios-simulator/server.py) gives the agent the iOS Simulator. It's the template plus five tools on top of `xcrun simctl`:
@@ -190,7 +218,7 @@ gx serves MCP over HTTP on `127.0.0.1`, on a random port, with a credential scop
 { "mcpServers": { "ios-simulator": { "command": "python3", "args": ["/path/to/gx/examples/ios-simulator/server.py"] } } }
 ```
 
-Tapping and typing on the simulator need an extra tool such as [idb](https://fbidb.io); add them as more `@tool` functions that call it. An Android version follows the same pattern with `adb`: `adb exec-out screencap -p` for screenshots, and `adb shell input tap X Y` and `adb shell input text …` for input.
+Its panel (`server.py --panel PORT`) shows the simulator's screen, refreshed about twice a second, with a device picker and buttons to boot, shut down, open a URL and launch an app. What the agent does through the tools shows up there too, since both drive the same simulator. Clicking the screen, typing and the Home button need [idb](https://fbidb.io) (`brew install idb-companion && pipx install fb-idb`); without it the panel only watches. An Android version follows the same pattern with `adb`: `adb exec-out screencap -p` for screenshots, and `adb shell input tap X Y` and `adb shell input text …` for input.
 
 ## Using an agent to build extensions
 

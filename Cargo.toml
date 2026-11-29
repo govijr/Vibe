@@ -3,6 +3,10 @@ name = "gx"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = []
+macos-updates = []
+
 [dependencies]
 alacritty_terminal = "0.26.0"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
@@ -10,7 +14,13 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 base64 = "0.22"
 rand = "0.8"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+regex = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# zlib for terminal pictures (already built for gpui).
+flate2 = "1"
+zune-jpeg = "0.5"
+zune-core = "0.5"
+async-channel = "2"
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 dirs = "5.0.1"
 which = "6.0.3"
@@ -19,9 +29,16 @@ notify-rust = "4.11"
 ureq = "3"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 url = "2.5"
+sha2 = "0.10"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[build-dependencies]
+cc = "1"
 
 
 # The browser panel decodes every page frame; keep that fast in debug builds too.
