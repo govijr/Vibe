@@ -1,56 +1,69 @@
-//! The browser side panel: a page in headless Chromium (see `cdp`), drawn
-//! from the frames it streams, with gx's clicks, keys and scrolling passed
-//! through to it. The same on macOS, Linux and Windows.
+//! The browser side panel: the operating system's own web view (WKWebView on
+//! macOS, WebView2 on Windows, WebKitGTK on Linux, through wry), placed as a
+//! native view over the area the panel reserves for it.
+//!
+//! The OS draws and composites the page itself, so an idle page costs
+//! nothing and an animated one costs what it would in Safari or Edge: gx
+//! never copies, encodes or uploads page pictures.
+//!
+//! The agent drives the same view (see `browser_mcp`): page scripts find,
+//! read and check elements, and clicks and typing arrive as real AppKit
+//! events on macOS (see `native_input`), so pages see trusted input. An
+//! initialization script reports the console, errors, URL changes and the
+//! page's requests over wry's IPC channel for browser_console and
+//! browser_network.
 
 use std::{
+    cell::RefCell,
     collections::VecDeque,
-    path::PathBuf,
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc,
     },
     time::{Duration, Instant},
 };
 
-use gpui::{
-    canvas, div, img, prelude::*, relative, AnyElement, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, ImageSource, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, RenderImage, ScrollWheelEvent, StyledImage,
-    Window,
-};
-use serde_json::{json, Value};
+use gpui::{canvas, div, prelude::*, relative, AnyElement, Bounds, Context, KeyDownEvent, Pixels, RenderImage, Window};
+use serde_json::Value;
+use wry::{dpi, NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
 use crate::{
     browser_mcp::{self, Call},
-    cdp::{self, Page, StartError},
     editor::{Editor, PromptElement},
     theme::{px, rgb, rgba},
     Gx, ACCENT, BODY, FAINT, HOVER_BG, INK, MUTED,
 };
 
-/// What the page reported, in the terms the panel cares about.
+/// What a web view reports. Its callbacks run on the main thread but
+/// outside gpui, so they queue here and `drain` applies them.
 enum Event {
     Loading(String),
-    Started,
-    Navigated(String, bool),
-    Loaded,
+    Loaded(String),
+    /// The URL changed without a page load (pushState, a #fragment).
+    Url(String),
     Title(String),
-    DialogChanged,
-    /// An uncaught error, rejected promise or console.error on the page.
-    PageError(String),
-    Closed,
+    NewWindow(String),
+    /// The page took keyboard focus (a click or tab into it).
+    Focused,
+    Log { level: &'static str, source: String, text: String },
+    Net(Value),
 }
+
+type Events = Rc<RefCell<Vec<Event>>>;
 
 #[derive(Default)]
 pub struct Tab {
-    page: Option<Page>,
+    web: Option<WebView>,
+    events: Events,
+    /// Where a tab that has no view yet (a popup) starts.
+    start: Option<String>,
     pub url: String,
     pub title: String,
     pub loading: bool,
-    frame: Option<Arc<RenderImage>>,
-    metrics: Option<(i64, i64, f32)>,
-    casting: bool,
+    /// Errors the current page reported, newest last; cleared when a new page loads.
     pub page_errors: Vec<String>,
-    /// Console messages, uncaught errors and browser warnings, newest last.
+    /// Console messages and uncaught errors, newest last.
     console: VecDeque<LogLine>,
     /// Requests the page made, newest last.
     network: VecDeque<Request>,
@@ -60,11 +73,9 @@ pub struct Tab {
     /// The newest line or request browser_console / browser_network returned.
     console_read: u64,
     network_read: u64,
-    main_frame: String,
-    loader: String,
-    navigation_epoch: u64,
-    dialog: Option<Dialog>,
-    closed: bool,
+    /// Counts documents, so a request's body is only looked up in the page
+    /// that made it.
+    document: u64,
 }
 
 /// The most console lines and requests a tab keeps.
@@ -81,7 +92,10 @@ struct LogLine {
 
 struct Request {
     seq: u64,
-    id: String,
+    /// The page's own number for a fetch or XMLHttpRequest, whose body it
+    /// keeps; 0 for other resources.
+    id: u64,
+    document: u64,
     method: String,
     url: String,
     kind: String,
@@ -89,8 +103,7 @@ struct Request {
     mime: String,
     /// Why it failed, for requests that never got a response.
     error: Option<String>,
-    started: f64,
-    ended: Option<f64>,
+    ms: Option<f64>,
     bytes: Option<f64>,
 }
 
@@ -99,18 +112,23 @@ impl Request {
         self.error.is_some() || self.status.is_some_and(|s| s >= 400)
     }
 
+    fn done(&self) -> bool {
+        self.status.is_some() || self.error.is_some() || self.ms.is_some()
+    }
+
     fn line(&self) -> String {
         let outcome = match (&self.error, self.status) {
             (Some(e), _) => format!("FAILED {e}"),
             (None, Some(s)) => s.to_string(),
+            (None, None) if self.ms.is_some() => "done".into(),
             (None, None) => "pending".into(),
         };
         let mut line = format!("#{} {} {} → {}", self.seq, self.method, cut(&self.url, 160), outcome);
         if !self.kind.is_empty() {
             line.push_str(&format!(" [{}]", self.kind));
         }
-        if let Some(end) = self.ended {
-            line.push_str(&format!(" {:.0} ms", (end - self.started) * 1000.0));
+        if let Some(ms) = self.ms {
+            line.push_str(&format!(" {ms:.0} ms"));
         }
         if let Some(b) = self.bytes.filter(|b| *b > 0.0) {
             line.push_str(&format!(" {}", human_bytes(b)));
@@ -128,6 +146,13 @@ fn human_bytes(b: f64) -> String {
 }
 
 fn push_log(tab: &mut Tab, level: &'static str, source: &str, text: String) {
+    if level == "error" {
+        if tab.page_errors.last() != Some(&text) {
+            tab.page_errors.push(cut(&text, 2000));
+        }
+        let extra = tab.page_errors.len().saturating_sub(20);
+        tab.page_errors.drain(..extra);
+    }
     tab.next_seq += 1;
     tab.console.push_back(LogLine { seq: tab.next_seq, level, text, source: source.to_string() });
     while tab.console.len() > LOG_KEEP {
@@ -135,321 +160,134 @@ fn push_log(tab: &mut Tab, level: &'static str, source: &str, text: String) {
     }
 }
 
-/// Record console, log and network events for the agent's tools.
-fn record(tab: &mut Tab, method: &str, p: &Value) {
-    match method {
-        "Runtime.consoleAPICalled" => {
-            let level = match p["type"].as_str().unwrap_or_default() {
-                "error" | "assert" => "error",
-                "warning" => "warning",
-                "debug" => "debug",
-                "info" => "info",
-                _ => "log",
-            };
-            let text: Vec<String> = p["args"].as_array().map(|a| a.iter().map(remote_text).collect()).unwrap_or_default();
-            push_log(tab, level, "console", cut(&text.join(" "), 2000));
+/// A request the page script reported: one starting, one ending, or a
+/// finished resource (a script, image, stylesheet, the document itself).
+fn record_request(tab: &mut Tab, m: &Value) {
+    let num = |k: &str| m[k].as_f64();
+    let text = |k: &str| m[k].as_str().unwrap_or_default().to_string();
+    match m["ph"].as_str().unwrap_or_default() {
+        "end" => {
+            let id = m["id"].as_u64().unwrap_or(0);
+            let document = tab.document;
+            let Some(q) = tab.network.iter_mut().rev().find(|q| q.id == id && q.document == document) else { return };
+            q.status = m["status"].as_i64().filter(|s| *s > 0);
+            q.mime = text("mime");
+            q.error = m["error"].as_str().map(str::to_string);
+            q.ms = num("ms");
+            q.bytes = num("bytes");
+            return;
         }
-        "Runtime.exceptionThrown" => {
-            let d = &p["exceptionDetails"];
-            let text = d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("Uncaught error");
-            push_log(tab, "error", "exception", cut(text, 2000));
-        }
-        "Log.entryAdded" => {
-            let e = &p["entry"];
-            let level = match e["level"].as_str().unwrap_or_default() {
-                "error" => "error",
-                "warning" => "warning",
-                "verbose" => "debug",
-                _ => "info",
-            };
-            let mut text = e["text"].as_str().unwrap_or_default().to_string();
-            if let Some(url) = e["url"].as_str().filter(|u| !u.is_empty() && !text.contains(*u)) {
-                text = format!("{text} ({url})");
-            }
-            push_log(tab, level, e["source"].as_str().unwrap_or("browser"), cut(&text, 2000));
-        }
-        "Network.requestWillBeSent" => {
-            let id = p["requestId"].as_str().unwrap_or_default().to_string();
-            let r = &p["request"];
-            let url = r["url"].as_str().unwrap_or_default();
-            if url.starts_with("data:") {
-                return;
-            }
-            tab.next_seq += 1;
-            // A redirect reuses the request id; the old hop is kept as its own line.
-            if let Some(prev) = tab.network.iter_mut().rev().find(|q| q.id == id && q.status.is_none()) {
-                prev.status = p["redirectResponse"]["status"].as_i64();
-                prev.ended = p["timestamp"].as_f64();
-                prev.id.clear();
-            }
-            tab.network.push_back(Request {
-                seq: tab.next_seq,
-                id,
-                method: r["method"].as_str().unwrap_or("GET").to_string(),
-                url: url.to_string(),
-                kind: p["type"].as_str().unwrap_or_default().to_string(),
-                status: None,
-                mime: String::new(),
-                error: None,
-                started: p["timestamp"].as_f64().unwrap_or_default(),
-                ended: None,
-                bytes: None,
-            });
-            while tab.network.len() > LOG_KEEP {
-                tab.network.pop_front();
-            }
-        }
-        "Network.responseReceived" | "Network.loadingFinished" | "Network.loadingFailed" => {
-            let id = p["requestId"].as_str().unwrap_or_default();
-            let Some(q) = tab.network.iter_mut().rev().find(|q| q.id == id) else { return };
-            match method {
-                "Network.responseReceived" => {
-                    q.status = p["response"]["status"].as_i64();
-                    q.mime = p["response"]["mimeType"].as_str().unwrap_or_default().to_string();
-                }
-                "Network.loadingFinished" => {
-                    q.ended = p["timestamp"].as_f64();
-                    q.bytes = p["encodedDataLength"].as_f64();
-                }
-                _ => {
-                    q.ended = p["timestamp"].as_f64();
-                    let why = p["errorText"].as_str().unwrap_or("failed");
-                    q.error = Some(if p["canceled"].as_bool() == Some(true) { format!("{why} (canceled)") } else { why.to_string() });
-                }
-            }
-        }
-        _ => {}
+        "start" | "res" => {}
+        _ => return,
     }
-}
-
-struct Dialog {
-    kind: String,
-    message: String,
-    prompt: Editor,
-}
-
-#[derive(Default)]
-pub struct Browser {
-    pub tab: Tab,
-    tabs: Vec<Tab>,
-    popups: Vec<mpsc::Receiver<Result<Page, StartError>>>,
-    active_call: Option<ActiveCall>,
-    navigation: Option<Navigation>,
-    navigation_answers: Arc<Mutex<Vec<(u64, Result<Value, String>)>>>,
-    next_navigation: u64,
-    pub open: bool,
-    pub agent_paused: bool,
-    /// The page being opened in Chromium (which may be starting too).
-    starting: Option<mpsc::Receiver<Result<Page, StartError>>>,
-    /// Chromium being downloaded, when the machine has none.
-    downloading: Option<mpsc::Receiver<Result<PathBuf, String>>>,
-    /// A one-line status note over the page.
-    notice: Option<String>,
-    /// The display's scale, for starting Chromium.
-    scale: f32,
-    /// The last start failed; wait for the user (reload, download) before trying again.
-    failed: bool,
-    /// No Chromium-based browser was found.
-    no_browser: bool,
-    pub address: Editor,
-    pub editing_address: bool,
-    error: Option<String>,
-    /// Replaced pictures whose GPU textures are freed on the next paint.
-    retired: Vec<Arc<RenderImage>>,
-    /// Where the page is drawn, in window pixels, and the size and scale
-    /// the page was last told.
-    surface: Bounds<Pixels>,
-    /// The CSS cursor under the mouse, sampled from the page now and then.
-    hover_cursor: Arc<Mutex<String>>,
-    last_hover: Option<Instant>,
-    /// A mouse button held on the page, for drags.
-    held: Option<MouseButton>,
-    /// Text the page copied, for gx to put on the clipboard.
-    copied: Arc<Mutex<Option<String>>>,
-    /// Whether keys should go to the page rather than gx.
-    pub page_focused: bool,
-    /// Agent tool calls waiting for the page to exist.
-    queued: Vec<Call>,
-    /// Clicks, submits and key presses that are done; they wait a moment for
-    /// any page load they set off, so the agent's next read sees the new page.
-    settling: Vec<Settling>,
-    /// The next unused browser_find ref. Pages count on from here, so a ref
-    /// from an earlier page never names an element on this one.
-    next_ref: Arc<AtomicU64>,
-    /// Clicks, typing and key presses under way; see `Job`.
-    jobs: Vec<Job>,
-    next_job: u64,
-    /// Page script answers for jobs, by job id; filled from CDP's callbacks.
-    answers: Arc<Mutex<Vec<(u64, String)>>>,
-    /// The right-click menu, when one is showing.
-    menu: Option<Menu>,
-    /// What a right-click found under the mouse, once the page answers.
-    pending_menu: Arc<Mutex<Option<Menu>>>,
-    /// An image the menu copied, for gx to put on the clipboard.
-    copied_image: Arc<Mutex<Option<gpui::Image>>>,
-    devtools: Devtools,
-    /// Keys go to DevTools rather than the page (it was clicked last).
-    keys_to_devtools: bool,
-}
-
-/// Chromium's DevTools, docked under the page: another page in the same
-/// Chromium, attached to this one, streamed and driven like it.
-#[derive(Default)]
-struct Devtools {
-    open: bool,
-    starting: Option<mpsc::Receiver<Result<Page, StartError>>>,
-    page: Option<Page>,
-    error: Option<String>,
-    frame: Option<Arc<RenderImage>>,
-    retired: Vec<Arc<RenderImage>>,
-    surface: Bounds<Pixels>,
-    metrics: Option<(i64, i64, f32)>,
-    casting: bool,
-    held: Option<MouseButton>,
-    /// The element to select in Elements (a backend node id), once DevTools is up.
-    reveal: Arc<Mutex<Option<i64>>>,
-    revealing: Arc<AtomicBool>,
-    reveal_tries: u8,
-    next_reveal: Option<Instant>,
-}
-
-/// What was under the mouse at a right-click.
-#[derive(Clone, Default)]
-struct Menu {
-    /// Where the click was, in window pixels.
-    at: gpui::Point<Pixels>,
-    link: String,
-    image: String,
-    /// The image's box in the viewport (CSS pixels), for copying what's on screen.
-    image_rect: Option<[f64; 4]>,
-    editable: bool,
-    selection: String,
-}
-
-#[derive(Clone)]
-enum MenuAct {
-    Open(String),
-    OpenOutside(String),
-    CopyText(String),
-    CopyImage(String, Option<[f64; 4]>),
-    Cut,
-    Paste,
-    SelectAll,
-    Search(String),
-    Back,
-    Forward,
-    Reload,
-    Inspect,
-}
-
-/// Remembers each contextmenu event, so gx can tell whether the page showed
-/// its own menu (and cancelled the browser's).
-const CONTEXT_HOOK: &str = "if (!window.__gxContextHook) { window.__gxContextHook = true;\
-    addEventListener('contextmenu', e => { window.__gxContextEvent = e; }, true); }";
-
-/// What's under a right-click at (x, y): null when the page handles the
-/// click itself. Leaves the element in `__gxContextElement` for Inspect.
-fn menu_script(x: f64, y: f64) -> String {
-    format!(
-        "(() => {{ const ev = window.__gxContextEvent; window.__gxContextEvent = null;\
-           if (ev && ev.defaultPrevented) return null;\
-           const el = ev && ev.target && ev.target.nodeType === 1 ? ev.target : document.elementFromPoint({x}, {y});\
-           window.__gxContextElement = el;\
-           if (!el) return {{}};\
-           const a = el.closest('a[href]');\
-           let img = el.closest('img'); if (!img) {{ const pic = el.closest('picture'); if (pic) img = pic.querySelector('img'); }}\
-           const ed = el.isContentEditable || el.tagName === 'TEXTAREA' ||\
-             (el.tagName === 'INPUT' && !/^(button|submit|reset|checkbox|radio|file|image|range|color|hidden)$/i.test(el.type));\
-           const f = document.activeElement; let sel = '';\
-           try {{ sel = f && (f.tagName === 'INPUT' || f.tagName === 'TEXTAREA') && f.selectionStart != null ? f.value.slice(f.selectionStart, f.selectionEnd) : String(getSelection()); }} catch (_) {{}}\
-           const r = img && img.getBoundingClientRect();\
-           return {{ link: a ? a.href : '', image: img ? (img.currentSrc || img.src) : '', rect: r ? [r.x, r.y, r.width, r.height] : null, editable: ed, selection: sel.slice(0, 5000) }}; }})()"
-    )
-}
-
-/// Selects the right-clicked element in DevTools' Elements panel, from
-/// inside the DevTools frontend. Fails until the frontend has connected.
-fn reveal_script(node: i64) -> String {
-    format!(
-        "(async () => {{ const SDK = await import('devtools://devtools/bundled/core/sdk/sdk.js');\
-           const Common = await import('devtools://devtools/bundled/core/common/common.js');\
-           const t = SDK.TargetManager.TargetManager.instance().primaryPageTarget(); if (!t) throw new Error('not connected');\
-           const m = await t.model(SDK.DOMModel.DOMModel).pushNodesByBackendIdsToFrontend(new Set([{node}]));\
-           const n = m && m.get({node}); if (!n) throw new Error('no node'); await Common.Revealer.reveal(n); return 'ok'; }})()"
-    )
-}
-
-/// An image's bytes as something the clipboard can carry, if it's a format other apps paste.
-fn clipboard_image(bytes: Vec<u8>) -> Option<gpui::Image> {
-    let format = if bytes.starts_with(b"\x89PNG") {
-        gpui::ImageFormat::Png
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        gpui::ImageFormat::Jpeg
-    } else if bytes.starts_with(b"GIF8") {
-        gpui::ImageFormat::Gif
-    } else {
-        return None;
-    };
-    Some(gpui::Image::from_bytes(format, bytes))
-}
-
-fn base64_bytes(b64: &str) -> Option<Vec<u8>> {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()
-}
-
-/// Make a CDP mouse event for a page drawn at `origin`.
-pub(crate) fn mouse_event(origin: gpui::Point<Pixels>, held: Option<MouseButton>, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) -> Value {
-    let (x, y) = (f64::from(pos.x - origin.x), f64::from(pos.y - origin.y));
-    let name = |b: Option<MouseButton>| match b {
-        Some(MouseButton::Left) => "left",
-        Some(MouseButton::Right) => "right",
-        Some(MouseButton::Middle) => "middle",
-        _ => "none",
-    };
-    let buttons = match held {
-        Some(MouseButton::Left) => 1,
-        Some(MouseButton::Right) => 2,
-        Some(MouseButton::Middle) => 4,
-        _ => 0,
-    };
-    json!({"type": kind, "x": x, "y": y, "button": name(button), "buttons": buttons, "clickCount": clicks, "modifiers": cdp::modifier_bits(m)})
-}
-
-/// Send a mouse event to a page drawn at `origin`.
-pub(crate) fn send_mouse(page: &Page, origin: gpui::Point<Pixels>, held: Option<MouseButton>, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) {
-    page.send("Input.dispatchMouseEvent", mouse_event(origin, held, kind, pos, button, clicks, m));
-}
-
-pub(crate) fn send_wheel(page: &Page, origin: gpui::Point<Pixels>, ev: &ScrollWheelEvent) {
-    let d = ev.delta.pixel_delta(px(40.));
-    let (x, y) = (f64::from(ev.position.x - origin.x), f64::from(ev.position.y - origin.y));
-    page.send(
-        "Input.dispatchMouseEvent",
-        json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": -f64::from(d.x), "deltaY": -f64::from(d.y), "modifiers": cdp::modifier_bits(&ev.modifiers)}),
-    );
-}
-
-/// Keep a streamed page's viewport matched to where it's drawn, and its frames coming.
-pub(crate) fn fit(page: &Page, bounds: Bounds<Pixels>, scale: f32, metrics: &mut Option<(i64, i64, f32)>, casting: &mut bool) {
-    let (w, h) = (f32::from(bounds.size.width).round() as i64, f32::from(bounds.size.height).round() as i64);
-    if w < 2 || h < 2 {
+    let url = text("url");
+    if url.is_empty() || url.starts_with("data:") || url.starts_with("blob:") {
         return;
     }
-    if *metrics != Some((w, h, scale)) {
-        page.send("Emulation.setDeviceMetricsOverride", json!({"width": w, "height": h, "deviceScaleFactor": scale, "mobile": false}));
-        *metrics = Some((w, h, scale));
-    }
-    if !*casting {
-        page.send("Page.startScreencast", json!({"format": "jpeg", "quality": 85, "maxWidth": 8192, "maxHeight": 8192, "everyNthFrame": 1}));
-        *casting = true;
+    tab.next_seq += 1;
+    let finished = m["ph"] == "res";
+    tab.network.push_back(Request {
+        seq: tab.next_seq,
+        id: if finished { 0 } else { m["id"].as_u64().unwrap_or(0) },
+        document: tab.document,
+        method: m["method"].as_str().unwrap_or("GET").to_string(),
+        url,
+        kind: text("type"),
+        status: m["status"].as_i64().filter(|s| *s > 0),
+        mime: String::new(),
+        error: None,
+        ms: if finished { num("ms") } else { None },
+        bytes: if finished { num("bytes") } else { None },
+    });
+    while tab.network.len() > LOG_KEEP {
+        tab.network.pop_front();
     }
 }
 
+/// Runs in every page's top frame before its own scripts: tells gx when the
+/// page takes focus, changes URL, logs, fails, or makes a request.
+const PAGE_HOOKS: &str = r#"(() => {
+  if (window.__gxHooked) return; window.__gxHooked = true;
+  const ipc = window.ipc;
+  const post = (m) => { try { ipc.postMessage(JSON.stringify(m)); } catch (_) {} };
+  const text = (x) => {
+    if (x && x.stack) return String(x.stack);
+    if (x && typeof x === 'object') { try { return JSON.stringify(x); } catch (_) { return String(x); } }
+    return String(x);
+  };
+  const say = (level, source, t) => post({ k: 'log', level, source, text: String(t).slice(0, 2000) });
+  addEventListener('mousedown', () => post({ k: 'focus' }), true);
+  addEventListener('focusin', () => post({ k: 'focus' }), true);
+  for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
+    const orig = console[level];
+    console[level] = function (...a) { say(level === 'warn' ? 'warning' : level, 'console', a.map(text).join(' ')); return orig.apply(this, a); };
+  }
+  addEventListener('error', (e) => {
+    const el = e.target;
+    if (el && el !== window && (el.src || el.href)) { say('error', 'network', 'Failed to load ' + (el.src || el.href)); return; }
+    say('error', 'exception', (e.error && e.error.stack) || e.message || 'Uncaught error');
+  }, true);
+  addEventListener('unhandledrejection', (e) => say('error', 'exception', 'Unhandled rejection: ' + text(e.reason)));
+  addEventListener('securitypolicyviolation', (e) => say('error', 'security', 'Blocked ' + e.blockedURI + ' (' + e.violatedDirective + ')'));
+  const moved = () => post({ k: 'url', url: location.href });
+  for (const f of ['pushState', 'replaceState']) {
+    const orig = history[f];
+    history[f] = function (...a) { const r = orig.apply(this, a); moved(); return r; };
+  }
+  addEventListener('popstate', moved);
+  addEventListener('hashchange', moved);
+
+  let n = 0;
+  const bodies = new Map();
+  const keep = (id, body) => { bodies.set(id, body.slice(0, 200000)); if (bodies.size > 40) bodies.delete(bodies.keys().next().value); };
+  Object.defineProperty(window, '__gxNet', { value: { body: (id) => (bodies.has(id) ? bodies.get(id) : null) } });
+  const textual = (mime) => !mime || /json|text|javascript|xml|html|css|form/.test(mime);
+  const abs = (u) => { try { return new URL(u, location.href).href; } catch (_) { return String(u); } };
+  const fetch0 = window.fetch;
+  if (fetch0) window.fetch = function (input, init) {
+    const id = ++n, t0 = performance.now();
+    const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+    post({ k: 'net', ph: 'start', id, method, url: abs(typeof input === 'string' ? input : (input && input.url) || input), type: 'fetch' });
+    return fetch0.apply(this, arguments).then((r) => {
+      const mime = (r.headers.get('content-type') || '').split(';')[0];
+      post({ k: 'net', ph: 'end', id, status: r.status, mime, ms: performance.now() - t0, bytes: +r.headers.get('content-length') || null });
+      if (textual(mime)) r.clone().text().then((b) => keep(id, b), () => {});
+      return r;
+    }, (e) => { post({ k: 'net', ph: 'end', id, error: String((e && e.message) || e), ms: performance.now() - t0 }); throw e; });
+  };
+  const X = XMLHttpRequest.prototype, open0 = X.open, send0 = X.send;
+  X.open = function (method, url) { this.__gx = { method: String(method || 'GET').toUpperCase(), url: abs(url) }; return open0.apply(this, arguments); };
+  X.send = function () {
+    const q = this.__gx;
+    if (q) {
+      const id = ++n, t0 = performance.now();
+      post({ k: 'net', ph: 'start', id, method: q.method, url: q.url, type: 'xhr' });
+      this.addEventListener('loadend', () => {
+        const mime = (this.getResponseHeader('content-type') || '').split(';')[0];
+        post({ k: 'net', ph: 'end', id, status: this.status, mime, ms: performance.now() - t0,
+               error: this.status ? undefined : 'no response', bytes: +this.getResponseHeader('content-length') || null });
+        if (textual(mime) && (this.responseType === '' || this.responseType === 'text')) keep(id, this.responseText || '');
+      });
+    }
+    return send0.apply(this, arguments);
+  };
+  try {
+    new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) {
+        if (e.initiatorType === 'fetch' || e.initiatorType === 'xmlhttprequest') continue;
+        post({ k: 'net', ph: 'res', url: e.name, type: e.initiatorType, status: e.responseStatus || null, ms: e.duration, bytes: e.transferSize || null });
+      }
+    }).observe({ type: 'resource', buffered: true });
+  } catch (_) {}
+  addEventListener('load', () => {
+    const d = performance.getEntriesByType('navigation')[0];
+    if (d) post({ k: 'net', ph: 'res', url: d.name, type: 'document', status: d.responseStatus || null, ms: d.duration, bytes: d.transferSize || null });
+  }, { once: true });
+})();"#;
+
 /// A click, typing or key press. Each takes turns between page script (to
-/// find the element and check the result) and real input sent over CDP (so
-/// the page sees trusted events), so it runs as a small state machine
-/// `service` steps.
+/// find the element and check the result) and real input (so the page sees
+/// trusted events), so it runs as a small state machine `service` steps.
 struct Job {
     id: u64,
     kind: JobKind,
@@ -480,7 +318,7 @@ enum JobKind {
 }
 
 struct Settling {
-    reply: mpsc::Sender<Result<String, String>>,
+    reply: Reply,
     text: String,
     before: Marks,
     /// Answer no sooner than this, in case a navigation is about to start.
@@ -490,6 +328,8 @@ struct Settling {
 
 type Reply = mpsc::Sender<Result<String, String>>;
 
+/// The one agent call being worked on. Calls run one at a time, so typing,
+/// clicking and navigating never race each other.
 struct ActiveCall {
     reply: Reply,
     result: mpsc::Receiver<Result<String, String>>,
@@ -497,266 +337,136 @@ struct ActiveCall {
     deadline: Instant,
 }
 
-struct Navigation {
-    id: u64,
-    reply: Option<Reply>,
-    deadline: Instant,
-    response: Option<Value>,
-    previous_loader: String,
-    destination: String,
-}
+#[cfg(target_os = "macos")]
+type TextSwitches = crate::native_input::Substitutions;
+#[cfg(not(target_os = "macos"))]
+struct TextSwitches;
 
-/// Selected text in the page: a field's selection, or the document's.
-/// With `cut`, an editable selection is deleted too.
-fn selection_script(cut: bool) -> String {
-    format!(
-        "(() => {{ const a = document.activeElement; let t = '';\
-           if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') && a.selectionStart != null) t = a.value.slice(a.selectionStart, a.selectionEnd);\
-           else t = String(getSelection());\
-           if ({cut} && t && (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable))) document.execCommand('delete');\
-           return t; }})()"
-    )
-}
-
-fn configure_page(page: &Page) {
-    page.send("Runtime.enable", json!({}));
-    page.send("Log.enable", json!({}));
-    // Buffers keep recent response bodies for browser_network's details.
-    page.send("Network.enable", json!({"maxTotalBufferSize": 20_000_000, "maxResourceBufferSize": 5_000_000}));
-    page.send("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
-    page.send("Page.addScriptToEvaluateOnNewDocument", json!({"source": CONTEXT_HOOK}));
-    page.send("Runtime.evaluate", json!({"expression": CONTEXT_HOOK}));
-    if !page.user_agent().is_empty() {
-        page.send("Emulation.setUserAgentOverride", json!({"userAgent": page.user_agent()}));
-    }
-}
-
-fn tab_events(tab: &mut Tab, popups: &mut Vec<mpsc::Receiver<Result<Page, StartError>>>) -> Vec<Event> {
-    let Some(arrived) = tab.page.as_ref().map(Page::events) else { return Vec::new() };
-    for (method, p) in &arrived {
-        record(tab, method, p);
-    }
-    let Some(page) = &tab.page else { return Vec::new() };
-    let target = page.target.clone();
-    let mut events = Vec::new();
-    for (method, p) in arrived {
-        let main = p["frameId"].as_str() == Some(&tab.main_frame);
-        match method.as_str() {
-            "Page.frameStartedNavigating" if main => tab.navigation_epoch += 1,
-            "gx.frameState" | "gx.loaded" if p["epoch"].as_u64() != Some(tab.navigation_epoch) => {}
-            "Page.frameRequestedNavigation" if main => events.push(Event::Loading(p["url"].as_str().unwrap_or_default().into())),
-            "Page.frameStartedLoading" if main => events.push(Event::Started),
-            "Page.frameNavigated" | "gx.frameState" if p["frame"]["parentId"].is_null() => {
-                let f = &p["frame"];
-                tab.main_frame = f["id"].as_str().unwrap_or_default().to_string();
-                let loader = f["loaderId"].as_str().unwrap_or_default().to_string();
-                let new_document = tab.loader != loader;
-                tab.loader = loader;
-                let url = f["unreachableUrl"].as_str().unwrap_or_else(|| f["url"].as_str().unwrap_or_default());
-                events.push(Event::Navigated(format!("{}{}", url, f["urlFragment"].as_str().unwrap_or_default()), new_document));
-            }
-            "Page.navigatedWithinDocument" if main => events.push(Event::Navigated(p["url"].as_str().unwrap_or_default().into(), false)),
-            "Page.frameStoppedLoading" if main => {
-                events.push(Event::Loaded);
-                // Reconcile the committed document even if its navigation event was missed.
-                let handle = page.handle();
-                let epoch = tab.navigation_epoch;
-                page.call("Page.getFrameTree", json!({}), move |result| {
-                    if let Ok(tree) = result {
-                        handle.emit("gx.frameState", json!({"frame": tree["frameTree"]["frame"], "epoch": epoch}));
-                    }
-                });
-            }
-            "gx.loaded" => events.push(Event::Loaded),
-            "Page.javascriptDialogOpening" => {
-                let mut prompt = Editor::default();
-                prompt.set_text(p["defaultPrompt"].as_str().unwrap_or_default());
-                tab.dialog = Some(Dialog {
-                    kind: p["type"].as_str().unwrap_or("alert").to_string(),
-                    message: p["message"].as_str().unwrap_or_default().to_string(),
-                    prompt,
-                });
-                events.push(Event::DialogChanged);
-            }
-            "Page.javascriptDialogClosed" => {
-                tab.dialog = None;
-                events.push(Event::DialogChanged);
-            }
-            "Runtime.exceptionThrown" => {
-                let d = &p["exceptionDetails"];
-                let text = d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("Uncaught error");
-                events.push(Event::PageError(text.to_string()));
-            }
-            "Runtime.consoleAPICalled" if p["type"] == "error" || p["type"] == "assert" => {
-                let parts: Vec<String> = p["args"]
-                    .as_array()
-                    .map(|a| a.iter().map(remote_text).collect())
-                    .unwrap_or_default();
-                events.push(Event::PageError(parts.join(" ")));
-            }
-            "Target.targetInfoChanged" | "Target.targetCreated" => {
-                let info = &p["targetInfo"];
-                let id = info["targetId"].as_str().unwrap_or_default();
-                if id == target {
-                    events.push(Event::Title(info["title"].as_str().unwrap_or_default().into()));
-                } else if info["type"] == "page" && info["openerId"].as_str() == Some(&target) && method == "Target.targetCreated" {
-                    popups.push(page.popup(id.to_string()));
-                }
-            }
-            "Target.targetDestroyed" if p["targetId"].as_str() == Some(&target) => events.push(Event::Closed),
-            "Inspector.targetCrashed" => events.push(Event::PageError("The page crashed".into())),
-            "gx.closed" | "Inspector.detached" => events.push(Event::Closed),
-            _ => {}
-        }
-    }
-    events
+#[derive(Default)]
+pub struct Browser {
+    pub tab: Tab,
+    /// Other tabs (pages a link or the agent opened in a new window), oldest first.
+    tabs: Vec<Tab>,
+    pub open: bool,
+    pub agent_paused: bool,
+    pub address: Editor,
+    pub editing_address: bool,
+    /// Where the view was last put, and whether it's showing.
+    placed: Option<Bounds<Pixels>>,
+    visible: bool,
+    error: Option<String>,
+    /// A one-line status note over the page.
+    notice: Option<String>,
+    /// Whether keys go to the page rather than gx.
+    pub page_focused: bool,
+    /// Agent tool calls waiting their turn, or for the view to exist.
+    queued: Vec<Call>,
+    active_call: Option<ActiveCall>,
+    /// Navigations waiting for the page to finish loading.
+    load_waiters: Vec<(Reply, Instant)>,
+    /// Clicks, submits and key presses that are done; they wait a moment for
+    /// any page load they set off, so the agent's next read sees the new page.
+    settling: Vec<Settling>,
+    /// The next unused browser_find ref. Pages count on from here, so a ref
+    /// from an earlier page never names an element on this one.
+    next_ref: Arc<AtomicU64>,
+    /// Clicks, typing and key presses under way; see `Job`.
+    jobs: Vec<Job>,
+    next_job: u64,
+    /// Page script answers for jobs, by job id; filled from wry's callbacks.
+    answers: Arc<std::sync::Mutex<Vec<(u64, String)>>>,
+    /// browser_eval calls waiting for their promise: id, reply, when to
+    /// look again, and when to give up.
+    evals: Vec<(u64, Reply, Instant, Instant)>,
+    /// What the page answered when gx looked: (id, the result as JSON, or null).
+    eval_answers: Arc<std::sync::Mutex<Vec<(u64, String)>>>,
+    next_eval: u64,
+    /// Until then, the page taking focus is the agent's doing, not the
+    /// user's, so gx keeps the keyboard.
+    agent_input_until: Option<Instant>,
+    /// macOS text substitutions switched off while the agent types.
+    text_switches: Option<TextSwitches>,
+    /// Screenshot areas the page measured, waiting for the main thread to
+    /// picture them: (area, element ref, full page asked for, reply).
+    shots: Arc<std::sync::Mutex<Vec<(Value, u64, bool, Reply)>>>,
 }
 
 impl Browser {
     /// The page's last picture, for the workspace switcher's thumbnails.
+    /// The OS draws the page now, so there's no picture to hand out.
     pub fn snapshot(&self) -> Option<Arc<RenderImage>> {
-        self.tab.frame.clone()
+        None
     }
 
-    /// Pick up the page's and DevTools' newest frames, and nothing else; the
-    /// window calls this as soon as a frame is decoded. Returns true when
-    /// there's a new picture to draw.
-    pub fn take_frames(&mut self) -> bool {
-        let mut changed = false;
-        if let Some(f) = self.tab.page.as_ref().and_then(Page::take_frame) {
-            if let Some(old) = self.tab.frame.replace(f.image) {
-                self.retired.push(old);
-            }
-            changed = true;
-        }
-        let d = &mut self.devtools;
-        if let Some(f) = d.page.as_ref().and_then(Page::take_frame) {
-            if let Some(old) = d.frame.replace(f.image) {
-                d.retired.push(old);
-            }
-            changed = true;
-        }
-        changed
-    }
-
-    /// Apply what the page reported. Returns true when something changed.
+    /// Apply what the pages reported. Returns true when something changed.
     pub fn drain(&mut self) -> bool {
-        let mut changed = self.poll_start();
-        changed |= self.drain_devtools();
-        if let Some(m) = self.pending_menu.lock().unwrap().take() {
-            self.menu = Some(m);
-            changed = true;
-        }
-        changed |= self.drain_tabs();
-        let Some(page) = &self.tab.page else { return changed };
-        if let Some(f) = page.take_frame() {
-            if let Some(old) = self.tab.frame.replace(f.image) {
-                self.retired.push(old);
+        let mut changed = false;
+        // Background tabs only keep their title, address and logs current.
+        for tab in &mut self.tabs {
+            let events: Vec<Event> = tab.events.borrow_mut().drain(..).collect();
+            for e in events {
+                changed = true;
+                match e {
+                    Event::Loading(url) => { tab.loading = true; tab.url = url; }
+                    Event::Loaded(url) => { tab.loading = false; tab.url = url; }
+                    Event::Url(url) => tab.url = url,
+                    Event::Title(t) => tab.title = t,
+                    Event::Log { level, source, text } => push_log(tab, level, &source, text),
+                    Event::Net(m) => record_request(tab, &m),
+                    Event::NewWindow(_) | Event::Focused => {}
+                }
             }
-            changed = true;
         }
-        let events = tab_events(&mut self.tab, &mut self.popups);
+        let events: Vec<Event> = self.tab.events.borrow_mut().drain(..).collect();
         changed |= !events.is_empty();
         for e in events {
             match e {
+                // The empty start page isn't a load anyone asked for.
+                Event::Loading(url) | Event::Loaded(url) if url == "about:blank" && self.tab.url != "about:blank" => {}
                 Event::Loading(url) => {
+                    self.tab.page_errors.clear();
+                    self.tab.document += 1;
                     self.tab.loading = true;
                     self.set_url(url);
                 }
-                Event::Started => self.tab.loading = true,
-                Event::Navigated(url, new_document) => {
-                    if new_document { self.tab.page_errors.clear(); }
-                    self.set_url(url);
-                }
-                Event::Loaded => self.tab.loading = false,
-                Event::Title(t) => self.tab.title = t,
-                Event::DialogChanged => {}
-                Event::PageError(text) => {
-                    if self.tab.page_errors.last() != Some(&text) {
-                        self.tab.page_errors.push(text);
-                    }
-                    let extra = self.tab.page_errors.len().saturating_sub(20);
-                    self.tab.page_errors.drain(..extra);
-                }
-                Event::Closed => {
-                    self.devtools = Devtools::default();
-                    self.keys_to_devtools = false;
-                    self.menu = None;
-                    self.cancel_calls("The browser tab closed");
-                    self.tab.closed = true;
-                    self.tab.page = None;
-                    self.tab.casting = false;
-                    self.tab.metrics = None;
-                    self.failed = true;
+                Event::Loaded(url) => {
                     self.tab.loading = false;
-                    self.error = Some("The browser stopped. Press ↻ to start it again.".into());
-                    break;
+                    self.set_url(url);
+                    for (reply, _) in self.load_waiters.drain(..) {
+                        let _ = reply.send(Ok(format!("Loaded {}", self.tab.url)));
+                    }
                 }
+                Event::Url(url) => self.set_url(url),
+                Event::Title(t) => self.tab.title = t,
+                Event::NewWindow(url) => self.open_tab(url),
+                // Focus the agent's input moved doesn't take the keyboard from the user.
+                Event::Focused if self.agent_input_until.is_some_and(|t| Instant::now() < t) => {}
+                Event::Focused => {
+                    self.page_focused = true;
+                    self.editing_address = false;
+                }
+                Event::Log { level, source, text } => push_log(&mut self.tab, level, &source, text),
+                Event::Net(m) => record_request(&mut self.tab, &m),
             }
         }
         changed
     }
 
-    /// Pick up a page that finished starting, or a finished download.
-    fn poll_start(&mut self) -> bool {
-        let mut changed = false;
-        if let Some(rx) = &self.downloading {
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.downloading = None;
-                    changed = true;
-                    match result {
-                        Ok(_) => {
-                            self.no_browser = false;
-                            self.failed = false;
-                            self.error = None;
-                        }
-                        Err(e) => self.error = Some(format!("Couldn't download Chromium: {e}")),
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => self.downloading = None,
-            }
+    /// A page opened a new window: show it in a new tab, keeping this one.
+    fn open_tab(&mut self, url: String) {
+        if let Some(active) = self.active_call.take() {
+            let _ = active.reply.send(Ok(format!("Opened {url} in a new browser tab. Call browser_find again.")));
         }
-        let Some(rx) = &self.starting else { return changed };
-        let result = match rx.try_recv() {
-            Ok(r) => r,
-            Err(mpsc::TryRecvError::Empty) => return changed,
-            Err(mpsc::TryRecvError::Disconnected) => Err(StartError::Failed("Chromium didn't start".into())),
-        };
-        self.starting = None;
-        match result {
-            Ok(page) => {
-                configure_page(&page);
-                self.tab.main_frame = page.frame_id.clone();
-                self.tab.page = Some(page);
-                self.error = None;
-                self.failed = false;
-                self.tab.metrics = None;
-                self.tab.casting = false;
-                if !self.tab.url.is_empty() {
-                    let url = self.tab.url.clone();
-                    self.navigate("open", &url, None);
-                }
-            }
-            Err(StartError::NoBrowser) => {
-                self.failed = true;
-                self.no_browser = true;
-                self.error = Some(if cdp::can_download() {
-                    "The browser panel runs on Chromium, and none was found (Chrome, Edge, Brave or Chromium). gx can download a copy just for itself.".into()
-                } else {
-                    "The browser panel runs on Chromium, and none was found. Install Chromium or Chrome, or set GX_CHROME to one.".into()
-                });
-            }
-            Err(StartError::Failed(e)) => {
-                self.failed = true;
-                self.error = Some(format!("Couldn't start the browser: {e}"));
-            }
-        }
-        true
+        self.jobs.clear();
+        self.settling.clear();
+        self.load_waiters.clear();
+        self.hide();
+        let new_tab = Tab { start: Some(url.clone()), url, loading: true, ..Tab::default() };
+        self.tabs.push(std::mem::replace(&mut self.tab, new_tab));
+        self.reset_tab_ui();
     }
 
-    /// Take tool calls from the agent. They run once the page exists.
+    /// Take tool calls from the agent. They run once the web view exists.
     pub fn enqueue(&mut self, calls: Vec<Call>) {
         self.queued.extend(calls);
     }
@@ -766,7 +476,14 @@ impl Browser {
     pub fn service(&mut self) -> bool {
         let now = Instant::now();
         let mut changed = false;
-        self.poll_navigation(now);
+        let url = self.tab.url.clone();
+        self.load_waiters.retain(|(reply, deadline)| {
+            if now < *deadline {
+                return true;
+            }
+            let _ = reply.send(Ok(format!("Still loading {url}; call browser_read in a moment")));
+            false
+        });
         if self.agent_paused {
             self.cancel_calls("Browser control is with the user");
             return false;
@@ -774,12 +491,15 @@ impl Browser {
         if self.active_call.as_ref().is_some_and(|call| call.cancelled.load(Ordering::Acquire) || now >= call.deadline) {
             self.cancel_calls("Browser action was cancelled or timed out");
         }
-        if self.tab.dialog.is_some() {
-            self.cancel_calls("The page is waiting for the user to answer a dialog");
+        if let Some((kind, message)) = page_dialog() {
+            self.cancel_calls(&format!("The page is waiting for the user to answer a {kind} dialog: {}", cut(&message, 300)));
             return false;
         }
         self.step_jobs(now);
-        let (loading, url) = (self.tab.loading, self.tab.url.clone());
+        self.poll_evals(now);
+        #[cfg(target_os = "macos")]
+        self.take_shots();
+        let loading = self.tab.loading;
         let mut settling = std::mem::take(&mut self.settling);
         settling.retain(|s| {
             let done = (now >= s.earliest && !loading) || now >= s.latest;
@@ -800,19 +520,27 @@ impl Browser {
         if self.active_call.is_some() || self.queued.is_empty() {
             return false;
         }
-        // The agent is using the browser: show it, which also starts the page.
+        // The agent is using the browser: show it, which also creates the view.
         if !self.open {
             self.open = true;
             changed = true;
         }
-        if self.tab.page.is_none() {
-            // A browser that can't start fails the calls rather than leaving them hanging.
-            if self.failed && self.starting.is_none() && self.downloading.is_none() {
-                let why = self.error.clone().unwrap_or_else(|| "The browser isn't available".into());
+        if self.tab.web.is_none() {
+            if let Some(e) = &self.error {
                 for call in self.queued.drain(..) {
-                    let _ = call.reply.send(Err(why.clone()));
+                    let _ = call.reply.send(Err(e.clone()));
                 }
                 return true;
+            }
+            // Start the new view on the page the agent asked for; loading
+            // anything first would race with it.
+            if let Some(first) = self.queued.iter().find(|c| c.tool == "browser_open") {
+                let target = normalize(first.args["url"].as_str().unwrap_or_default());
+                if !target.is_empty() && self.tab.url.is_empty() {
+                    self.tab.url = target.clone();
+                    self.address.set_text(&target);
+                    self.editing_address = false;
+                }
             }
             return true;
         }
@@ -827,12 +555,16 @@ impl Browser {
             let reply = proxy;
             match tool.as_str() {
                 "browser_open" => {
-                    let target = args["url"].as_str().unwrap_or_default().to_string();
-                    if normalize(&target).is_empty() {
+                    let target = normalize(args["url"].as_str().unwrap_or_default());
+                    if target.is_empty() {
                         let _ = reply.send(Err("No URL given".into()));
-                        return changed;
+                        break;
                     }
-                    self.navigate("open", &normalize(&target), Some(reply));
+                    // The view may have just started on this very page.
+                    if !(self.tab.url == target && self.tab.loading) {
+                        self.load(&target);
+                    }
+                    self.load_waiters.push((reply, now + Duration::from_secs(20)));
                     changed = true;
                 }
                 "browser_click" | "browser_type" | "browser_press" => {
@@ -855,18 +587,13 @@ impl Browser {
                     };
                     self.start_job(job, now);
                 }
+                "browser_navigate" => self.navigate_tool(&args, reply, now),
                 "browser_console" => {
                     let _ = reply.send(Ok(self.console_tool(&args)));
                 }
                 "browser_network" => self.network_tool(&args, reply),
                 "browser_screenshot" => self.screenshot_tool(&args, reply),
                 "browser_eval" => self.eval_tool(&args, reply),
-                "browser_navigate" => {
-                    match args["action"].as_str() {
-                        Some(action @ ("back" | "forward" | "reload")) => self.navigate(action, "", Some(reply)),
-                        _ => { let _ = reply.send(Err("action must be back, forward or reload".into())); }
-                    }
-                }
                 _ => {
                     let mut args = args;
                     let finds = tool == "browser_find";
@@ -876,12 +603,13 @@ impl Browser {
                         args = Value::Object(Default::default());
                     }
                     args["base"] = self.next_ref.load(Ordering::Relaxed).max(1).into();
-                    let (Some(js), Some(page)) = (browser_mcp::script(&tool, &args), &self.tab.page) else {
+                    let (Some(js), Some(w)) = (browser_mcp::script(&tool, &args), &self.tab.web) else {
                         let _ = reply.send(Err(format!("Unknown tool {tool}")));
                         break;
                     };
+                    let sent = reply.clone();
                     let next_ref = self.next_ref.clone();
-                    page.eval(&js, move |raw| {
+                    let ran = w.evaluate_script_with_callback(&js, move |raw| {
                         let text = if finds {
                             let (text, next) = browser_mcp::find_result(&raw);
                             if let Some(n) = next {
@@ -891,8 +619,11 @@ impl Browser {
                         } else {
                             browser_mcp::decode(&raw)
                         };
-                        let _ = reply.send(if text.starts_with("Error:") { Err(text) } else { Ok(text) });
+                        let _ = sent.send(if text.starts_with("Error:") { Err(text) } else { Ok(text) });
                     });
+                    if let Err(e) = ran {
+                        let _ = reply.send(Err(format!("Couldn't run in the page: {e}")));
+                    }
                 }
             }
             break;
@@ -900,6 +631,28 @@ impl Browser {
         changed
     }
 
+    fn navigate_tool(&mut self, args: &Value, reply: Reply, now: Instant) {
+        let Some(w) = &self.tab.web else {
+            let _ = reply.send(Err("The browser isn't ready".into()));
+            return;
+        };
+        match args["action"].as_str() {
+            Some("back") if !w.can_go_back().unwrap_or(true) => { let _ = reply.send(Ok("No history entry in that direction".into())); }
+            Some("forward") if !w.can_go_forward().unwrap_or(true) => { let _ = reply.send(Ok("No history entry in that direction".into())); }
+            Some(action @ ("back" | "forward" | "reload")) => {
+                match action {
+                    "back" => self.back(),
+                    "forward" => self.forward(),
+                    _ => self.reload(),
+                }
+                // A same-page step (pushState history) never loads; answer
+                // once things settle instead of waiting out the timeout.
+                let before = self.marks();
+                self.settle(reply, format!("Went {action}"), before, now);
+            }
+            _ => { let _ = reply.send(Err("action must be back, forward or reload".into())); }
+        }
+    }
 
     fn marks(&self) -> Marks {
         Marks { seq: self.tab.next_seq, title: self.tab.title.clone() }
@@ -923,7 +676,7 @@ impl Browser {
         let requests: Vec<&Request> = tab.network.iter().filter(|q| q.seq > before.seq).collect();
         let failed: Vec<&&Request> = requests.iter().filter(|q| q.failed()).collect();
         if !requests.is_empty() {
-            let pending = requests.iter().filter(|q| q.status.is_none() && q.error.is_none()).count();
+            let pending = requests.iter().filter(|q| !q.done()).count();
             out.push_str(&format!("\n{} request{} since", requests.len(), if requests.len() == 1 { "" } else { "s" }));
             if !failed.is_empty() {
                 out.push_str(&format!(", {} failed", failed.len()));
@@ -938,13 +691,13 @@ impl Browser {
         if tab.title != before.title && !tab.title.is_empty() {
             out.push_str(&format!("\nTitle is now \"{}\"", tab.title));
         }
-        if let Some(d) = &tab.dialog {
-            out.push_str(&format!("\nA {} dialog is open, waiting for the user: {}", d.kind, cut(&d.message, 300)));
+        if let Some((kind, message)) = page_dialog() {
+            out.push_str(&format!("\nA {kind} dialog is open, waiting for the user: {}", cut(&message, 300)));
         }
         out
     }
 
-    /// browser_console: the page's console, uncaught errors and browser warnings.
+    /// browser_console: the page's console and uncaught errors.
     fn console_tool(&mut self, args: &Value) -> String {
         let tab = &mut self.tab;
         let level = args["level"].as_str().unwrap_or("all");
@@ -979,27 +732,34 @@ impl Browser {
                 return;
             };
             let head = format!("{}\nType: {} {}", q.line(), q.kind, q.mime);
-            let (Some(page), false) = (&tab.page, q.id.is_empty()) else {
-                let _ = reply.send(Ok(format!("{head}\n(no body: redirected)")));
+            let textual = q.mime.is_empty() || ["json", "text", "javascript", "xml", "html", "css", "form"].iter().any(|t| q.mime.contains(t));
+            let note = if !q.done() {
+                Some("(still loading)")
+            } else if q.id == 0 {
+                Some("(body not kept: only fetch and XMLHttpRequest responses are)")
+            } else if q.document != tab.document {
+                Some("(body not kept: the page has changed since)")
+            } else if !textual {
+                Some("(body not shown: binary)")
+            } else {
+                None
+            };
+            let (None, Some(w)) = (note, &tab.web) else {
+                let _ = reply.send(Ok(format!("{head}\n{}", note.unwrap_or("(no page)"))));
                 return;
             };
-            let textual = q.mime.is_empty() || ["json", "text", "javascript", "xml", "html", "css", "form"].iter().any(|t| q.mime.contains(t));
-            if !textual || q.ended.is_none() {
-                let note = if q.ended.is_none() { "(still loading)" } else { "(body not shown: binary)" };
-                let _ = reply.send(Ok(format!("{head}\n{note}")));
-                return;
-            }
             let max = args["max_chars"].as_u64().unwrap_or(20_000).clamp(200, 200_000) as usize;
-            page.call("Network.getResponseBody", json!({"requestId": q.id}), move |r| {
-                let body = match r {
-                    Ok(v) if v["base64Encoded"].as_bool() == Some(true) => base64_bytes(v["body"].as_str().unwrap_or_default())
-                        .and_then(|b| String::from_utf8(b).ok())
-                        .unwrap_or_else(|| "(binary body)".into()),
-                    Ok(v) => v["body"].as_str().unwrap_or_default().to_string(),
-                    Err(e) => format!("(body unavailable: {e})"),
+            let id = q.id;
+            let ran = w.evaluate_script_with_callback(&format!("window.__gxNet ? window.__gxNet.body({id}) : null"), move |raw| {
+                let body = match serde_json::from_str::<Value>(&raw) {
+                    Ok(Value::String(s)) => s,
+                    _ => "(body unavailable)".into(),
                 };
                 let _ = reply.send(Ok(format!("{head}\n\n{}", cut(&body, max))));
             });
+            if let Err(e) = ran {
+                eprintln!("gx: browser_network body: {e}");
+            }
             return;
         }
         let filter = args["filter"].as_str().unwrap_or_default().to_lowercase();
@@ -1021,122 +781,151 @@ impl Browser {
             let skipped = lines.len().saturating_sub(limit);
             let mut out = if skipped > 0 { format!("({skipped} older requests not shown)\n") } else { String::new() };
             out.push_str(&lines[skipped..].join("\n"));
-            out.push_str("\n(browser_network with id shows one request's response body)");
+            out.push_str("\n(browser_network with id shows a fetch or XMLHttpRequest response body)");
             out
         }));
     }
 
-    /// browser_screenshot: the visible page, the whole page, or one element, as an image.
+    /// browser_screenshot: the visible page, or one element, as an image.
     fn screenshot_tool(&self, args: &Value, reply: Reply) {
-        let Some(page) = &self.tab.page else {
+        let Some(w) = &self.tab.web else {
             let _ = reply.send(Err("No page is open".into()));
             return;
         };
+        if !self.visible {
+            let _ = reply.send(Err("The browser panel is covered or hidden; screenshots show what's on screen".into()));
+            return;
+        }
         let element = args["ref"].as_u64().unwrap_or(0);
         let full = args["full_page"].as_bool() == Some(true);
-        // Finds the area in CSS pixels, scrolling an element into view first.
+        // The area in CSS pixels from the viewport's top left, scrolling an
+        // element into view first. WebKit only pictures what's on screen.
         let script = format!(
-            "(() => {{ const n = {element}; let x = scrollX, y = scrollY, w = innerWidth, h = innerHeight; \
+            "(() => {{ const n = {element}; let x = 0, y = 0, w = innerWidth, h = innerHeight; \
              if (n) {{ const e = window.__gxRefs?.byId.get(n)?.ref.deref(); \
                if (!e || !e.isConnected) return {{error: 'Ref ' + n + ' is gone; call browser_find again'}}; \
                e.scrollIntoView({{block: 'nearest', inline: 'nearest'}}); const r = e.getBoundingClientRect(); \
-               x = r.x + scrollX; y = r.y + scrollY; w = r.width; h = r.height; }} \
-             else if ({full}) {{ const d = document.documentElement; x = 0; y = 0; w = Math.max(d.scrollWidth, innerWidth); h = Math.max(d.scrollHeight, innerHeight); }} \
-             return {{x, y, w, h, dpr: devicePixelRatio}}; }})()"
+               x = Math.max(0, r.x); y = Math.max(0, r.y); w = Math.min(r.right, innerWidth) - x; h = Math.min(r.bottom, innerHeight) - y; }} \
+             return {{x, y, w, h}}; }})()"
         );
-        let handle = page.handle();
-        page.eval(&script, move |raw| {
-            let area: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-            if let Value::String(e) = &area {
-                let _ = reply.send(Err(e.clone()));
-                return;
+        #[cfg(target_os = "macos")]
+        {
+            let shots = self.shots.clone();
+            let ran = w.evaluate_script_with_callback(&script, move |raw| {
+                let area: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                shots.lock().unwrap().push((area, element, full, reply.clone()));
+            });
+            if let Err(e) = ran {
+                eprintln!("gx: browser_screenshot: {e}");
             }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (w, script, element, full);
+            let _ = reply.send(Err("Screenshots of the browser panel are only available on macOS so far".into()));
+        }
+    }
+
+    /// Picture the areas pages measured for browser_screenshot.
+    #[cfg(target_os = "macos")]
+    fn take_shots(&mut self) {
+        let shots: Vec<_> = self.shots.lock().unwrap().drain(..).collect();
+        for (area, element, full, reply) in shots {
             if let Some(e) = area["error"].as_str() {
                 let _ = reply.send(Err(e.to_string()));
-                return;
+                continue;
             }
-            let (x, y) = (area["x"].as_f64().unwrap_or(0.0), area["y"].as_f64().unwrap_or(0.0));
-            let (w, h) = (area["w"].as_f64().unwrap_or(0.0).max(1.0), area["h"].as_f64().unwrap_or(0.0).clamp(1.0, 12_000.0));
-            // CSS pixels, at most 1600 wide: legible, and cheap for the model to
-            // look at. Chromium multiplies the clip's scale by the display's.
-            let dpr = area["dpr"].as_f64().filter(|d| *d > 0.0).unwrap_or(1.0);
-            let scale = (1600.0 / w).min(1.0) / dpr;
-            let params = json!({
-                "format": "jpeg",
-                "quality": 80,
-                "clip": {"x": x, "y": y, "width": w, "height": h, "scale": scale},
-                "captureBeyondViewport": full,
-                "fromSurface": true,
+            let Some(w) = &self.tab.web else {
+                let _ = reply.send(Err("No page is open".into()));
+                continue;
+            };
+            let n = |k: &str| area[k].as_f64().unwrap_or(0.0);
+            let (x, y, wide, high) = (n("x"), n("y"), n("w").max(1.0), n("h").max(1.0));
+            // CSS pixels, at most 1600 wide: legible, and cheap for the
+            // model to look at.
+            let width = wide.min(1600.0);
+            let caption = format!(
+                "Screenshot, {wide:.0}×{high:.0} CSS pixels{}{}",
+                if element > 0 { format!(" of ref {element}") } else { String::new() },
+                if full { " (the visible part: WebKit only pictures what's on screen; scroll for more)" } else { "" },
+            );
+            crate::native_input::snapshot(&crate::native_input::view_of(w), (x, y, wide, high), width, move |png| {
+                let _ = reply.send(png.and_then(|png| jpeg_reply(&png, width as u32, &caption)));
             });
-            handle.call("Page.captureScreenshot", params, move |r| {
-                let _ = reply.send(match r {
-                    Ok(v) => Ok(browser_mcp::image_reply(
-                        "image/jpeg",
-                        v["data"].as_str().unwrap_or_default(),
-                        &format!("Screenshot, {:.0}×{:.0} CSS pixels{}", w, h, if element > 0 { format!(" of ref {element}") } else { String::new() }),
-                    )),
-                    Err(e) => Err(format!("Couldn't take the screenshot: {e}")),
-                });
-            });
-        });
+        }
     }
 
     /// browser_eval: run an expression, waiting up to 20 s if it's a promise.
-    fn eval_tool(&self, args: &Value, reply: Reply) {
-        let Some(page) = &self.tab.page else {
+    /// A web view's script callback can't wait for a promise, so the page
+    /// keeps the answer and `poll_evals` collects it.
+    fn eval_tool(&mut self, args: &Value, reply: Reply) {
+        let Some(w) = &self.tab.web else {
             let _ = reply.send(Err("No page is open".into()));
             return;
         };
+        self.next_eval += 1;
+        let id = self.next_eval;
         let expression = Value::from(args["expression"].as_str().unwrap_or_default());
         let script = format!(
-            "(async () => {{ const r = await Promise.race([(0, eval)({expression}), \
-             new Promise((_, no) => setTimeout(() => no(new Error('the promise took over 20 s')), 20000))]); \
-             if (r === undefined) return 'undefined'; \
-             if (r instanceof Node) return r.outerHTML ? r.outerHTML.slice(0, 5000) : String(r); \
-             return typeof r === 'string' ? r : JSON.stringify(r, null, 2); }})()"
+            "(() => {{ const box = window.__gxEval || (window.__gxEval = {{}}); box[{id}] = null; \
+             (async () => {{ const r = await Promise.race([(0, eval)({expression}), \
+               new Promise((_, no) => setTimeout(() => no(new Error('the promise took over 20 s')), 20000))]); \
+               if (r === undefined) return 'undefined'; \
+               if (r instanceof Node) return r.outerHTML ? r.outerHTML.slice(0, 5000) : String(r); \
+               return typeof r === 'string' ? r : JSON.stringify(r, null, 2); }})() \
+             .then((ok) => {{ box[{id}] = {{ok: String(ok)}}; }}, (e) => {{ box[{id}] = {{err: String((e && e.message) || e)}}; }}); \
+             return true; }})()"
         );
-        page.call(
-            "Runtime.evaluate",
-            json!({"expression": script, "awaitPromise": true, "returnByValue": true, "userGesture": true}),
-            move |r| {
-                let _ = reply.send(match r {
-                    Ok(v) if v.get("exceptionDetails").is_some() => {
-                        let d = &v["exceptionDetails"];
-                        Err(format!("Error: {}", d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("the script failed")))
-                    }
-                    Ok(v) => Ok(match &v["result"]["value"] {
-                        Value::String(s) => s.clone(),
-                        Value::Null => "null".into(),
-                        other => other.to_string(),
-                    }),
-                    Err(e) => Err(format!("Error: {e}")),
+        let now = Instant::now();
+        match w.evaluate_script(&script) {
+            Ok(()) => self.evals.push((id, reply, now, now + Duration::from_secs(25))),
+            Err(e) => { let _ = reply.send(Err(format!("Error: {e}"))); }
+        }
+    }
+
+    /// Collect browser_eval answers the page has kept, and look again for
+    /// the ones still running.
+    fn poll_evals(&mut self, now: Instant) {
+        let answers: Vec<(u64, String)> = self.eval_answers.lock().unwrap().drain(..).collect();
+        for (id, raw) in answers {
+            let answer = serde_json::from_str::<Value>(&raw).ok().and_then(|v| match v {
+                Value::String(s) => serde_json::from_str::<Value>(&s).ok(),
+                other => Some(other),
+            });
+            let Some(answer) = answer.filter(Value::is_object) else { continue };
+            if let Some(i) = self.evals.iter().position(|e| e.0 == id) {
+                let (_, reply, _, _) = self.evals.remove(i);
+                let _ = reply.send(match answer["err"].as_str() {
+                    Some(e) => Err(format!("Error: {e}")),
+                    None => Ok(answer["ok"].as_str().unwrap_or_default().to_string()),
                 });
-            },
-        );
+            }
+        }
+        let Some(w) = &self.tab.web else { return };
+        let mut i = 0;
+        while i < self.evals.len() {
+            let (id, _, next, deadline) = self.evals[i];
+            if now >= deadline {
+                let (_, reply, _, _) = self.evals.remove(i);
+                let _ = reply.send(Err("Error: the page didn't answer (it may have navigated away)".into()));
+                continue;
+            }
+            if now >= next {
+                self.evals[i].2 = now + Duration::from_millis(50);
+                let slot = self.eval_answers.clone();
+                let _ = w.evaluate_script_with_callback(
+                    &format!("(() => {{ const b = window.__gxEval, r = b && b[{id}]; if (r) delete b[{id}]; return r ? JSON.stringify(r) : null; }})()"),
+                    move |raw| slot.lock().unwrap().push((id, raw)),
+                );
+            }
+            i += 1;
+        }
     }
 
     pub fn show_sign_in(&mut self) {
         self.notice = Some("Sign in here, then choose Resume agent. This sign-in is shared by this conversation's tabs.".into());
         if self.tab.url.is_empty() { self.editing_address = true; }
     }
-
-    pub fn has_dialog(&self) -> bool { self.open && self.tab.dialog.is_some() }
-
-    pub fn has_prompt_dialog(&self) -> bool {
-        self.open && self.tab.dialog.as_ref().is_some_and(|dialog| dialog.kind == "prompt")
-    }
-
-    pub fn dialog_prompt(&self) -> &Editor {
-        &self.tab.dialog.as_ref().unwrap().prompt
-    }
-
-    pub fn dialog_prompt_mut(&mut self) -> &mut Editor {
-        &mut self.tab.dialog.as_mut().unwrap().prompt
-    }
-
-    pub fn confirm_dialog(&mut self) { self.answer_dialog(true); }
-
-    pub fn dismiss_dialog(&mut self) { self.answer_dialog(false); }
 
     pub fn cancel_calls(&mut self, reason: &str) {
         if let Some(active) = self.active_call.take() {
@@ -1149,221 +938,21 @@ impl Browser {
         }
         self.jobs.clear();
         self.settling.clear();
-        if self.navigation.as_ref().is_some_and(|navigation| navigation.reply.is_some()) {
-            if let Some(page) = &self.tab.page { page.send("Page.stopLoading", json!({})); }
-            self.navigation = None;
-        }
+        self.load_waiters.clear();
+        self.evals.clear();
         self.answers.lock().unwrap().clear();
-    }
-
-    fn navigate(&mut self, action: &str, url: &str, reply: Option<Reply>) {
-        let Some(page) = &self.tab.page else {
-            if let Some(reply) = reply { let _ = reply.send(Err("The browser isn't ready".into())); }
-            return;
-        };
-        self.next_navigation += 1;
-        let id = self.next_navigation;
-        self.navigation = Some(Navigation {
-            id, reply, deadline: Instant::now() + Duration::from_secs(20),
-            response: None, previous_loader: self.tab.loader.clone(), destination: url.to_string(),
-        });
-        let answers = self.navigation_answers.clone();
-        let done = move |result| answers.lock().unwrap().push((id, result));
-        match action {
-            "open" => {
-                self.tab.loading = true;
-                self.error = None;
-                page.call("Page.navigate", json!({"url": url}), done);
-            }
-            "reload" => {
-                self.tab.loading = true;
-                page.call("Page.reload", json!({}), done);
-            }
-            "back" | "forward" => {
-                let offset = if action == "back" { -1 } else { 1 };
-                let handle = page.handle();
-                let cancelled = self.active_call.as_ref().map(|call| call.cancelled.clone());
-                page.call("Page.getNavigationHistory", json!({}), move |result| {
-                    if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) { return; }
-                    let history = match result {
-                        Ok(history) => history,
-                        Err(error) => { done(Err(error)); return; }
-                    };
-                    let index = history["currentIndex"].as_i64().unwrap_or(0) + offset;
-                    let entry = history["entries"].as_array().and_then(|entries| usize::try_from(index).ok().and_then(|i| entries.get(i)));
-                    let Some(entry) = entry else {
-                        done(Ok(json!({"noNavigation": true})));
-                        return;
-                    };
-                    let url = entry["url"].clone();
-                    handle.call("Page.navigateToHistoryEntry", json!({"entryId": entry["id"]}), move |result| {
-                        done(result.map(|_| json!({"historyUrl": url})));
-                    });
-                });
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    fn poll_navigation(&mut self, now: Instant) {
-        for (id, answer) in self.navigation_answers.lock().unwrap().drain(..) {
-            let Some(navigation) = self.navigation.as_mut().filter(|n| n.id == id) else { continue };
-            navigation.response = Some(match answer {
-                Ok(value) => value,
-                Err(error) => json!({"errorText": error}),
-            });
-        }
-        let Some(navigation) = &self.navigation else { return };
-        let outcome = match &navigation.response {
-            Some(response) if response["errorText"].as_str().is_some_and(|error| !error.is_empty()) => {
-                Some(Err(response["errorText"].as_str().unwrap().to_string()))
-            }
-            Some(response) if response["noNavigation"] == true => Some(Ok("No history entry in that direction".into())),
-            Some(response) if response["isDownload"] == true => Some(Ok("The URL started a download".into())),
-            Some(response) => {
-                let committed = if let Some(loader) = response["loaderId"].as_str() {
-                    self.tab.loader == loader && !self.tab.loading
-                } else if let Some(url) = response["historyUrl"].as_str() {
-                    (self.tab.url == url || self.tab.loader != navigation.previous_loader) && !self.tab.loading
-                } else {
-                    // Page.navigate omits loaderId for a same-document navigation.
-                    self.tab.loader != navigation.previous_loader && !self.tab.loading
-                        || (response.get("frameId").is_some() && self.tab.url == navigation.destination)
-                };
-                committed.then(|| Ok(format!("Loaded {}", self.tab.url)))
-            }
-            None => None,
-        };
-        let outcome = outcome.or_else(|| (now >= navigation.deadline).then(|| Err(format!("Timed out waiting for navigation at {}", if self.tab.url.is_empty() { &navigation.destination } else { &self.tab.url }))));
-        if let Some(outcome) = outcome {
-            let navigation = self.navigation.take().unwrap();
-            if outcome.is_err() || navigation.response.as_ref().is_some_and(|response| response["noNavigation"] == true) {
-                self.tab.loading = false;
-            }
-            if let Err(error) = &outcome { self.error = Some(error.clone()); }
-            if let Some(reply) = navigation.reply { let _ = reply.send(outcome); }
-        }
-    }
-
-    fn drain_tabs(&mut self) -> bool {
-        let mut changed = false;
-        for tab in &mut self.tabs {
-            for event in tab_events(tab, &mut self.popups) {
-                changed = true;
-                match event {
-                    Event::Loading(_) | Event::Started => tab.loading = true,
-                    Event::Navigated(url, _) => tab.url = url,
-                    Event::Loaded => tab.loading = false,
-                    Event::Title(title) => tab.title = title,
-                    Event::Closed => { tab.closed = true; tab.page = None; }
-                    Event::PageError(_) | Event::DialogChanged => {}
-                }
-            }
-        }
-        self.tabs.retain(|tab| !tab.closed);
-        let mut i = 0;
-        while i < self.popups.len() {
-            match self.popups[i].try_recv() {
-                Ok(Ok(page)) => {
-                    self.popups.remove(i);
-                    configure_page(&page);
-                    let target = page.frame_id.clone();
-                    // Ask for state that may have changed before attachment.
-                    let new_tab = Tab { page: Some(page), main_frame: target, loading: true, ..Tab::default() };
-                    if let Some(active) = self.active_call.take() {
-                        let _ = active.reply.send(Ok("Opened a new browser tab. Call browser_find again.".into()));
-                    }
-                    self.jobs.clear();
-                    self.settling.clear();
-                    self.navigation = None;
-                    self.hide();
-                    self.tabs.push(std::mem::replace(&mut self.tab, new_tab));
-                    self.reset_tab_ui();
-                    self.refresh_tab_state();
-                    changed = true;
-                }
-                Ok(Err(error)) => {
-                    self.popups.remove(i);
-                    self.notice = Some(match error {
-                        StartError::NoBrowser => "The popup needs Chromium".into(),
-                        StartError::Failed(error) => format!("Couldn't open the popup: {error}"),
-                    });
-                    changed = true;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => { self.popups.remove(i); }
-                Err(mpsc::TryRecvError::Empty) => i += 1,
-            }
-        }
-        if self.tab.closed && !self.tabs.is_empty() {
-            self.switch_tab(self.tabs.len() - 1);
-            self.tabs.retain(|tab| !tab.closed);
-            changed = true;
-        }
-        changed
-    }
-
-    fn refresh_tab_state(&self) {
-        let Some(page) = &self.tab.page else { return };
-        let events = page.handle();
-        let epoch = self.tab.navigation_epoch;
-        // Frame-tree state is delivered through the same event queue as navigation.
-        page.call("Page.getFrameTree", json!({}), move |result| {
-            if let Ok(tree) = result {
-                events.emit("gx.frameState", json!({"frame": tree["frameTree"]["frame"], "epoch": epoch}));
-            }
-        });
-        let events = page.handle();
-        page.call("Runtime.evaluate", json!({"expression": "document.readyState", "returnByValue": true}), move |result| {
-            if result.is_ok_and(|value| value["result"]["value"] == "complete") {
-                events.emit("gx.loaded", json!({"epoch": epoch}));
-            }
-        });
-    }
-
-    fn reset_tab_ui(&mut self) {
-        self.address.set_text(&self.tab.url);
-        self.editing_address = false;
-        self.release_focus();
-        self.error = None;
-        self.failed = false;
-        self.menu = None;
-        self.devtools = Devtools::default();
-        self.keys_to_devtools = false;
-    }
-
-    fn switch_tab(&mut self, index: usize) {
-        if index >= self.tabs.len() { return; }
-        self.cancel_calls("The user switched browser tabs");
-        self.hide();
-        std::mem::swap(&mut self.tab, &mut self.tabs[index]);
-        self.reset_tab_ui();
-    }
-
-    fn close_tab(&mut self) {
-        self.cancel_calls("The user closed the browser tab");
-        self.hide();
-        self.tab = self.tabs.pop().unwrap_or_default();
-        self.reset_tab_ui();
-    }
-
-    fn answer_dialog(&mut self, accept: bool) {
-        let Some(dialog) = self.tab.dialog.take() else { return };
-        if let Some(page) = &self.tab.page {
-            page.send("Page.handleJavaScriptDialog", json!({"accept": accept, "promptText": dialog.prompt.text}));
-        }
-        self.release_focus();
     }
 
     /// Run a page tool for a job; its answer comes back through `answers`.
     fn ask(&self, id: u64, page_tool: &str, args: &Value) -> Result<(), String> {
-        let page = self.tab.page.as_ref().ok_or("The browser isn't ready")?;
+        let w = self.tab.web.as_ref().ok_or("The browser isn't ready")?;
         let mut args = args.clone();
         args["base"] = self.next_ref.load(Ordering::Relaxed).max(1).into();
         let answers = self.answers.clone();
-        page.eval(&browser_mcp::page_script(page_tool, &args), move |raw| {
+        w.evaluate_script_with_callback(&browser_mcp::page_script(page_tool, &args), move |raw| {
             answers.lock().unwrap().push((id, raw));
-        });
-        Ok(())
+        })
+        .map_err(|e| format!("Couldn't run in the page: {e}"))
     }
 
     fn start_job(&mut self, mut job: Job, now: Instant) {
@@ -1409,6 +998,12 @@ impl Browser {
                 i += 1;
             }
         }
+        // Typing is checked: smart quotes and the rest can come back.
+        if !self.jobs.iter().any(|j| j.kind == JobKind::Type && j.stage == 1) {
+            if let (Some(saved), Some(w)) = (self.text_switches.take(), &self.tab.web) {
+                restore_switches(w, saved);
+            }
+        }
     }
 
     /// Move a job on, given a page script's answer or (None) the end of its wait.
@@ -1433,8 +1028,10 @@ impl Browser {
                     return;
                 };
                 job.desc = a["desc"].as_str().unwrap_or("element").to_string();
-                if !a["offscreen"].as_bool().unwrap_or(false) {
-                    self.click_at(x, y);
+                // A hidden view can't take real clicks; `verify` then clicks by script.
+                if !a["offscreen"].as_bool().unwrap_or(false) && self.visible {
+                    self.agent_input(now);
+                    let _ = self.native(|v| native_click(v, x, y));
                 }
                 // Either way, `verify` tells whether it landed and clicks by script if not.
                 job.stage = 1;
@@ -1457,9 +1054,13 @@ impl Browser {
                 }
                 job.desc = a["desc"].as_str().unwrap_or("the field").to_string();
                 let text = job.args["text"].as_str().unwrap_or_default().to_string();
-                self.type_keys(&text);
+                self.agent_input(now);
+                if self.text_switches.is_none() {
+                    self.text_switches = self.tab.web.as_ref().map(suspend_switches);
+                }
+                let _ = self.native(|v| native_type(v, &text));
                 job.stage = 1;
-                job.wait = Some(now + Duration::from_millis(200 + 2 * text.chars().count().min(500) as u64));
+                job.wait = Some(now + Duration::from_millis(250 + 4 * text.chars().count().min(500) as u64));
                 self.jobs.push(job);
             }
             (JobKind::Type, 1, false) => self.ask_next(job, "typed"),
@@ -1471,8 +1072,9 @@ impl Browser {
                     Some(note) => text = format!("{text}. {note}"),
                 }
                 if job.args["submit"].as_bool() == Some(true) {
-                    if let Some(page) = &self.tab.page {
-                        cdp::press(page, 0, &cdp::key_def("Enter", false).unwrap());
+                    self.agent_input(now);
+                    if self.native(|v| native_press(v, "Enter")).is_err() {
+                        let _ = self.ask(0, "enter", &job.args);
                     }
                     self.settle(reply, format!("{text} and pressed Enter"), job.before.clone(), now);
                 } else {
@@ -1481,17 +1083,14 @@ impl Browser {
             }
             (JobKind::Press, _, _) => {
                 let key = job.args["key"].as_str().unwrap_or_default().to_string();
-                match (cdp::parse_combo(&key), &self.tab.page) {
-                    (Ok((bits, def)), Some(page)) => {
-                        cdp::press(page, bits, &def);
+                self.agent_input(now);
+                match self.native(|v| native_press(v, &key)) {
+                    Ok(()) => {
                         let at = a["desc"].as_str().map(|d| format!(" in {d}")).unwrap_or_default();
                         self.settle(reply, format!("Pressed {key}{at}"), job.before.clone(), now);
                     }
-                    (Err(e), _) => {
+                    Err(e) => {
                         let _ = reply.send(Err(e));
-                    }
-                    (_, None) => {
-                        let _ = reply.send(Err("The browser isn't ready".into()));
                     }
                 }
             }
@@ -1522,29 +1121,12 @@ impl Browser {
         });
     }
 
-    /// A real left click at a point in the page's CSS pixels.
-    fn click_at(&self, x: f64, y: f64) {
-        let Some(page) = &self.tab.page else { return };
-        page.send("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y}));
-        for kind in ["mousePressed", "mouseReleased"] {
-            page.send("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": if kind == "mousePressed" { 1 } else { 0 }, "clickCount": 1}));
-        }
+    fn agent_input(&mut self, now: Instant) {
+        self.agent_input_until = Some(now + Duration::from_millis(1500));
     }
 
-    /// Type text as key presses into whatever has focus.
-    fn type_keys(&self, text: &str) {
-        let Some(page) = &self.tab.page else { return };
-        if text.chars().count() > 256 {
-            page.send("Input.insertText", json!({"text": text}));
-            return;
-        }
-        for c in text.chars() {
-            match c {
-                '\n' | '\r' => cdp::press(page, 0, &cdp::key_def("Enter", false).unwrap()),
-                '\t' => cdp::press(page, 0, &cdp::key_def("Tab", false).unwrap()),
-                c => cdp::press(page, 0, &cdp::char_def(c, false)),
-            }
-        }
+    fn native(&self, f: impl FnOnce(&WebView) -> Result<(), String>) -> Result<(), String> {
+        f(self.tab.web.as_ref().ok_or("The browser isn't ready")?)
     }
 
     fn set_url(&mut self, url: String) {
@@ -1553,7 +1135,6 @@ impl Browser {
             return;
         }
         if url != self.tab.url {
-            self.menu = None;
             self.tab.url = url.clone();
             if !self.editing_address {
                 self.address.set_text(&url);
@@ -1561,415 +1142,306 @@ impl Browser {
         }
     }
 
-    /// Load an address, a URL without a scheme, or search words.
-    pub fn go(&mut self, input: &str) {
-        let url = normalize(input);
-        if url.is_empty() { return; }
-        self.cancel_calls("The user navigated the browser");
-        self.tab.url = url.clone();
-        self.address.set_text(&url);
+    fn load(&mut self, url: &str) {
+        self.tab.url = url.to_string();
+        self.address.set_text(url);
         self.editing_address = false;
-        self.notice = None;
-        if self.tab.page.is_some() {
-            self.navigate("open", &url, None);
-        } else if self.failed && !self.no_browser {
-            self.failed = false;
-            self.error = None;
+        self.tab.loading = true;
+        self.error = None;
+        if let Some(w) = &self.tab.web {
+            let _ = w.load_url(url);
         }
     }
 
-    pub fn back(&mut self) {
+    /// Load an address, a URL without a scheme, or search words.
+    pub fn go(&mut self, input: &str) {
+        let url = normalize(input);
+        if url.is_empty() {
+            return;
+        }
         self.cancel_calls("The user navigated the browser");
-        self.navigate("back", "", None);
+        self.notice = None;
+        self.load(&url);
+    }
+
+    pub fn back(&mut self) {
+        if let Some(w) = &self.tab.web {
+            let _ = w.go_back();
+        }
     }
 
     pub fn forward(&mut self) {
-        self.cancel_calls("The user navigated the browser");
-        self.navigate("forward", "", None);
+        if let Some(w) = &self.tab.web {
+            let _ = w.go_forward();
+        }
     }
 
     pub fn reload(&mut self) {
-        self.cancel_calls("The user reloaded the browser");
-        if self.tab.page.is_some() {
-            self.navigate("reload", "", None);
-        } else if !self.no_browser {
-            self.failed = false;
-            self.error = None;
+        if let Some(w) = &self.tab.web {
+            let _ = w.reload();
         }
     }
 
     fn stop(&mut self) {
         self.cancel_calls("The user stopped the page");
-        if let Some(p) = &self.tab.page {
-            p.send("Page.stopLoading", json!({}));
-        }
+        self.run("window.stop()");
         self.tab.loading = false;
     }
 
     fn run(&self, js: &str) {
-        if let Some(p) = &self.tab.page {
-            p.send("Runtime.evaluate", json!({"expression": js, "userGesture": true}));
+        if let Some(w) = &self.tab.web {
+            let _ = w.evaluate_script(js);
+        }
+    }
+
+    fn reset_tab_ui(&mut self) {
+        self.address.set_text(&self.tab.url);
+        self.editing_address = false;
+        self.release_focus();
+        self.error = None;
+        self.placed = None;
+    }
+
+    fn switch_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.cancel_calls("The user switched browser tabs");
+        self.hide();
+        std::mem::swap(&mut self.tab, &mut self.tabs[index]);
+        self.reset_tab_ui();
+    }
+
+    fn close_tab(&mut self) {
+        self.cancel_calls("The user closed the browser tab");
+        self.hide();
+        self.tab = self.tabs.pop().unwrap_or_default();
+        self.reset_tab_ui();
+    }
+
+    /// Open or close the page's Web Inspector, in a window of its own.
+    pub fn toggle_devtools(&self) {
+        if let Some(w) = &self.tab.web {
+            if w.is_devtools_open() {
+                w.close_devtools();
+            } else {
+                w.open_devtools();
+            }
+        }
+    }
+
+    /// Run one of the page's editing commands (copy, cut, paste, selectAll,
+    /// undo, redo) for gx's shortcuts while the page has the keyboard.
+    fn edit(&self, command: &str) {
+        let Some(w) = &self.tab.web else { return };
+        #[cfg(target_os = "macos")]
+        crate::native_input::edit(&crate::native_input::view_of(w), command);
+        #[cfg(not(target_os = "macos"))]
+        {
+            // WebView2 and WebKitGTK take these keys themselves.
+            let _ = (w, command);
         }
     }
 
     /// Give keyboard focus back to gx after the page had it.
     pub fn release_focus(&mut self) {
         self.page_focused = false;
+        if let Some(w) = &self.tab.web {
+            let _ = w.focus_parent();
+        }
     }
 
-    /// Start the page the first time the panel shows.
+    /// Create the current tab's web view the first time it shows. It needs
+    /// the native window, which only a render pass has.
     pub fn ensure(&mut self, window: &Window) {
-        self.ensure_at(window.scale_factor());
-    }
-
-    fn ensure_at(&mut self, scale: f32) {
-        self.scale = scale;
-        if !self.open || self.tab.page.is_some() || self.starting.is_some() || self.downloading.is_some() || self.failed {
+        if self.tab.web.is_some() || !self.open || self.error.is_some() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        self.starting = Some(rx);
-        std::thread::Builder::new()
-            .name("gx-browser-start".into())
-            .spawn(move || {
-                let _ = tx.send(cdp::open_page("about:blank", scale));
-            })
-            .ok();
-    }
-
-    /// Download Chromium for gx's own use.
-    fn download(&mut self) {
-        if self.downloading.is_some() {
-            return;
+        let start = self.tab.start.take().or_else(|| (!self.tab.url.is_empty()).then(|| self.tab.url.clone()));
+        match build_view(window, self.tab.events.clone(), start.as_deref().unwrap_or("about:blank")) {
+            Ok(w) => {
+                self.tab.web = Some(w);
+                // A new web view starts out showing.
+                self.visible = true;
+                self.tab.loading = start.is_some();
+            }
+            Err(e) => self.error = Some(format!("Couldn't start the browser: {e}")),
         }
-        let (tx, rx) = mpsc::channel();
-        self.downloading = Some(rx);
-        self.error = None;
-        std::thread::Builder::new()
-            .name("gx-chromium-download".into())
-            .spawn(move || {
-                let _ = tx.send(cdp::download());
-            })
-            .ok();
+        self.placed = None;
     }
 
-    /// The area the page is drawn in, from a paint pass: keep the page's
-    /// viewport matched to it, and free textures of replaced frames.
-    fn place(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
-        for old in self.retired.drain(..) {
-            let _ = window.drop_image(old);
+    /// Move the web view onto the area the panel reserved, and hide it while
+    /// something gx draws (a menu, the palette) needs to sit on top.
+    pub fn place(&mut self, bounds: Bounds<Pixels>, show: bool) {
+        let Some(w) = &self.tab.web else { return };
+        if self.placed != Some(bounds) {
+            let _ = w.set_bounds(rect_of(bounds));
+            self.placed = Some(bounds);
         }
-        self.surface = bounds;
-        let Some(page) = &self.tab.page else { return };
-        fit(page, bounds, window.scale_factor(), &mut self.tab.metrics, &mut self.tab.casting);
-    }
-
-    /// Like `place`, for DevTools' area.
-    fn place_devtools(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
-        let d = &mut self.devtools;
-        for old in d.retired.drain(..) {
-            let _ = window.drop_image(old);
+        if self.visible != show {
+            let _ = w.set_visible(show);
+            self.visible = show;
+            if !show && self.page_focused {
+                self.release_focus();
+            }
         }
-        d.surface = bounds;
-        let Some(page) = &d.page else { return };
-        fit(page, bounds, window.scale_factor(), &mut d.metrics, &mut d.casting);
     }
 
-    /// Stop streaming frames while the panel isn't showing.
+    /// Take the page off screen. Hidden web views are throttled by the OS,
+    /// so a hidden panel costs next to nothing.
     pub fn hide(&mut self) {
-        if self.tab.casting {
-            if let Some(p) = &self.tab.page {
-                p.send("Page.stopScreencast", json!({}));
-            }
-            self.tab.casting = false;
-        }
-        if self.devtools.casting {
-            if let Some(p) = &self.devtools.page {
-                p.send("Page.stopScreencast", json!({}));
-            }
-            self.devtools.casting = false;
-        }
-        self.menu = None;
-    }
-
-    pub fn take_copied(&mut self) -> Option<String> {
-        self.copied.lock().unwrap().take()
-    }
-
-    /// A point in the window → the page's CSS pixels.
-    fn page_point(&self, p: gpui::Point<Pixels>) -> (f64, f64) {
-        (f64::from(p.x - self.surface.origin.x), f64::from(p.y - self.surface.origin.y))
-    }
-
-    fn mouse(&mut self, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) {
-        if let Some(page) = &self.tab.page {
-            let event = mouse_event(self.surface.origin, self.held, kind, pos, button, clicks, m);
-            if kind == "mouseReleased" && button == Some(MouseButton::Right) && !self.tab.url.is_empty() {
-                self.menu = None;
-                self.request_menu(page, event, pos);
-            } else {
-                page.send("Input.dispatchMouseEvent", event);
+        if let Some(w) = &self.tab.web {
+            if self.visible {
+                let _ = w.set_visible(false);
             }
         }
-    }
-
-    fn devtools_mouse(&mut self, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) {
-        let d = &self.devtools;
-        if let Some(page) = &d.page {
-            let event = mouse_event(d.surface.origin, d.held, kind, pos, button, clicks, m);
-            page.send("Input.dispatchMouseEvent", event);
-        }
-    }
-
-    /// The page keys and clipboard shortcuts go to: DevTools if it was clicked last.
-    fn key_target(&self) -> Option<&Page> {
-        if self.keys_to_devtools {
-            self.devtools.page.as_ref()
-        } else {
-            self.tab.page.as_ref()
-        }
-    }
-
-    /// Wait for Chromium to dispatch the right click before looking for the
-    /// page's contextmenu event and whether it was cancelled.
-    fn request_menu(&self, page: &Page, event: Value, pos: gpui::Point<Pixels>) {
-        let (x, y) = self.page_point(pos);
-        let slot = self.pending_menu.clone();
-        let handle = page.handle();
-        page.call("Input.dispatchMouseEvent", event, move |released| {
-            if released.is_err() {
-                return;
-            }
-            handle.call(
-                "Runtime.evaluate",
-                json!({"expression": menu_script(x, y), "returnByValue": true, "userGesture": true}),
-                move |result| {
-                    let Ok(result) = result else { return };
-                    let v = &result["result"]["value"];
-                    if !v.is_object() {
-                        return;
-                    }
-                    let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-                    let rect = v["rect"].as_array().filter(|r| r.len() == 4).map(|r| {
-                        let n = |i: usize| r[i].as_f64().unwrap_or_default();
-                        [n(0), n(1), n(2), n(3)]
-                    });
-                    *slot.lock().unwrap() = Some(Menu {
-                        at: pos,
-                        link: text("link"),
-                        image: text("image"),
-                        image_rect: rect,
-                        editable: v["editable"].as_bool().unwrap_or_default(),
-                        selection: text("selection"),
-                    });
-                },
-            );
-        });
-    }
-
-    /// Copy an image: the file itself when the page has it and it's PNG,
-    /// JPEG or GIF, otherwise what's on screen.
-    fn copy_image(&self, src: String, rect: Option<[f64; 4]>) {
-        let Some(page) = &self.tab.page else { return };
-        let slot = self.copied_image.clone();
-        if let Some(data) = src.strip_prefix("data:").and_then(|d| d.split_once(";base64,")).map(|(_, b)| b) {
-            if let Some(img) = base64_bytes(data).and_then(clipboard_image) {
-                *slot.lock().unwrap() = Some(img);
-                return;
-            }
-        }
-        let handle = page.handle();
-        page.call("Page.getResourceContent", json!({"frameId": page.target, "url": src}), move |r| {
-            let bytes = r.ok().and_then(|v| {
-                let c = v["content"].as_str()?;
-                if v["base64Encoded"].as_bool() == Some(true) { base64_bytes(c) } else { Some(c.as_bytes().to_vec()) }
-            });
-            if let Some(img) = bytes.and_then(clipboard_image) {
-                *slot.lock().unwrap() = Some(img);
-                return;
-            }
-            let Some([x, y, w, h]) = rect.filter(|r| r[2] >= 1. && r[3] >= 1.) else { return };
-            handle.call(
-                "Page.captureScreenshot",
-                json!({"format": "png", "clip": {"x": x, "y": y, "width": w, "height": h, "scale": 1}}),
-                move |r| {
-                    if let Some(b) = r.ok().and_then(|v| v["data"].as_str().and_then(base64_bytes)) {
-                        *slot.lock().unwrap() = Some(gpui::Image::from_bytes(gpui::ImageFormat::Png, b));
-                    }
-                },
-            );
-        });
-    }
-
-    /// Open DevTools under the page; with `reveal`, select the element last right-clicked.
-    fn inspect(&mut self, reveal: bool) {
-        let Some(page) = &self.tab.page else { return };
-        if reveal {
-            let slot = self.devtools.reveal.clone();
-            let handle = page.handle();
-            page.call("Runtime.evaluate", json!({"expression": "window.__gxContextElement"}), move |r| {
-                let Some(id) = r.ok().and_then(|v| v["result"]["objectId"].as_str().map(str::to_string)) else { return };
-                handle.call("DOM.describeNode", json!({"objectId": id}), move |r| {
-                    if let Some(node) = r.ok().and_then(|v| v["node"]["backendNodeId"].as_i64()) {
-                        *slot.lock().unwrap() = Some(node);
-                    }
-                });
-            });
-            self.devtools.reveal_tries = 0;
-            self.devtools.next_reveal = None;
-        }
-        self.devtools.open = true;
-        if self.devtools.page.is_some() || self.devtools.starting.is_some() {
-            return;
-        }
-        self.devtools.error = None;
-        let url = page.devtools_url();
-        let scale = if self.scale > 0. { self.scale } else { 2. };
-        let (tx, rx) = mpsc::channel();
-        self.devtools.starting = Some(rx);
-        std::thread::Builder::new()
-            .name("gx-devtools-start".into())
-            .spawn(move || {
-                let _ = tx.send(cdp::open_page(&url, scale));
-            })
-            .ok();
-    }
-
-    pub fn close_devtools(&mut self) {
-        // Dropping the page closes it; DevTools loads afresh next time.
-        self.devtools = Devtools::default();
-        self.keys_to_devtools = false;
-    }
-
-    /// DevTools' frames, its start, and selecting an element in it.
-    fn drain_devtools(&mut self) -> bool {
-        let mut changed = false;
-        let d = &mut self.devtools;
-        if let Some(rx) = &d.starting {
-            match rx.try_recv() {
-                Ok(Ok(page)) => {
-                    page.send("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
-                    // Match gx's light panel.
-                    page.send("Emulation.setEmulatedMedia", json!({"features": [{"name": "prefers-color-scheme", "value": "light"}]}));
-                    d.starting = None;
-                    d.page = Some(page);
-                    d.metrics = None;
-                    d.casting = false;
-                    changed = true;
-                }
-                Ok(Err(e)) => {
-                    d.starting = None;
-                    d.error = Some(match e {
-                        StartError::NoBrowser => "DevTools needs Chromium.".into(),
-                        StartError::Failed(e) => format!("Couldn't open DevTools: {e}"),
-                    });
-                    changed = true;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => d.starting = None,
-            }
-        }
-        let Some(page) = &d.page else { return changed };
-        for (method, _) in page.events() {
-            if method == "gx.closed" {
-                d.page = None;
-                d.error = Some("DevTools closed.".into());
-                return true;
-            }
-        }
-        if let Some(f) = page.take_frame() {
-            if let Some(old) = d.frame.replace(f.image) {
-                d.retired.push(old);
-            }
-            changed = true;
-        }
-        let node = *d.reveal.lock().unwrap();
-        let now = Instant::now();
-        if let Some(node) = node {
-            if !d.revealing.load(Ordering::Relaxed) && d.next_reveal.is_none_or(|t| now >= t) {
-                if d.reveal_tries >= 40 {
-                    *d.reveal.lock().unwrap() = None;
-                } else {
-                    d.reveal_tries += 1;
-                    d.next_reveal = Some(now + Duration::from_millis(250));
-                    d.revealing.store(true, Ordering::Relaxed);
-                    let (slot, busy) = (d.reveal.clone(), d.revealing.clone());
-                    page.call(
-                        "Runtime.evaluate",
-                        json!({"expression": reveal_script(node), "awaitPromise": true, "returnByValue": true}),
-                        move |r| {
-                            if r.is_ok_and(|v| v["result"]["value"] == "ok") {
-                                let mut s = slot.lock().unwrap();
-                                if *s == Some(node) {
-                                    *s = None;
-                                }
-                            }
-                            busy.store(false, Ordering::Relaxed);
-                        },
-                    );
-                }
-            }
-        }
-        changed
-    }
-
-    /// Ask the page what cursor belongs under the mouse, at most every 80ms.
-    fn sample_cursor(&mut self, pos: gpui::Point<Pixels>) {
-        let now = Instant::now();
-        if self.last_hover.is_some_and(|t| now - t < Duration::from_millis(80)) {
-            return;
-        }
-        self.last_hover = Some(now);
-        let Some(page) = &self.tab.page else { return };
-        let (x, y) = self.page_point(pos);
-        let slot = self.hover_cursor.clone();
-        page.eval(
-            &format!(
-                "(() => {{ const e = document.elementFromPoint({x}, {y}); if (!e) return ''; const c = getComputedStyle(e).cursor;\
-                   if (c !== 'auto') return c; return (e.isContentEditable || e.tagName === 'INPUT' || e.tagName === 'TEXTAREA') ? 'text' : ''; }})()"
-            ),
-            move |raw| *slot.lock().unwrap() = browser_mcp::decode(&raw),
-        );
-    }
-
-    fn cursor(&self) -> CursorStyle {
-        match self.hover_cursor.lock().unwrap().as_str() {
-            "pointer" => CursorStyle::PointingHand,
-            "text" | "vertical-text" => CursorStyle::IBeam,
-            "crosshair" => CursorStyle::Crosshair,
-            "grab" => CursorStyle::OpenHand,
-            "grabbing" => CursorStyle::ClosedHand,
-            "not-allowed" | "no-drop" => CursorStyle::OperationNotAllowed,
-            "ew-resize" | "col-resize" | "e-resize" | "w-resize" => CursorStyle::ResizeLeftRight,
-            "ns-resize" | "row-resize" | "n-resize" | "s-resize" => CursorStyle::ResizeUpDown,
-            _ => CursorStyle::Arrow,
-        }
-    }
-
-    /// Copy (or cut) the page's selection to gx's clipboard.
-    fn copy_selection(&self, cut: bool) {
-        let Some(page) = self.key_target() else { return };
-        let slot = self.copied.clone();
-        page.eval(&selection_script(cut), move |raw| {
-            let text = browser_mcp::decode(&raw);
-            if !text.is_empty() && !text.starts_with("Error:") {
-                *slot.lock().unwrap() = Some(text);
-            }
-        });
-    }
-
-    fn page_ready(&self) -> bool {
-        self.open && self.page_focused && self.tab.page.is_some()
+        self.visible = false;
     }
 }
 
-/// A console argument as text.
-fn remote_text(o: &Value) -> String {
-    match &o["value"] {
-        Value::String(s) => s.clone(),
-        Value::Null => o["description"].as_str().unwrap_or(o["type"].as_str().unwrap_or_default()).to_string(),
-        v => v.to_string(),
+/// gpui's bounds (window points, top left) as wry's.
+pub(crate) fn rect_of(bounds: Bounds<Pixels>) -> Rect {
+    Rect {
+        position: dpi::LogicalPosition::new(f64::from(bounds.origin.x), f64::from(bounds.origin.y)).into(),
+        size: dpi::LogicalSize::new(f64::from(bounds.size.width).max(1.), f64::from(bounds.size.height).max(1.)).into(),
     }
+}
+
+/// A web view for the browser panel, reporting into `events`.
+fn build_view(window: &Window, events: Events, start: &str) -> Result<WebView, String> {
+    let (e1, e2, e3, e4) = (events.clone(), events.clone(), events.clone(), events);
+    let built = WebViewBuilder::new()
+        .with_url(start)
+        .with_bounds(Rect { position: dpi::LogicalPosition::new(0, 0).into(), size: dpi::LogicalSize::new(1, 1).into() })
+        .with_accept_first_mouse(true)
+        .with_focused(false)
+        .with_devtools(true)
+        .with_back_forward_navigation_gestures(true)
+        .with_initialization_script(PAGE_HOOKS)
+        .with_on_page_load_handler(move |event, url| {
+            e1.borrow_mut().push(match event {
+                PageLoadEvent::Started => Event::Loading(url),
+                PageLoadEvent::Finished => Event::Loaded(url),
+            });
+        })
+        .with_document_title_changed_handler(move |title| e2.borrow_mut().push(Event::Title(title)))
+        // Links that open a new window load in a new tab of the panel.
+        .with_new_window_req_handler(move |url, _| {
+            e3.borrow_mut().push(Event::NewWindow(url));
+            NewWindowResponse::Deny
+        })
+        // Downloads go to the Downloads folder, as in any browser.
+        .with_download_started_handler(|url, path| {
+            let Some(dir) = dirs::download_dir() else { return false };
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|n| !n.is_empty())
+                .or_else(|| url.rsplit('/').next().filter(|n| !n.is_empty()).map(str::to_string))
+                .unwrap_or_else(|| "download".into());
+            *path = dir.join(name);
+            true
+        })
+        .with_ipc_handler(move |req| {
+            let Ok(m) = serde_json::from_str::<Value>(req.body()) else { return };
+            let text = |k: &str| m[k].as_str().unwrap_or_default().to_string();
+            let event = match m["k"].as_str().unwrap_or_default() {
+                "focus" => Event::Focused,
+                "url" => Event::Url(text("url")),
+                "log" => Event::Log {
+                    level: match m["level"].as_str().unwrap_or_default() {
+                        "error" => "error",
+                        "warning" => "warning",
+                        "info" => "info",
+                        "debug" => "debug",
+                        _ => "log",
+                    },
+                    source: text("source"),
+                    text: text("text"),
+                },
+                "net" => Event::Net(m),
+                _ => return,
+            };
+            e4.borrow_mut().push(event);
+        })
+        .build_as_child(window)
+        .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    crate::native_input::enable_dialogs(&crate::native_input::view_of(&built));
+    Ok(built)
+}
+
+/// The alert, confirm or prompt a page is showing, as (kind, message).
+fn page_dialog() -> Option<(String, String)> {
+    #[cfg(target_os = "macos")]
+    return crate::native_input::DIALOG.lock().unwrap().clone();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// A PNG from WebKit as an image reply: JPEG, at most `width` pixels wide.
+#[cfg(target_os = "macos")]
+fn jpeg_reply(png: &[u8], width: u32, caption: &str) -> Result<String, String> {
+    use base64::Engine;
+    let mut img = image::load_from_memory(png).map_err(|e| format!("Couldn't read the screenshot: {e}"))?;
+    if img.width() > width.max(1) {
+        img = img.resize(width, u32::MAX, image::imageops::FilterType::Triangle);
+    }
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+        .encode_image(&img.to_rgb8())
+        .map_err(|e| format!("Couldn't encode the screenshot: {e}"))?;
+    Ok(browser_mcp::image_reply("image/jpeg", &base64::engine::general_purpose::STANDARD.encode(jpeg), caption))
+}
+
+#[cfg(target_os = "macos")]
+fn native_click(w: &WebView, x: f64, y: f64) -> Result<(), String> {
+    crate::native_input::click(&crate::native_input::view_of(w), x, y)
+}
+
+#[cfg(target_os = "macos")]
+fn native_type(w: &WebView, text: &str) -> Result<(), String> {
+    crate::native_input::type_text(&crate::native_input::view_of(w), text)
+}
+
+#[cfg(target_os = "macos")]
+fn suspend_switches(w: &WebView) -> TextSwitches {
+    crate::native_input::suspend_substitutions(&crate::native_input::view_of(w))
+}
+
+#[cfg(target_os = "macos")]
+fn restore_switches(w: &WebView, saved: TextSwitches) {
+    crate::native_input::restore_substitutions(&crate::native_input::view_of(w), saved)
+}
+
+#[cfg(target_os = "macos")]
+fn native_press(w: &WebView, key: &str) -> Result<(), String> {
+    crate::native_input::press(&crate::native_input::view_of(w), key)
+}
+
+// Elsewhere there's no real input yet: clicks and typing fall back to
+// script events, and browser_press says it can't.
+#[cfg(not(target_os = "macos"))]
+fn native_click(_: &WebView, _: f64, _: f64) -> Result<(), String> {
+    Err("Real input isn't available here".into())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn native_type(_: &WebView, _: &str) -> Result<(), String> {
+    Err("Real input isn't available here".into())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn suspend_switches(_: &WebView) -> TextSwitches {
+    TextSwitches
+}
+
+#[cfg(not(target_os = "macos"))]
+fn restore_switches(_: &WebView, _: TextSwitches) {}
+
+#[cfg(not(target_os = "macos"))]
+fn native_press(_: &WebView, _: &str) -> Result<(), String> {
+    Err("Pressing keys isn't available here".into())
 }
 
 /// "example.com" → https, "localhost:3000" → http, anything with spaces or
@@ -2020,9 +1492,8 @@ impl Gx {
 
     pub fn reset_browser_session(&mut self) {
         self.browser.cancel_calls("The conversation has changed");
-        let scale = self.browser.scale;
         self.browser.hide();
-        self.browser = Browser { scale, ..Browser::default() };
+        self.browser = Browser::default();
         if let Some(server) = &self.browser_mcp { server.new_session(self.builtin_browser_on()); }
     }
 
@@ -2054,304 +1525,62 @@ impl Gx {
         self.browser.release_focus();
     }
 
-    /// Keys while the page has focus. Named keys and shortcuts go to the page
-    /// here; typed text arrives through the input handler
-    /// (`browser_insert_text`), so dead keys and IMEs compose first.
+    /// Whether the page has the keyboard. The web view takes typing itself;
+    /// gx only steps its editing keys aside and handles its shortcuts.
+    pub fn browser_has_focus(&self) -> bool {
+        self.palette.is_none() && !self.settings && self.browser.open && self.browser.page_focused && self.browser.tab.web.is_some()
+    }
+
+    /// Something gx draws that would sit over the page: the native view
+    /// would hide it, so the page steps aside while it shows.
+    pub(crate) fn page_covered(&self, cx: &Context<Self>) -> bool {
+        self.palette.is_some()
+            || self.settings
+            || self.shortcuts
+            || self.sidebar
+            || self.model_menu
+            || self.mode_menu
+            || self.confirm_delete.is_some()
+            || cx.has_active_drag()
+    }
+
+    /// Shortcuts while the page has the keyboard. Typing and the page's own
+    /// keys go straight to the web view; ⌘ keys reach gx first, so the
+    /// editing ones are handed back to the page here.
     pub fn browser_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.is_some() || self.settings || self.browser.tab.dialog.is_some() || !self.browser.page_ready() {
+        if !self.browser_has_focus() {
             return;
         }
         let ks = &ev.keystroke;
         let m = ks.modifiers;
         let key = ks.key.as_str();
-        if self.browser.menu.is_some() && key == "escape" {
-            self.browser.menu = None;
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        // ⌥⌘I (Ctrl+Shift+I elsewhere) toggles DevTools, as in Chrome.
+        // ⌥⌘I (Ctrl+Shift+I elsewhere) opens the Web Inspector, as in Safari and Chrome.
         let devtools_keys = if cfg!(target_os = "macos") { m.platform && m.alt } else { m.control && m.shift };
         if devtools_keys && key == "i" {
-            if self.browser.devtools.open {
-                self.browser.close_devtools();
-            } else {
-                self.browser.inspect(false);
-            }
+            self.browser.toggle_devtools();
             cx.stop_propagation();
-            cx.notify();
             return;
         }
-        let clip = if cfg!(target_os = "macos") { m.platform } else { m.control };
-        if clip && !m.alt {
-            match key {
-                "c" if !m.shift => {
-                    self.browser.copy_selection(false);
-                    cx.stop_propagation();
-                    return;
-                }
-                "x" => {
-                    self.browser.copy_selection(true);
-                    cx.stop_propagation();
-                    return;
-                }
-                "v" => {
-                    self.browser_paste(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
-            }
-        }
-        let Some(page) = self.browser.key_target() else { return };
-        let bits = cdp::modifier_bits(&m);
-        if m.platform {
-            // ⌘ editing keys; other ⌘ shortcuts stay gx's.
-            if let Some(def) = cdp::key_def(key, m.shift).filter(|d| cdp::mac_command(bits, &d.key).is_some()) {
-                cdp::press(page, bits, &shortcut(def));
-                cx.stop_propagation();
-            }
+        if !cfg!(target_os = "macos") || !m.platform || m.alt || m.control {
             return;
         }
-        let named = key.chars().count() > 1 && key != "space";
-        if named {
-            if let Some(def) = cdp::key_def(key, m.shift) {
-                let def = if m.control || m.alt { shortcut(def) } else { def };
-                cdp::press(page, bits, &def);
-                cx.stop_propagation();
-            }
-            return;
-        }
-        // Control (and Alt without a character of its own) make a shortcut, not typing.
-        if m.control || (m.alt && ks.key_char.is_none()) {
-            if let Some(c) = key.chars().next() {
-                cdp::press(page, bits, &shortcut(cdp::char_def(c, m.shift)));
-                cx.stop_propagation();
-            }
-        }
+        let command = match (key, m.shift) {
+            ("c", false) => "copy",
+            ("x", false) => "cut",
+            ("v", false) => "paste",
+            ("a", false) => "selectAll",
+            ("z", false) => "undo",
+            ("z", true) => "redo",
+            _ => return,
+        };
+        self.browser.edit(command);
+        cx.stop_propagation();
     }
 
-    /// Text from the platform input handler (typing, IME commits). True if
-    /// the page took it.
-    pub fn browser_insert_text(&mut self, text: &str) -> bool {
-        if self.palette.is_some() || self.settings || self.browser.tab.dialog.is_some() || !self.browser.page_ready() {
-            return false;
-        }
-        let Some(page) = self.browser.key_target() else { return false };
-        let mut chars = text.chars();
-        match (chars.next(), chars.next()) {
-            (Some(c), None) => cdp::press(page, 0, &cdp::char_def(c, false)),
-            (Some(_), Some(_)) => page.send("Input.insertText", json!({"text": text})),
-            _ => {}
-        }
-        true
-    }
-
-    fn browser_paste(&mut self, cx: &mut Context<Self>) {
-        if let (Some(text), Some(page)) = (cx.read_from_clipboard().and_then(|c| c.text()), self.browser.key_target()) {
-            page.send("Input.insertText", json!({"text": text}));
-        }
-    }
-
-    fn browser_menu_act(&mut self, act: MenuAct, cx: &mut Context<Self>) {
-        self.browser.menu = None;
-        self.browser.keys_to_devtools = false;
-        match act {
-            MenuAct::Open(url) => self.browser.go(&url),
-            MenuAct::OpenOutside(url) => cx.open_url(&url),
-            MenuAct::CopyText(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-            MenuAct::CopyImage(src, rect) => self.browser.copy_image(src, rect),
-            MenuAct::Cut => self.browser.copy_selection(true),
-            MenuAct::Paste => self.browser_paste(cx),
-            MenuAct::SelectAll => self.browser.run("document.execCommand('selectAll')"),
-            MenuAct::Search(q) => self.browser.go(&search_url(&q)),
-            MenuAct::Back => self.browser.back(),
-            MenuAct::Forward => self.browser.forward(),
-            MenuAct::Reload => self.browser.reload(),
-            MenuAct::Inspect => self.browser.inspect(true),
-        }
-        cx.notify();
-    }
-
-    /// The right-click menu, placed at the click inside the page area.
-    fn render_page_menu(&self, menu: &Menu, cx: &mut Context<Self>) -> AnyElement {
-        let mut groups: Vec<Vec<(&'static str, MenuAct)>> = Vec::new();
-        if !menu.link.is_empty() {
-            groups.push(vec![
-                ("Open Link", MenuAct::Open(menu.link.clone())),
-                ("Open Link in Default Browser", MenuAct::OpenOutside(menu.link.clone())),
-                ("Copy Link Address", MenuAct::CopyText(menu.link.clone())),
-            ]);
-        }
-        if !menu.image.is_empty() {
-            groups.push(vec![
-                ("Open Image", MenuAct::Open(menu.image.clone())),
-                ("Open Image in Default Browser", MenuAct::OpenOutside(menu.image.clone())),
-                ("Copy Image", MenuAct::CopyImage(menu.image.clone(), menu.image_rect)),
-                ("Copy Image Address", MenuAct::CopyText(menu.image.clone())),
-            ]);
-        }
-        let selected = !menu.selection.trim().is_empty();
-        if menu.editable {
-            let mut g = Vec::new();
-            if selected {
-                g.push(("Cut", MenuAct::Cut));
-                g.push(("Copy", MenuAct::CopyText(menu.selection.clone())));
-            }
-            g.push(("Paste", MenuAct::Paste));
-            g.push(("Select All", MenuAct::SelectAll));
-            groups.push(g);
-        } else if selected {
-            groups.push(vec![("Copy", MenuAct::CopyText(menu.selection.clone())), ("Search the Web", MenuAct::Search(menu.selection.trim().to_string()))]);
-        }
-        if groups.is_empty() {
-            groups.push(vec![
-                ("Back", MenuAct::Back),
-                ("Forward", MenuAct::Forward),
-                ("Reload", MenuAct::Reload),
-                ("Copy Page Address", MenuAct::CopyText(self.browser.tab.url.clone())),
-            ]);
-        }
-        groups.push(vec![("Inspect", MenuAct::Inspect)]);
-
-        let rows: usize = groups.iter().map(Vec::len).sum();
-        let (w, h) = (236., rows as f32 * 29. + (groups.len() - 1) as f32 * 9. + 14.);
-        let area = self.browser.surface;
-        let (aw, ah) = (f32::from(area.size.width), f32::from(area.size.height));
-        let (mut x, mut y) = (f32::from(menu.at.x - area.origin.x), f32::from(menu.at.y - area.origin.y));
-        if x + w > aw - 4. {
-            x = (x - w).max(4.);
-        }
-        if y + h > ah - 4. {
-            y = (y - h).max(4.);
-        }
-        let mut panel = crate::menu_panel()
-            .id("browser-menu")
-            .w(px(w))
-            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.browser.menu = None;
-                cx.notify();
-            }));
-        let mut n = 0u64;
-        for (i, group) in groups.into_iter().enumerate() {
-            if i > 0 {
-                panel = panel.child(div().h(px(1.)).mx_1().my_1().bg(rgba(0x0000000f)));
-            }
-            for (label, act) in group {
-                n += 1;
-                panel = panel.child(
-                    crate::menu_row(gpui::ElementId::NamedInteger("browser-menu".into(), n), false)
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| this.browser_menu_act(act.clone(), cx))),
-                );
-            }
-        }
-        div().absolute().left(px(x)).top(px(y)).child(panel).into_any_element()
-    }
-
-    /// DevTools docked under the page.
-    fn render_devtools(&self, cx: &mut Context<Self>) -> AnyElement {
-        let d = &self.browser.devtools;
-        let view = cx.entity();
-        let surface = canvas(
-            move |bounds, _, _| bounds,
-            move |_, bounds, window, cx| {
-                view.update(cx, |this, _| this.browser.place_devtools(bounds, window));
-            },
-        )
-        .absolute()
-        .inset_0()
-        .size_full();
-        let mut area = div().id("devtools-page").relative().flex_1().min_h_0().bg(rgb(0xffffff)).child(surface);
-        if let Some(frame) = &d.frame {
-            area = area.child(img(ImageSource::Render(frame.clone())).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));
-        }
-        let note = d.error.clone().or_else(|| (d.frame.is_none()).then(|| "Opening DevTools…".to_string()));
-        if let Some(note) = note {
-            area = area.child(div().absolute().top(px(14.)).left(px(14.)).text_size(px(12.5)).text_color(rgb(FAINT)).child(note));
-        }
-        if d.page.is_some() {
-            area = area
-                .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    this.set_agent_browser_paused(true);
-                    window.focus(&this.focus);
-                    this.browser.page_focused = true;
-                    this.browser.keys_to_devtools = true;
-                    this.browser.editing_address = false;
-                    this.browser.menu = None;
-                    this.bench.blur();
-                    this.browser.devtools.held = Some(ev.button);
-                    this.browser.devtools_mouse("mousePressed", ev.position, Some(ev.button), ev.click_count, &ev.modifiers);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
-                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
-                    this.browser.devtools_mouse("mouseMoved", ev.position, ev.pressed_button, 0, &ev.modifiers);
-                }))
-                .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, _| {
-                    let d = &this.browser.devtools;
-                    if let Some(page) = &d.page {
-                        send_wheel(page, d.surface.origin, ev);
-                    }
-                }));
-            for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
-                let up = move |this: &mut Gx, ev: &MouseUpEvent, _: &mut Window, _: &mut Context<Gx>| {
-                    if this.browser.devtools.held.take().is_some() {
-                        this.browser.devtools_mouse("mouseReleased", ev.position, Some(ev.button), ev.click_count, &ev.modifiers);
-                    }
-                };
-                area = area.on_mouse_up(button, cx.listener(up)).on_mouse_up_out(button, cx.listener(up));
-            }
-        }
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .h(px(28.))
-            .pl_3()
-            .pr_1()
-            .flex_none()
-            .border_b_1()
-            .border_color(rgba(0x0000000f))
-            .text_size(px(12.))
-            .text_color(rgb(MUTED))
-            .child("DevTools")
-            .child(
-                div()
-                    .id("devtools-close")
-                    .size(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .hover(|s| s.bg(rgb(HOVER_BG)))
-                    .cursor_pointer()
-                    .child(gpui::svg().path("icons/close.svg").size(px(12.)).text_color(rgb(MUTED)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.browser.close_devtools();
-                        cx.notify();
-                    })),
-            );
-        div()
-            .id("devtools")
-            .flex_none()
-            .h(relative(0.45))
-            .mx_3()
-            .mb_3()
-            .flex()
-            .flex_col()
-            .rounded_lg()
-            .overflow_hidden()
-            .border_1()
-            .border_color(rgba(0x0000000f))
-            .child(header)
-            .child(area)
-            .into_any_element()
-    }
-
-    pub fn browser_has_focus(&self) -> bool {
-        self.palette.is_none() && !self.settings && self.browser.tab.dialog.is_none() && self.browser.page_ready()
+    /// Typed text never comes through gx while the page has the keyboard:
+    /// the web view takes it directly.
+    pub fn browser_insert_text(&mut self, _text: &str) -> bool {
+        false
     }
 
     fn render_browser_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2478,19 +1707,15 @@ impl Gx {
                 cx.notify();
             })));
 
-        // The page is a picture Chromium streams; gx's own menus simply draw on top.
+        // The web view is a native view on top of this area. gx's own menus
+        // and the palette would be hidden under it, so it steps aside then.
         // A blank page would be a white slab in dark mode; show the hint instead.
-        let showing = b.tab.frame.is_some() && !b.tab.url.is_empty();
+        let show = b.open && !b.tab.url.is_empty() && !self.page_covered(cx);
         let view = cx.entity();
         let surface = canvas(
             move |bounds, _, _| bounds,
-            move |_, bounds, window, cx| {
-                view.update(cx, |this, cx| {
-                    this.browser.place(bounds, window);
-                    if this.browser_has_focus() {
-                        window.handle_input(&this.focus, ElementInputHandler::new(bounds, view.clone()), cx);
-                    }
-                });
+            move |_, bounds, _, cx| {
+                view.update(cx, |this, _| this.browser.place(bounds, show));
             },
         )
         .absolute()
@@ -2505,111 +1730,12 @@ impl Gx {
             .mb_3()
             .rounded_lg()
             .overflow_hidden()
-            .when(showing, |d| d.bg(gpui::rgb(0xffffff)))
             .border_1()
             .border_color(rgba(0x0000000f))
-            .cursor(if b.tab.page.is_some() && !b.tab.url.is_empty() { b.cursor() } else { CursorStyle::Arrow })
             .child(surface);
-        if let (Some(frame), true) = (&b.tab.frame, showing) {
-            content = content.child(img(ImageSource::Render(frame.clone())).absolute().top_0().left_0().size_full().rounded_lg().object_fit(ObjectFit::Fill));
-        }
-        if b.tab.page.is_some() {
-            content = content
-                .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    this.set_agent_browser_paused(true);
-                    window.focus(&this.focus);
-                    this.browser.page_focused = true;
-                    this.browser.keys_to_devtools = false;
-                    this.browser.editing_address = false;
-                    this.browser.menu = None;
-                    this.bench.blur();
-                    this.browser.held = Some(ev.button);
-                    this.browser.mouse("mousePressed", ev.position, Some(ev.button), ev.click_count, &ev.modifiers);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
-                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                    this.browser.mouse("mouseMoved", ev.position, ev.pressed_button, 0, &ev.modifiers);
-                    this.browser.sample_cursor(ev.position);
-                    cx.notify();
-                }))
-                .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
-                    this.set_agent_browser_paused(true);
-                    if this.browser.menu.take().is_some() {
-                        cx.notify();
-                    }
-                    if let Some(page) = &this.browser.tab.page {
-                        send_wheel(page, this.browser.surface.origin, ev);
-                    }
-                }));
-            for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
-                let up = move |this: &mut Gx, ev: &MouseUpEvent, _: &mut Window, _: &mut Context<Gx>| {
-                    if this.browser.held.is_some() {
-                        this.browser.held = None;
-                        this.browser.mouse("mouseReleased", ev.position, Some(ev.button), ev.click_count, &ev.modifiers);
-                    }
-                };
-                content = content.on_mouse_up(button, cx.listener(up)).on_mouse_up_out(button, cx.listener(up));
-            }
-        }
-        if let Some(dialog) = &b.tab.dialog {
-            let mut card = div().id("browser-dialog").absolute().inset_0().flex().items_center().justify_center()
-                .bg(rgba(0x00000044))
-                .on_any_mouse_down(cx.listener(|_, _, _, cx| cx.stop_propagation()));
-            let mut body = div().w_full().mx_4().max_w(px(420.)).p_4().rounded_lg().bg(rgb(0xffffff))
-                .flex().flex_col().gap_3().text_size(px(13.)).text_color(rgb(BODY))
-                .child(dialog.message.clone());
-            if dialog.kind == "prompt" {
-                body = body.child(div().h(px(34.)).px_2().border_1().border_color(rgb(FAINT)).rounded_md().child(PromptElement {
-                    view: cx.entity(), placeholder: "".into(), width: px((width - 100.).min(380.)),
-                    caret_on: self.caret_on, caret: rgb(ACCENT).into(), selection: rgba(0x4a6cf733).into(),
-                    placeholder_color: rgb(FAINT).into(), chips: Vec::new(),
-                    pick: |g: &Gx| &g.browser.tab.dialog.as_ref().unwrap().prompt,
-                    pick_mut: |g: &mut Gx| g.browser.dialog_prompt_mut(),
-                    takes_input: self.palette.is_none() && !self.settings,
-                }));
-            }
-            let button = |id: &'static str, label: &'static str| div().id(id).px_3().py_1().rounded_md()
-                .bg(rgb(HOVER_BG)).cursor_pointer().child(label);
-            let mut actions = div().flex().justify_end().gap_2();
-            if dialog.kind != "alert" {
-                actions = actions.child(button("dialog-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| {
-                    this.browser.dismiss_dialog(); cx.notify();
-                })));
-            }
-            actions = actions.child(button("dialog-accept", "OK").on_click(cx.listener(|this, _, _, cx| {
-                this.browser.confirm_dialog(); cx.notify();
-            })));
-            body = body.child(actions);
-            card = card.child(body);
-            content = content.child(card);
-        }
-        if let Some(menu) = &b.menu {
-            content = content.child(self.render_page_menu(menu, cx));
-        }
+        // These show only while the view is out of the way.
         if let Some(e) = &b.error {
-            let mut note = div().absolute().top(px(20.)).left(px(20.)).right(px(20.)).flex().flex_col().items_start().gap_2().text_size(px(12.5)).text_color(rgb(MUTED)).child(e.clone());
-            if b.no_browser && cdp::can_download() {
-                note = note.child(
-                    div()
-                        .id("browser-download")
-                        .flex_none()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(ACCENT))
-                        .text_color(rgb(0xffffff))
-                        .cursor_pointer()
-                        .child("Download Chromium (about 100 MB)")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.browser.download();
-                            cx.notify();
-                        })),
-                );
-            }
-            content = content.child(note);
-        } else if b.downloading.is_some() {
-            content = content.child(div().absolute().top(px(20.)).left(px(20.)).text_size(px(12.5)).text_color(rgb(MUTED)).child("Downloading Chromium…"));
+            content = content.child(div().absolute().top(px(20.)).left(px(20.)).right(px(20.)).text_size(px(12.5)).text_color(rgb(MUTED)).child(e.clone()));
         } else if b.tab.url.is_empty() {
             content = content.child(
                 div()
@@ -2623,8 +1749,6 @@ impl Gx {
                     .text_color(rgb(FAINT))
                     .child("Type an address or search above, or click a link in a reply"),
             );
-        } else if b.tab.page.is_none() || b.tab.frame.is_none() {
-            content = content.child(div().absolute().top(px(20.)).left(px(20.)).text_size(px(12.5)).text_color(rgb(FAINT)).child("Starting the browser…"));
         }
         div()
             .id("browser")
@@ -2656,314 +1780,14 @@ impl Gx {
                     }))
             }))
             .child(content)
-            .when(b.devtools.open, |d| d.child(self.render_devtools(cx)))
             .into_any_element()
-    }
-}
-
-/// A key press as a shortcut: the same key, typing nothing.
-pub(crate) fn shortcut(mut def: cdp::KeyDef) -> cdp::KeyDef {
-    def.text = None;
-    def
-}
-
-/// Put text the page copied on the clipboard.
-pub fn deliver_copied(gx: &mut Gx, cx: &mut Context<Gx>) {
-    if let Some(text) = gx.browser.take_copied() {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-    }
-    if let Some(image) = gx.browser.copied_image.lock().unwrap().take() {
-        cx.write_to_clipboard(ClipboardItem::new_image(&image));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The debugging tools against a real Chromium: console, network with a
-    /// response body, what an action changed, awaited eval and screenshots.
-    #[test]
-    #[ignore]
-    fn agent_debug_tools_on_a_real_page() {
-        use base64::Engine;
-        let _turn = cdp::live_test();
-        let mut b = Browser::default();
-        let call = |b: &mut Browser, tool: &str, args: Value| -> Result<String, String> {
-            let (tx, rx) = mpsc::channel();
-            b.enqueue(vec![Call { tool: tool.into(), args, reply: tx, cancelled: Arc::new(AtomicBool::new(false)) }]);
-            let end = Instant::now() + Duration::from_secs(20);
-            loop {
-                b.ensure_at(2.);
-                b.drain();
-                b.service();
-                if let Ok(r) = rx.try_recv() {
-                    return r;
-                }
-                assert!(Instant::now() < end, "{tool} didn't answer");
-                std::thread::sleep(Duration::from_millis(16));
-            }
-        };
-        let html = "<h1 id=h>Hi</h1><button style='width:120px;height:40px' onclick=\"console.warn('clicked warn'); \
-                    fetch('/api/data?x=1').then(r => r.text()).then(t => h.dataset.got = t.length); \
-                    fetch('http://127.0.0.1:9/nope').catch(() => {})\">Go</button><script>console.log('hello log')</script>";
-        let site = TestSite::new(html);
-        call(&mut b, "browser_open", json!({"url": site.url})).unwrap();
-
-        let console = call(&mut b, "browser_console", json!({})).unwrap();
-        assert!(console.contains("log [console] hello log"), "{console}");
-        assert_eq!(call(&mut b, "browser_console", json!({"only_new": true})).unwrap(), "Nothing new in the console");
-
-        let found = call(&mut b, "browser_find", json!({})).unwrap();
-        let go: u64 = found.lines().find(|l| l.contains("Go")).map(|l| l[1..l.find(']').unwrap()].parse().unwrap()).unwrap();
-        let clicked = call(&mut b, "browser_click", json!({"ref": go})).unwrap();
-        println!("{clicked}");
-        assert!(clicked.contains("Page errors and warnings since:") && clicked.contains("clicked warn"), "{clicked}");
-        assert!(clicked.contains("127.0.0.1:9/nope") && clicked.contains("FAILED"), "{clicked}");
-
-        let warned = call(&mut b, "browser_console", json!({"only_new": true, "level": "warning"})).unwrap();
-        assert!(warned.contains("warning [console] clicked warn"), "{warned}");
-
-        let api = call(&mut b, "browser_network", json!({"filter": "/api/data"})).unwrap();
-        println!("{api}");
-        let line = api.lines().find(|l| l.contains("/api/data?x=1")).unwrap_or_else(|| panic!("{api}"));
-        assert!(line.contains("→ 200"), "{line}");
-        let id: u64 = line[1..line.find(' ').unwrap()].parse().unwrap();
-        let body = call(&mut b, "browser_network", json!({"id": id})).unwrap();
-        assert!(body.contains("<h1 id=h>Hi</h1>"), "{body}");
-        let failed = call(&mut b, "browser_network", json!({"failed_only": true})).unwrap();
-        assert!(failed.contains("127.0.0.1:9/nope") && !failed.contains("/api/data"), "{failed}");
-
-        let awaited = call(&mut b, "browser_eval", json!({"expression": "new Promise(r => setTimeout(() => r(6 * 7), 50))"})).unwrap();
-        assert_eq!(awaited, "42");
-        let element = call(&mut b, "browser_eval", json!({"expression": "document.querySelector('h1')"})).unwrap();
-        assert!(element.starts_with("<h1"), "{element}");
-        let thrown = call(&mut b, "browser_eval", json!({"expression": "Promise.reject(new Error('nope'))"}));
-        assert!(thrown.as_ref().is_err_and(|e| e.contains("nope")), "{thrown:?}");
-
-        let size = |shot: &str| {
-            let (mime, caption, data) = browser_mcp::parse_image_reply(shot).unwrap_or_else(|| panic!("not an image: {shot:.200}"));
-            assert_eq!(mime, "image/jpeg");
-            let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
-            let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).unwrap();
-            println!("{caption}: {}x{}", img.width(), img.height());
-            (img.width(), img.height())
-        };
-        let (w, h) = size(&call(&mut b, "browser_screenshot", json!({})).unwrap());
-        assert!(w > 200 && w <= 1600 && h > 100, "{w}x{h}");
-        let (bw, bh) = size(&call(&mut b, "browser_screenshot", json!({"ref": go})).unwrap());
-        assert!((110..=130).contains(&bw) && (30..=50).contains(&bh), "button shot {bw}x{bh}");
-        assert!(call(&mut b, "browser_screenshot", json!({"ref": 99999})).is_err());
-        b.tab.page = None;
-        cdp::shutdown();
-    }
-
-    struct TestSite {
-        url: String,
-        stop: Arc<AtomicBool>,
-        thread: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl TestSite {
-        fn new(html: &str) -> Self {
-            let body = html.as_bytes().to_vec();
-            Self::with_response(move |_| ("text/html", body.clone()))
-        }
-
-        fn with_response(response: impl Fn(&str) -> (&'static str, Vec<u8>) + Send + 'static) -> Self {
-            use std::io::{BufRead, BufReader, Write};
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}/", listener.local_addr().unwrap());
-            listener.set_nonblocking(true).unwrap();
-            let stop = Arc::new(AtomicBool::new(false));
-            let stopped = stop.clone();
-            let thread = std::thread::spawn(move || {
-                while !stopped.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            // Winsock can inherit the listener's nonblocking mode.
-                            stream.set_nonblocking(false).unwrap();
-                            stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-                            let mut reader = BufReader::new(&mut stream);
-                            let mut request = String::new();
-                            if !matches!(reader.read_line(&mut request), Ok(n) if n > 0) {
-                                continue;
-                            }
-                            // Drain the request before closing the connection. Closing
-                            // with unread bytes can reset the connection on Windows.
-                            let mut header = String::new();
-                            while matches!(reader.read_line(&mut header), Ok(n) if n > 0) && header != "\r\n" {
-                                header.clear();
-                            }
-                            if header != "\r\n" {
-                                continue;
-                            }
-
-                            let (content_type, body) = response(&request);
-                            let _ = write!(
-                                stream,
-                                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            ).and_then(|()| stream.write_all(&body));
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(error) => panic!("{error}"),
-                    }
-                }
-            });
-            Self { url, stop, thread: Some(thread) }
-        }
-    }
-
-    impl Drop for TestSite {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Release);
-            self.thread.take().unwrap().join().unwrap();
-        }
-    }
-
-    fn queue(b: &mut Browser, tool: &str, args: Value) -> mpsc::Receiver<Result<String, String>> {
-        let (reply, result) = mpsc::channel();
-        b.enqueue(vec![Call { tool: tool.into(), args, reply, cancelled: Arc::new(AtomicBool::new(false)) }]);
-        result
-    }
-
-    fn spin(b: &mut Browser, done: impl Fn(&Browser) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(25);
-        loop {
-            b.ensure_at(2.);
-            b.drain();
-            b.service();
-            if done(b) { return; }
-            assert!(Instant::now() < deadline, "Browser state did not settle, URL {}, loading {}", b.tab.url, b.tab.loading);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn receive(b: &mut Browser, result: mpsc::Receiver<Result<String, String>>) -> Result<String, String> {
-        let deadline = Instant::now() + Duration::from_secs(25);
-        loop {
-            b.ensure_at(2.);
-            b.drain();
-            b.service();
-            if let Ok(result) = result.try_recv() { return result; }
-            assert!(Instant::now() < deadline, "Browser tool did not answer");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn invoke(b: &mut Browser, tool: &str, args: Value) -> Result<String, String> {
-        let result = queue(b, tool, args);
-        receive(b, result)
-    }
-
-    fn ref_of(found: &str, label: &str) -> u64 {
-        let line = found.lines().find(|line| line.contains(label)).unwrap_or_else(|| panic!("{label} missing in {found}"));
-        line[1..line.find(']').unwrap()].parse().unwrap()
-    }
-
-    #[test]
-    #[ignore]
-    fn browser_actions_are_serial_and_refs_fail_when_replaced() {
-        let _turn = cdp::live_test();
-        let site = TestSite::new("<input id=first placeholder=First><input id=second placeholder=Second><button id=save>Save</button>");
-        let mut b = Browser::default();
-        invoke(&mut b, "browser_open", json!({"url": site.url})).unwrap();
-        let found = invoke(&mut b, "browser_find", json!({})).unwrap();
-        let first = queue(&mut b, "browser_type", json!({"ref": ref_of(&found, "First"), "text": "Ada"}));
-        let second = queue(&mut b, "browser_type", json!({"ref": ref_of(&found, "Second"), "text": "Lovelace"}));
-        receive(&mut b, first).unwrap();
-        receive(&mut b, second).unwrap();
-        let values = invoke(&mut b, "browser_eval", json!({"expression": "[first.value, second.value]"})).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&values).unwrap(), json!(["Ada", "Lovelace"]));
-
-        invoke(&mut b, "browser_eval", json!({"expression": "save.replaceWith(save.cloneNode(true)); 'replaced'"})).unwrap();
-        let error = invoke(&mut b, "browser_click", json!({"ref": ref_of(&found, "Save")})).unwrap_err();
-        assert!(error.contains("no longer on the page"), "{error}");
-
-        let cancelled = queue(&mut b, "browser_type", json!({"ref": ref_of(&found, "First"), "text": "should not arrive"}));
-        b.agent_paused = true;
-        assert!(receive(&mut b, cancelled).is_err());
-        b.agent_paused = false;
-        assert_eq!(invoke(&mut b, "browser_eval", json!({"expression": "first.value"})).unwrap(), "Ada");
-    }
-
-    #[test]
-    #[ignore]
-    fn browser_navigation_reports_noops_failures_and_each_destination() {
-        let _turn = cdp::live_test();
-        let site = TestSite::new("<h1>Navigation</h1>");
-        let mut b = Browser::default();
-        invoke(&mut b, "browser_open", json!({"url": site.url})).unwrap();
-        let before = Instant::now();
-        let forward = invoke(&mut b, "browser_navigate", json!({"action": "forward"})).unwrap();
-        assert!(forward.starts_with("No history"), "{forward}");
-        assert!(before.elapsed() < Duration::from_secs(2));
-
-        let one = format!("{}one", site.url);
-        let two = format!("{}two", site.url);
-        let first = queue(&mut b, "browser_open", json!({"url": one}));
-        let second = queue(&mut b, "browser_open", json!({"url": two}));
-        assert_eq!(receive(&mut b, first).unwrap(), format!("Loaded {one}"));
-        assert_eq!(receive(&mut b, second).unwrap(), format!("Loaded {two}"));
-        let fragment = format!("{two}#fragment");
-        assert_eq!(invoke(&mut b, "browser_open", json!({"url": fragment})).unwrap(), format!("Loaded {fragment}"));
-        let back = invoke(&mut b, "browser_navigate", json!({"action": "back"})).unwrap();
-        assert_eq!(back, format!("Loaded {two}"));
-        assert_eq!(invoke(&mut b, "browser_navigate", json!({"action": "reload"})).unwrap(), format!("Loaded {two}"));
-        let error = invoke(&mut b, "browser_open", json!({"url": "http://127.0.0.1:1/"})).unwrap_err();
-        assert!(error.contains("ERR_UNSAFE_PORT"), "{error}");
-    }
-
-    #[test]
-    #[ignore]
-    fn browser_dialogs_wait_for_the_user_and_contexts_are_isolated() {
-        let _turn = cdp::live_test();
-        let site = TestSite::new("<button onclick=\"window.answer=confirm('Continue?')\">Confirm</button>");
-        let mut b = Browser::default();
-        invoke(&mut b, "browser_open", json!({"url": site.url})).unwrap();
-        let found = invoke(&mut b, "browser_find", json!({})).unwrap();
-        let clicked = queue(&mut b, "browser_click", json!({"ref": ref_of(&found, "Confirm")}));
-        spin(&mut b, |browser| browser.has_dialog());
-        assert_eq!(b.tab.dialog.as_ref().unwrap().message, "Continue?");
-        assert!(receive(&mut b, clicked).unwrap_err().contains("dialog"));
-        b.dismiss_dialog();
-        assert_eq!(invoke(&mut b, "browser_eval", json!({"expression": "window.answer"})).unwrap(), "false");
-
-        // Open the prompt from the page so its appearance cannot cancel the
-        // agent call we would otherwise use to schedule it.
-        b.tab.page.as_ref().unwrap().send("Runtime.evaluate", json!({
-            "expression": "window.answer = prompt('Name?', 'Default')"
-        }));
-        spin(&mut b, |browser| browser.has_prompt_dialog());
-        b.dialog_prompt_mut().set_text("Ada");
-        b.confirm_dialog();
-        assert_eq!(invoke(&mut b, "browser_eval", json!({"expression": "window.answer"})).unwrap(), "Ada");
-
-        invoke(&mut b, "browser_eval", json!({"expression": "localStorage.setItem('gx-test', 'private'); document.cookie = 'gx-test=private'; 'saved'"})).unwrap();
-        let mut other = Browser::default();
-        invoke(&mut other, "browser_open", json!({"url": site.url})).unwrap();
-        assert_eq!(invoke(&mut other, "browser_eval", json!({"expression": "localStorage.getItem('gx-test') === null && !document.cookie.includes('gx-test')"})).unwrap(), "true");
-    }
-
-    #[test]
-    #[ignore]
-    fn browser_popup_preserves_opener_and_returns_when_closed() {
-        let _turn = cdp::live_test();
-        let site = TestSite::new("<button onclick=\"window.open('/popup', 'login')\">Sign in</button><script>window.addEventListener('message', e => { window.reply = e.data; });</script>");
-        let mut b = Browser::default();
-        invoke(&mut b, "browser_open", json!({"url": site.url})).unwrap();
-        let found = invoke(&mut b, "browser_find", json!({})).unwrap();
-        invoke(&mut b, "browser_click", json!({"ref": ref_of(&found, "Sign in")})).unwrap();
-        spin(&mut b, |browser| browser.tabs.len() == 1 && browser.tab.url.ends_with("/popup"));
-        assert_eq!(invoke(&mut b, "browser_eval", json!({"expression": "!!opener"})).unwrap(), "true");
-        invoke(&mut b, "browser_eval", json!({"expression": "opener.postMessage('signed in', location.origin); 'sent'"})).unwrap();
-        let _ = invoke(&mut b, "browser_eval", json!({"expression": "window.close(); 'closed'"}));
-        spin(&mut b, |browser| browser.tabs.is_empty() && browser.tab.url == site.url);
-        assert_eq!(invoke(&mut b, "browser_eval", json!({"expression": "window.reply"})).unwrap(), "signed in");
-    }
+    use serde_json::json;
 
     #[test]
     fn addresses() {
@@ -2975,201 +1799,28 @@ mod tests {
         assert_eq!(normalize("  "), "");
     }
 
-    /// The right-click menu and Inspect against a real Chromium:
-    /// `cargo test -- --ignored context_menu`.
     #[test]
-    #[ignore]
-    fn context_menu_on_a_real_page() {
-        let _turn = cdp::live_test();
-        // Serve the photo as a real cached resource.
-        let mut jpeg = Vec::new();
-        let pixels = image::RgbImage::from_pixel(40, 30, image::Rgb([0, 128, 255]));
-        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&pixels).unwrap();
-        let served_jpeg = jpeg.clone();
-        let site = TestSite::with_response(move |request| {
-            if request.starts_with("GET /photo.jpg ") {
-                return ("image/jpeg", served_jpeg.clone());
-            }
-            let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='50' height='20'%3E%3Crect width='50' height='20' fill='red'/%3E%3C/svg%3E";
-            let html = format!(
-                "<body style='margin:0'><a id=l href='/next'>a link</a><p id=t>plain words</p>\
-                 <img id=i src='/photo.jpg' width=40 height=30><div id=own oncontextmenu='event.preventDefault()'>own menu</div>\
-                 <input id=f value='field text'><div style='height:2000px'></div><img id=s src=\"{svg}\" width=50 height=20></body>"
-            );
-            ("text/html", html.into_bytes())
-        });
-        let base = site.url.trim_end_matches('/');
-        let mut b = Browser::default();
-        b.open = true;
-        let spin = |b: &mut Browser, done: &dyn Fn(&Browser) -> bool, what: &str| {
-            let end = Instant::now() + Duration::from_secs(20);
-            loop {
-                b.ensure_at(2.);
-                b.drain();
-                b.service();
-                if done(b) {
-                    return;
-                }
-                assert!(Instant::now() < end, "timed out waiting for {what}");
-                std::thread::sleep(Duration::from_millis(16));
-            }
-        };
-        b.go(&site.url);
-        spin(&mut b, &|b| {
-            let Some(page) = &b.tab.page else { return false };
-            let (tx, rx) = mpsc::channel();
-            page.eval("document.readyState === 'complete' && !!document.getElementById('l')", move |raw| {
-                let _ = tx.send(raw);
-            });
-            rx.recv_timeout(Duration::from_millis(250)).is_ok_and(|raw| raw == "true")
-        }, "the context-menu fixture to load");
-        let center = |b: &mut Browser, id: &str| -> gpui::Point<Pixels> {
-            let (tx, rx) = mpsc::channel();
-            b.tab.page.as_ref().unwrap().eval(
-                &format!("(() => {{ const e = document.getElementById('{id}'); e.scrollIntoView({{block: 'center'}}); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()"),
-                move |raw| { let _ = tx.send(raw); },
-            );
-            let v: Vec<f32> = serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
-            gpui::point(px(v[0]), px(v[1]))
-        };
-        let right_click = |b: &mut Browser, at: gpui::Point<Pixels>| -> Option<Menu> {
-            let m = gpui::Modifiers::default();
-            b.held = Some(MouseButton::Right);
-            b.mouse("mousePressed", at, Some(MouseButton::Right), 1, &m);
-            b.held = None;
-            b.mouse("mouseReleased", at, Some(MouseButton::Right), 1, &m);
-            let end = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < end {
-                b.drain();
-                if b.menu.is_some() {
-                    return b.menu.take();
-                }
-                std::thread::sleep(Duration::from_millis(16));
-            }
-            None
-        };
-        let at = center(&mut b, "l");
-        let m = right_click(&mut b, at).expect("menu on a link");
-        assert_eq!(m.link, format!("{base}/next"));
-        assert!(m.image.is_empty() && !m.editable);
-
-        let at = center(&mut b, "i");
-        let m = right_click(&mut b, at).expect("menu on an image");
-        assert_eq!(m.image, format!("{base}/photo.jpg"));
-        b.copy_image(m.image.clone(), m.image_rect);
-        let end = Instant::now() + Duration::from_secs(5);
-        let copied = loop {
-            if let Some(i) = b.copied_image.lock().unwrap().take() {
-                break i;
-            }
-            assert!(Instant::now() < end, "the photo wasn't copied");
-            std::thread::sleep(Duration::from_millis(16));
-        };
-        assert_eq!(copied.format, gpui::ImageFormat::Jpeg, "copied the file itself");
-        assert_eq!(copied.bytes, jpeg);
-
-        let at = center(&mut b, "own");
-        assert!(right_click(&mut b, at).is_none(), "the page's own menu wins");
-
-        let at = center(&mut b, "f");
-        let m = right_click(&mut b, at).expect("menu on a field");
-        assert!(m.editable);
-
-        // An SVG isn't something other apps paste: copy what's on screen,
-        // from a scrolled page.
-        let at = center(&mut b, "s");
-        let m = right_click(&mut b, at).expect("menu on an svg");
-        b.copy_image(m.image.clone(), m.image_rect);
-        let end = Instant::now() + Duration::from_secs(5);
-        let shot = loop {
-            if let Some(i) = b.copied_image.lock().unwrap().take() {
-                break i;
-            }
-            assert!(Instant::now() < end, "the svg wasn't copied");
-            std::thread::sleep(Duration::from_millis(16));
-        };
-        assert_eq!(shot.format, gpui::ImageFormat::Png);
-        if let Some(out) = std::env::var_os("GX_TEST_OUT") {
-            std::fs::write(out, &shot.bytes).unwrap();
-        }
-
-        // Inspect selects the element in DevTools' Elements panel.
-        let at = center(&mut b, "t");
-        right_click(&mut b, at).expect("menu on text");
-        b.inspect(true);
-        spin(&mut b, &|b| b.devtools.page.is_some(), "DevTools to start");
-        spin(&mut b, &|b| b.devtools.reveal_tries > 0 && b.devtools.reveal.lock().unwrap().is_none(), "Elements to select the paragraph");
-        assert!(b.devtools.reveal_tries < 40, "gave up revealing");
-        let (tx, rx) = mpsc::channel();
-        b.devtools.page.as_ref().unwrap().call(
-            "Runtime.evaluate",
-            json!({"expression": "(async () => { const UI = await import('devtools://devtools/bundled/ui/legacy/legacy.js'); const SDK = await import('devtools://devtools/bundled/core/sdk/sdk.js'); const n = UI.Context.Context.instance().flavor(SDK.DOMModel.DOMNode); return n ? n.nodeName() + '#' + n.getAttribute('id') : 'none'; })()", "awaitPromise": true, "returnByValue": true}),
-            move |r| { let _ = tx.send(r.map(|v| v["result"]["value"].clone())); },
-        );
-        let selected = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-        assert_eq!(selected, "P#t");
-        b.close_devtools();
-        b.tab.page = None;
-        cdp::shutdown();
+    fn requests_from_the_page() {
+        let mut tab = Tab::default();
+        record_request(&mut tab, &json!({"ph": "start", "id": 1, "method": "POST", "url": "https://a.b/api", "type": "fetch"}));
+        record_request(&mut tab, &json!({"ph": "res", "url": "https://a.b/app.js", "type": "script", "status": 200, "ms": 12.0, "bytes": 2048.0}));
+        record_request(&mut tab, &json!({"ph": "res", "url": "data:image/png;base64,AA"}));
+        assert_eq!(tab.network.len(), 2);
+        assert!(!tab.network[0].done());
+        record_request(&mut tab, &json!({"ph": "end", "id": 1, "status": 500, "mime": "application/json", "ms": 30.0}));
+        let q = &tab.network[0];
+        assert!(q.failed() && q.done());
+        assert_eq!(q.line(), "#1 POST https://a.b/api → 500 [fetch] 30 ms");
+        assert_eq!(tab.network[1].line(), "#2 GET https://a.b/app.js → 200 [script] 12 ms 2.0 KB");
     }
 
-    /// Drives the panel the way the agent does, against a real Chromium:
-    /// `cargo test -- --ignored agent_tools`.
     #[test]
-    #[ignore]
-    fn agent_tools_drive_a_real_page() {
-        let _turn = cdp::live_test();
-        let mut b = Browser::default();
-        let call = |b: &mut Browser, tool: &str, args: Value| -> Result<String, String> {
-            let (tx, rx) = mpsc::channel();
-            b.enqueue(vec![Call { tool: tool.into(), args, reply: tx, cancelled: Arc::new(AtomicBool::new(false)) }]);
-            let end = Instant::now() + Duration::from_secs(20);
-            loop {
-                b.ensure_at(2.);
-                b.drain();
-                b.service();
-                if let Ok(r) = rx.try_recv() {
-                    return r;
-                }
-                assert!(Instant::now() < end, "{tool} didn't answer");
-                std::thread::sleep(Duration::from_millis(16));
-            }
-        };
-        let html = "<h1 id=h>Start</h1><input id=q placeholder=Name><button onclick=\"h.textContent='Hello '+q.value\">Greet</button>\
-                    <a href='#next' target=_blank rel=opener>pop</a><script>console.error('boom')</script>";
-        let site = TestSite::new(html);
-        let opened = call(&mut b, "browser_open", json!({"url": site.url})).unwrap();
-        assert!(opened.starts_with("Loaded"), "{opened}");
-        let found = call(&mut b, "browser_find", json!({})).unwrap();
-        println!("{found}");
-        let ref_of = |label: &str| -> u64 {
-            let line = found.lines().find(|l| l.contains(label)).unwrap_or_else(|| panic!("no {label} in {found}"));
-            line[1..line.find(']').unwrap()].parse().unwrap()
-        };
-        let typed = call(&mut b, "browser_type", json!({"ref": ref_of("Name"), "text": "Ada"})).unwrap();
-        assert!(typed.starts_with("Typed into") && !typed.contains("fallback"), "{typed}");
-        let clicked = call(&mut b, "browser_click", json!({"ref": ref_of("Greet")})).unwrap();
-        assert!(clicked.starts_with("Clicked") && !clicked.contains("script events"), "{clicked}");
-        let read = call(&mut b, "browser_eval", json!({"expression": "h.textContent"})).unwrap();
-        assert_eq!(read, "Hello Ada");
-        let pressed = call(&mut b, "browser_press", json!({"key": "Shift+Tab"})).unwrap();
-        assert!(pressed.starts_with("Pressed Shift+Tab"), "{pressed}");
-        assert!(b.tab.page_errors.iter().any(|e| e.contains("boom")), "{:?}", b.tab.page_errors);
-        assert!(b.tab.frame.is_none(), "no frames without a screencast");
-        // A real popup preserves its opener and the original tab.
-        call(&mut b, "browser_click", json!({"ref": ref_of("pop")})).unwrap();
-        let end = Instant::now() + Duration::from_secs(10);
-        while !b.tab.url.ends_with("#next") && Instant::now() < end {
-            b.drain();
-            b.service();
-            std::thread::sleep(Duration::from_millis(16));
-        }
-        assert!(b.tab.url.ends_with("#next"), "{}", b.tab.url);
-        assert_eq!(b.tabs.len(), 1);
-        assert!(!b.tabs[0].url.ends_with("#next"));
-        let opener = call(&mut b, "browser_eval", json!({"expression": "!!window.opener"})).unwrap();
-        assert_eq!(opener, "true");
-        b.tab.page = None;
-        cdp::shutdown();
+    fn errors_are_kept_for_the_run_panel() {
+        let mut tab = Tab::default();
+        push_log(&mut tab, "log", "console", "hi".into());
+        push_log(&mut tab, "error", "exception", "boom".into());
+        push_log(&mut tab, "error", "exception", "boom".into());
+        assert_eq!(tab.page_errors, vec!["boom".to_string()]);
+        assert_eq!(tab.console.len(), 3);
     }
 }

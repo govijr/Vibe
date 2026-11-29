@@ -4,33 +4,31 @@
 //! shows its page in a dock (the right one by default) the way the browser
 //! panel shows sites, and stops it when you close the panel or quit.
 //!
-//! The page runs in headless Chromium in a browser context of its own, so it
-//! never sees the browser panel's cookies or sign-ins.
+//! The page runs in a web view of its own (the OS's, as in the browser
+//! panel) with a private, in-memory data store, so it never sees the browser
+//! panel's cookies or sign-ins.
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     io::{Read, Seek, SeekFrom},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Mutex,
     },
     time::{Duration, Instant},
 };
 
-use gpui::{
-    canvas, div, img, prelude::*, AnyElement, Bounds, Context, CursorStyle, ElementId, ElementInputHandler, ImageSource, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, RenderImage, ScrollWheelEvent, SharedString,
-    StyledImage, Window,
-};
+use gpui::{canvas, div, prelude::*, AnyElement, Bounds, Context, ElementId, KeyDownEvent, Pixels, SharedString, Window};
 use serde::Deserialize;
-use serde_json::json;
+use wry::{dpi, Rect, WebView, WebViewBuilder};
 
 use crate::{
-    browser::{fit, send_mouse, send_wheel, shortcut},
-    cdp::{self, Page, StartError},
+    browser::rect_of,
     docks::Tool,
     theme::{px, rgb, rgba},
     Gx, ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED,
@@ -84,8 +82,10 @@ pub fn theme_css() -> String {
 /// The script that puts `css` in the page as `<style id="gx-theme">`, now and on every load.
 fn theme_script(css: &str) -> String {
     let css = serde_json::to_string(css).unwrap_or_default();
+    // The latest look is kept for the page's next load, which otherwise
+    // would start from the look the view was made with.
     format!(
-        "(()=>{{const css={css};const put=()=>{{const root=document.documentElement;if(!root)return false;\
+        "(()=>{{let css={css};try{{const k='__gxTheme';if(document.readyState==='loading'&&sessionStorage.getItem(k))css=sessionStorage.getItem(k);else sessionStorage.setItem(k,css);}}catch(_){{}}const put=()=>{{const root=document.documentElement;if(!root)return false;\
          let s=document.getElementById('gx-theme');if(!s){{s=document.createElement('style');s.id='gx-theme';(document.head||root).prepend(s);}}\
          if(s.textContent!==css){{s.textContent=css;window.dispatchEvent(new Event('gx-theme'));}}return true;}};\
          if(!put())document.addEventListener('readystatechange',put,{{once:true}});document.addEventListener('DOMContentLoaded',put);}})()"
@@ -241,7 +241,7 @@ fn spawn(spec: &PanelSpec, dir: &Path) -> Result<(u64, u16), String> {
 
 // ---------- one panel ----------
 
-type Started = Result<(u64, u16, Page), String>;
+type Started = Result<(u64, u16), String>;
 
 pub struct Running {
     pub id: String,
@@ -249,19 +249,18 @@ pub struct Running {
     dir: PathBuf,
     spec: PanelSpec,
     key: Option<u64>,
-    page: Option<Page>,
+    /// The port the process serves its page on, once it's listening.
+    port: Option<u16>,
+    web: Option<WebView>,
     starting: Option<mpsc::Receiver<Started>>,
-    frame: Option<Arc<RenderImage>>,
-    retired: Vec<Arc<RenderImage>>,
-    surface: Bounds<Pixels>,
-    metrics: Option<(i64, i64, f32)>,
-    casting: bool,
-    held: Option<MouseButton>,
+    placed: Option<Bounds<Pixels>>,
+    visible: bool,
     error: Option<String>,
     checked: Option<Instant>,
-    /// The theme CSS the page has, and the id of the script that adds it to new documents.
+    /// The theme CSS the page has.
     theme: Option<String>,
-    theme_script: Arc<Mutex<Option<String>>>,
+    /// The page took keyboard focus; set from the page, read by gx.
+    clicked: Rc<Cell<bool>>,
 }
 
 impl Running {
@@ -272,24 +271,62 @@ impl Running {
             dir,
             spec: m.panel.expect("read_manifest only returns panels"),
             key: None,
-            page: None,
+            port: None,
+            web: None,
             starting: None,
-            frame: None,
-            retired: Vec::new(),
-            surface: Bounds::default(),
-            metrics: None,
-            casting: false,
-            held: None,
+            placed: None,
+            visible: false,
             error: None,
             checked: None,
             theme: None,
-            theme_script: Arc::default(),
+            clicked: Rc::default(),
         }
     }
 
-    /// Start the process and its page, the first time the panel shows.
-    fn ensure(&mut self, scale: f32) {
-        if self.page.is_some() || self.starting.is_some() || self.error.is_some() {
+    /// Start the process the first time the panel shows, and the page's
+    /// view once it's listening (the view needs the window).
+    fn ensure(&mut self, window: &Window, css: &str) {
+        if self.error.is_some() || self.web.is_some() {
+            return;
+        }
+        if let Some(port) = self.port {
+            let clicked = self.clicked.clone();
+            let built = WebViewBuilder::new()
+                .with_url(format!("http://127.0.0.1:{port}/"))
+                .with_bounds(Rect { position: dpi::LogicalPosition::new(0, 0).into(), size: dpi::LogicalSize::new(1, 1).into() })
+                .with_incognito(true)
+                .with_accept_first_mouse(true)
+                .with_focused(false)
+                .with_devtools(true)
+                .with_initialization_script(theme_script(css))
+                .with_initialization_script(
+                    "addEventListener('mousedown', () => window.ipc.postMessage('focus'), true);\
+                     addEventListener('focusin', () => window.ipc.postMessage('focus'), true);",
+                )
+                .with_ipc_handler(move |req| {
+                    if req.body() == "focus" {
+                        clicked.set(true);
+                    }
+                })
+                .build_as_child(window);
+            match built {
+                Ok(w) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let view = crate::native_input::view_of(&w);
+                        crate::native_input::enable_dialogs(&view);
+                        crate::native_input::set_dark(&view, css.contains("color-scheme:dark"));
+                    }
+                    self.web = Some(w);
+                    self.theme = Some(css.to_string());
+                    self.visible = true;
+                    self.placed = None;
+                }
+                Err(e) => self.error = Some(format!("Couldn't open the panel: {e}")),
+            }
+            return;
+        }
+        if self.starting.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -298,19 +335,8 @@ impl Running {
         std::thread::Builder::new()
             .name("gx-ext-panel".into())
             .spawn(move || {
-                let result = spawn(&spec, &dir).and_then(|(key, port)| {
-                    cdp::open_page(&format!("http://127.0.0.1:{port}/"), scale)
-                        .map(|page| (key, port, page))
-                        .map_err(|e| {
-                            stop_child(key);
-                            match e {
-                                StartError::NoBrowser => "Panels run on Chromium, and none was found. Open the browser panel once to download it.".into(),
-                                StartError::Failed(e) => format!("Couldn't open the panel: {e}"),
-                            }
-                        })
-                });
                 // Closed before it started: don't leave the process running.
-                if let Err(mpsc::SendError(Ok((key, _, _)))) = tx.send(result) {
+                if let Err(mpsc::SendError(Ok((key, _)))) = tx.send(spawn(&spec, &dir)) {
                     stop_child(key);
                 }
             })
@@ -319,34 +345,24 @@ impl Running {
 
     /// Give the page gx's current look, when it changed.
     fn apply_theme(&mut self, css: &str) {
-        let Some(page) = &self.page else { return };
+        let Some(w) = &self.web else { return };
         if self.theme.as_deref() == Some(css) {
             return;
         }
         self.theme = Some(css.to_string());
-        let dark = css.contains("color-scheme:dark");
-        page.send("Emulation.setEmulatedMedia", json!({"features": [{"name": "prefers-color-scheme", "value": if dark { "dark" } else { "light" }}]}));
-        let script = theme_script(css);
-        if let Some(old) = self.theme_script.lock().unwrap().take() {
-            page.send("Page.removeScriptToEvaluateOnNewDocument", json!({"identifier": old}));
-        }
-        let slot = self.theme_script.clone();
-        page.call("Page.addScriptToEvaluateOnNewDocument", json!({"source": script}), move |r| {
-            if let Some(id) = r.ok().and_then(|v| v["identifier"].as_str().map(str::to_string)) {
-                *slot.lock().unwrap() = Some(id);
-            }
-        });
-        page.send("Runtime.evaluate", json!({"expression": script}));
+        #[cfg(target_os = "macos")]
+        crate::native_input::set_dark(&crate::native_input::view_of(w), css.contains("color-scheme:dark"));
+        let _ = w.evaluate_script(&theme_script(css));
     }
 
     fn stop(&mut self) {
         self.theme = None;
-        *self.theme_script.lock().unwrap() = None;
-        self.page = None;
+        if let Some(w) = self.web.take() {
+            let _ = w.set_visible(false);
+        }
+        self.port = None;
         self.starting = None;
-        self.frame = None;
-        self.metrics = None;
-        self.casting = false;
+        self.visible = false;
         if let Some(key) = self.key.take() {
             stop_child(key);
         }
@@ -362,9 +378,9 @@ impl Running {
         let mut changed = false;
         if let Some(rx) = &self.starting {
             match rx.try_recv() {
-                Ok(Ok((key, _, page))) => {
+                Ok(Ok((key, port))) => {
                     self.key = Some(key);
-                    self.page = Some(page);
+                    self.port = Some(port);
                     self.starting = None;
                     changed = true;
                 }
@@ -378,13 +394,6 @@ impl Running {
                     self.error = Some("The panel didn't start".into());
                     self.starting = None;
                     changed = true;
-                }
-            }
-        }
-        if let Some(page) = &self.page {
-            for (method, _) in page.events() {
-                if method == "Inspector.detached" || method == "Inspector.targetCrashed" {
-                    self.error = Some("The panel's page closed. Press Restart to open it again.".into());
                 }
             }
         }
@@ -402,41 +411,25 @@ impl Running {
         changed
     }
 
-    fn take_frame(&mut self) -> bool {
-        match self.page.as_ref().and_then(Page::take_frame) {
-            Some(f) => {
-                if let Some(old) = self.frame.replace(f.image) {
-                    self.retired.push(old);
-                }
-                true
-            }
-            None => false,
+    /// Put the view where the panel's page area is, and hide it while
+    /// something gx draws needs to sit on top.
+    fn place(&mut self, bounds: Bounds<Pixels>, show: bool) {
+        let Some(w) = &self.web else { return };
+        if self.placed != Some(bounds) {
+            let _ = w.set_bounds(rect_of(bounds));
+            self.placed = Some(bounds);
         }
-    }
-
-    fn place(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
-        for old in self.retired.drain(..) {
-            let _ = window.drop_image(old);
-        }
-        self.surface = bounds;
-        if let Some(page) = &self.page {
-            fit(page, bounds, window.scale_factor(), &mut self.metrics, &mut self.casting);
+        if self.visible != show {
+            let _ = w.set_visible(show);
+            self.visible = show;
         }
     }
 
     fn hide(&mut self) {
-        if self.casting {
-            if let Some(p) = &self.page {
-                p.send("Page.stopScreencast", json!({}));
-            }
-            self.casting = false;
+        if let (Some(w), true) = (&self.web, self.visible) {
+            let _ = w.set_visible(false);
         }
-    }
-
-    fn mouse(&self, kind: &str, pos: gpui::Point<Pixels>, button: Option<MouseButton>, clicks: usize, m: &gpui::Modifiers) {
-        if let Some(page) = &self.page {
-            send_mouse(page, self.surface.origin, self.held, kind, pos, button, clicks, m);
-        }
+        self.visible = false;
     }
 }
 
@@ -476,16 +469,27 @@ impl Panels {
         self.open && !self.list.is_empty()
     }
 
-    pub fn take_frames(&mut self) -> bool {
-        self.current_mut().is_some_and(Running::take_frame)
-    }
-
     pub fn drain(&mut self) -> bool {
         let mut changed = false;
         for r in &mut self.list {
             changed |= r.drain();
         }
-        changed | self.take_frames()
+        // A click in the page gives it the keyboard.
+        if let Some(r) = self.list.get(self.current) {
+            if r.clicked.replace(false) && !self.focused {
+                self.focused = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Give the keyboard back to gx.
+    pub fn release_focus(&mut self) {
+        self.focused = false;
+        if let Some(w) = self.list.get(self.current).and_then(|r| r.web.as_ref()) {
+            let _ = w.focus_parent();
+        }
     }
 
     pub fn hide(&mut self) {
@@ -539,73 +543,45 @@ impl Gx {
             && !self.settings
             && self.ext_panels.showing()
             && self.ext_panels.focused
-            && self.ext_panels.current().is_some_and(|r| r.page.is_some())
+            && self.ext_panels.current().is_some_and(|r| r.web.is_some())
     }
 
-    fn ext_page(&self) -> Option<&Page> {
-        self.ext_panels.current().and_then(|r| r.page.as_ref())
-    }
-
+    /// ⌘ editing keys reach gx before the page's view; hand them back.
+    /// Everything else goes to the view directly.
     pub fn ext_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.ext_has_focus() {
             return;
         }
-        let ks = &ev.keystroke;
-        let m = ks.modifiers;
-        let key = ks.key.as_str();
-        let clip = if cfg!(target_os = "macos") { m.platform } else { m.control };
-        if clip && !m.alt && !m.shift && key == "v" {
-            if let (Some(text), Some(page)) = (cx.read_from_clipboard().and_then(|c| c.text()), self.ext_page()) {
-                page.send("Input.insertText", json!({"text": text}));
-            }
-            cx.stop_propagation();
+        let m = ev.keystroke.modifiers;
+        if !cfg!(target_os = "macos") || !m.platform || m.alt || m.control {
             return;
         }
-        let Some(page) = self.ext_page() else { return };
-        let bits = cdp::modifier_bits(&m);
-        if m.platform {
-            if let Some(def) = cdp::key_def(key, m.shift).filter(|d| cdp::mac_command(bits, &d.key).is_some()) {
-                cdp::press(page, bits, &shortcut(def));
-                cx.stop_propagation();
-            }
-            return;
+        let command = match (ev.keystroke.key.as_str(), m.shift) {
+            ("c", false) => "copy",
+            ("x", false) => "cut",
+            ("v", false) => "paste",
+            ("a", false) => "selectAll",
+            ("z", false) => "undo",
+            ("z", true) => "redo",
+            _ => return,
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(w) = self.ext_panels.current().and_then(|r| r.web.as_ref()) {
+            crate::native_input::edit(&crate::native_input::view_of(w), command);
         }
-        if key.chars().count() > 1 && key != "space" {
-            if let Some(def) = cdp::key_def(key, m.shift) {
-                let def = if m.control || m.alt { shortcut(def) } else { def };
-                cdp::press(page, bits, &def);
-                cx.stop_propagation();
-            }
-            return;
-        }
-        if m.control || (m.alt && ks.key_char.is_none()) {
-            if let Some(c) = key.chars().next() {
-                cdp::press(page, bits, &shortcut(cdp::char_def(c, m.shift)));
-                cx.stop_propagation();
-            }
-        }
+        let _ = command;
+        cx.stop_propagation();
     }
 
-    /// Typed text for the panel's page. True if it took it.
-    pub fn ext_insert_text(&mut self, text: &str) -> bool {
-        if !self.ext_has_focus() {
-            return false;
-        }
-        let Some(page) = self.ext_page() else { return false };
-        let mut chars = text.chars();
-        match (chars.next(), chars.next()) {
-            (Some(c), None) => cdp::press(page, 0, &cdp::char_def(c, false)),
-            (Some(_), Some(_)) => page.send("Input.insertText", json!({"text": text})),
-            _ => {}
-        }
-        true
+    /// Typed text goes to the page's view directly, never through gx.
+    pub fn ext_insert_text(&mut self, _text: &str) -> bool {
+        false
     }
 
     pub fn render_ext_panel(&mut self, width: f32, inset: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let scale = window.scale_factor();
         let css = theme_css();
         if let Some(r) = self.ext_panels.current_mut() {
-            r.ensure(scale);
+            r.ensure(window, &css);
             r.apply_theme(&css);
         }
         let p = &self.ext_panels;
@@ -660,8 +636,8 @@ impl Gx {
             .child(tabs)
             .child(icon("ext-reload", "icons/reload.svg").on_click(cx.listener(|this, _, _, cx| {
                 if let Some(r) = this.ext_panels.current_mut() {
-                    match &r.page {
-                        Some(page) => page.send("Page.reload", json!({})),
+                    match &r.web {
+                        Some(w) => { let _ = w.reload(); }
                         None => r.restart(),
                     }
                 }
@@ -675,16 +651,16 @@ impl Gx {
         let Some(r) = p.current() else {
             return div().into_any_element();
         };
+        // The page is a native view over this area; it steps aside for
+        // gx's own menus and cards, and while the error note shows.
+        let show = r.error.is_none() && !self.page_covered(cx);
         let view = cx.entity();
         let surface = canvas(
             move |bounds, _, _| bounds,
-            move |_, bounds, window, cx| {
-                view.update(cx, |this, cx| {
+            move |_, bounds, _, cx| {
+                view.update(cx, |this, _| {
                     if let Some(r) = this.ext_panels.current_mut() {
-                        r.place(bounds, window);
-                    }
-                    if this.ext_has_focus() {
-                        window.handle_input(&this.focus, ElementInputHandler::new(bounds, view.clone()), cx);
+                        r.place(bounds, show);
                     }
                 });
             },
@@ -704,49 +680,7 @@ impl Gx {
             .bg(rgb(0xffffff))
             .border_1()
             .border_color(rgba(0x0000000f))
-            .cursor(CursorStyle::Arrow)
             .child(surface);
-        if let (Some(frame), None) = (&r.frame, &r.error) {
-            content = content.child(img(ImageSource::Render(frame.clone())).absolute().top_0().left_0().size_full().rounded_lg().object_fit(ObjectFit::Fill));
-        }
-        if r.page.is_some() && r.error.is_none() {
-            content = content
-                .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    window.focus(&this.focus);
-                    this.browser.release_focus();
-                    this.bench.blur();
-                    this.ext_panels.focused = true;
-                    if let Some(r) = this.ext_panels.current_mut() {
-                        r.held = Some(ev.button);
-                        r.mouse("mousePressed", ev.position, Some(ev.button), ev.click_count, &ev.modifiers);
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
-                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
-                    if let Some(r) = this.ext_panels.current() {
-                        r.mouse("mouseMoved", ev.position, ev.pressed_button, 0, &ev.modifiers);
-                    }
-                }))
-                .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, _| {
-                    if let Some(r) = this.ext_panels.current() {
-                        if let Some(page) = &r.page {
-                            send_wheel(page, r.surface.origin, ev);
-                        }
-                    }
-                }));
-            for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
-                let up = move |this: &mut Gx, ev: &MouseUpEvent, _: &mut Window, _: &mut Context<Gx>| {
-                    if let Some(r) = this.ext_panels.current_mut() {
-                        if r.held.is_some() {
-                            r.held = None;
-                            r.mouse("mouseReleased", ev.position, Some(ev.button), ev.click_count, &ev.modifiers);
-                        }
-                    }
-                };
-                content = content.on_mouse_up(button, cx.listener(up)).on_mouse_up_out(button, cx.listener(up));
-            }
-        }
         if let Some(e) = &r.error {
             content = content.child(
                 div()
@@ -780,7 +714,7 @@ impl Gx {
                             })),
                     ),
             );
-        } else if r.frame.is_none() {
+        } else if r.web.is_none() {
             content = content.child(div().absolute().top(px(20.)).left(px(20.)).text_size(px(12.5)).text_color(rgb(FAINT)).child(format!("Starting {}…", r.name)));
         }
         div()
@@ -830,53 +764,5 @@ mod tests {
         let err = spawn(&bad, &dir).unwrap_err();
         assert!(err.contains("stopped while starting") && err.contains("boom"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// The iOS Simulator panel, started the way gx starts it and loaded in
-    /// Chromium. Needs Chromium and Xcode: `cargo test ios_panel_loads -- --ignored`.
-    #[test]
-    #[ignore]
-    fn ios_panel_loads() {
-        let dir = std::env::temp_dir().join(format!("gx-ext-ios-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("server.py"), include_str!("../examples/ios-simulator/server.py")).unwrap();
-        let spec = PanelSpec { command: "python3".into(), args: vec!["{dir}/server.py".into(), "--panel".into(), "{port}".into()], env: HashMap::new() };
-        let (key, port) = spawn(&spec, &dir).expect("panel starts");
-        let page = cdp::open_page(&format!("http://127.0.0.1:{port}/"), 2.).ok().expect("page opens");
-        let (tx, rx) = mpsc::channel();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut seen = String::new();
-        while Instant::now() < deadline {
-            let tx = tx.clone();
-            page.eval("[document.title, document.getElementById('device').options.length, document.getElementById('note').textContent]", move |v| { let _ = tx.send(v); });
-            seen = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
-            if seen.contains("iOS Simulator") && !seen.contains(",0,") {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        // gx's dark theme reaches the page's styles.
-        crate::theme::set_dark(true);
-        page.send("Emulation.setDeviceMetricsOverride", json!({"width": 420, "height": 760, "deviceScaleFactor": 2, "mobile": false}));
-        page.send("Runtime.evaluate", json!({"expression": theme_script(&theme_css())}));
-        std::thread::sleep(Duration::from_millis(1500));
-        let (tx2, rx2) = mpsc::channel();
-        page.eval("getComputedStyle(document.body).backgroundColor", move |v| { let _ = tx2.send(v); });
-        let bg = rx2.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
-        if let Ok(out) = std::env::var("GX_PANEL_SHOT") {
-            let (tx3, rx3) = mpsc::channel();
-            page.call("Page.captureScreenshot", json!({"format": "png"}), move |r| { let _ = tx3.send(r); });
-            if let Ok(Ok(v)) = rx3.recv_timeout(Duration::from_secs(10)) {
-                use base64::Engine;
-                let png = base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().unwrap_or_default()).unwrap_or_default();
-                std::fs::write(out, png).unwrap();
-            }
-        }
-        drop(page);
-        stop_child(key);
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(seen.contains("iOS Simulator") && !seen.contains(",0,"), "{seen}");
-        assert!(!bg.contains("255, 255, 255"), "body stayed white: {bg}");
-        eprintln!("panel page: {seen}");
     }
 }

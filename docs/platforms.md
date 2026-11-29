@@ -1,7 +1,7 @@
 # Desktop platforms
 
-gx uses Rust, GPUI, Alacritty's terminal engine, and Chromium over CDP on macOS,
-Linux, and Windows. Native builds and runtime checks are required on each OS;
+gx uses Rust, GPUI, Alacritty's terminal engine, and the operating system's own
+web view (through wry) on macOS, Linux, and Windows. Native builds and runtime checks are required on each OS;
 passing the Mac suite alone does not certify the other platforms.
 
 ## Build targets
@@ -12,9 +12,7 @@ Wayland backends and requires a working Vulkan driver. Windows requires Windows
 10 version 1809 or newer for ConPTY and a DirectX-capable GPU. The macOS package
 declares macOS 13 or newer; the oldest supported OS still needs release QA.
 
-Linux ARM64 can use an installed native Chromium via `GX_CHROME`; Google does
-not provide a Chrome for Testing download for that architecture. Windows 11 ARM64
-can use x64 emulation, which still needs native QA; native ARM64
+Windows 11 ARM64 can use x64 emulation, which still needs native QA; native ARM64
 packages are not part of the current CI matrix.
 
 ## Building
@@ -66,14 +64,21 @@ window shows the bindings for the current platform and any saved overrides.
 
 ## Browser
 
-gx can discover Chrome, Edge, Brave, Chromium and Vivaldi, or use `GX_CHROME`
-with an explicit browser executable. The download button fetches Chrome for
-Testing through Rust HTTPS and ZIP libraries, without requiring curl, tar,
-unzip or Python. Linux Chromium still requires its platform shared libraries.
+The browser panel is the system web view: WKWebView on macOS, WebView2 on
+Windows (part of Windows 10 and 11; older installs need the Evergreen runtime)
+and WebKitGTK 4.1 on Linux (`libwebkit2gtk-4.1-0`, plus `libwebkit2gtk-4.1-dev`
+and `libgtk-3-dev` to build). gx downloads and bundles no browser. The OS draws
+the page itself, so an idle page costs nothing and a hidden panel is throttled.
 
-The CI workflow downloads an isolated headless shell and runs the eight
-browser integration tests as well as the regular suite. Tests use temporary
-browser profiles, separate from user data.
+The page is a native view placed over the panel, so it steps aside while gx's
+palette, settings, sidebar or menus are open. On Linux it needs X11 (or
+XWayland); a pure Wayland session shows an error in the panel.
+
+Agent input differs by platform. On macOS clicks and key presses are real
+AppKit events (`isTrusted` in the page), page dialogs are native sheets, and
+`browser_screenshot` works. On Windows and Linux clicks and typing fall back to
+script events, `browser_press` and `browser_screenshot` report that they're
+unavailable, and those paths still need native QA.
 
 ## Packaging
 

@@ -108,6 +108,9 @@ impl Server {
         access.desktop.new_session();
         access.cancel(false);
         access.token = random_token();
+        if std::env::var_os("GX_PRINT_BROWSER_MCP").is_some() {
+            eprintln!("gx-browser MCP: new token {}", access.token);
+        }
         access.browser_enabled = browser_enabled;
         access.browser_paused = false;
     }

@@ -4,12 +4,13 @@
 set -euo pipefail
 cd "${0:A:h}/.."
 
-cargo build --release
+cargo build --release --config 'profile.release.lto="fat"'
 
 APP=target/gx.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/gx "$APP/Contents/MacOS/gx"
+xcrun strip -x "$APP/Contents/MacOS/gx"
 
 # Icon: render once, then build every size macOS wants.
 [ -f packaging/icon-1024.png ] || swift packaging/make_icon.swift packaging/logo.webp packaging/icon-1024.png

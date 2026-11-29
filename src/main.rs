@@ -4,7 +4,6 @@ mod acp;
 mod browser;
 mod browser_mcp;
 mod desktop;
-mod cdp;
 mod code_keys;
 mod code_search;
 mod compose;
@@ -14,6 +13,8 @@ mod ext_panel;
 mod registry;
 mod file_icons;
 mod mcp;
+#[cfg(target_os = "macos")]
+mod native_input;
 mod keymap;
 mod kitty;
 mod md;
@@ -403,7 +404,6 @@ struct Gx {
     scroll: ScrollHandle,
     focus: FocusHandle,
     _ticker: Task<()>,
-    _frame_waker: Task<()>,
 }
 
 impl Gx {
@@ -422,20 +422,6 @@ impl Gx {
             cx.background_executor().timer(Duration::from_millis(16)).await;
             if this.update(cx, |this, cx| this.tick(cx)).is_err() {
                 break;
-            }
-        });
-        // Draw browser frames as soon as they're decoded, not on the next tick.
-        let frames = cdp::frame_signal();
-        let frame_waker = cx.spawn(async move |this, cx| {
-            while frames.recv().await.is_ok() {
-                let alive = this.update(cx, |this, cx| {
-                    if this.browser.take_frames() | this.ext_panels.take_frames() {
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
             }
         });
         let browser_mcp = remote_host.is_none().then(|| browser_mcp::Server::start().ok()).flatten();
@@ -558,7 +544,6 @@ impl Gx {
             scroll: ScrollHandle::new(),
             focus,
             _ticker: ticker,
-            _frame_waker: frame_waker,
         };
         gx._subscriptions = vec![
             cx.observe_window_activation(window, |this, window, cx| {
@@ -1140,6 +1125,11 @@ impl Gx {
     // ---------- incoming messages ----------
 
     fn tick(&mut self, cx: &mut Context<Self>) {
+        // WebKitGTK runs on GTK's main loop, which gpui doesn't turn.
+        #[cfg(target_os = "linux")]
+        while gtk::events_pending() {
+            gtk::main_iteration_do(false);
+        }
         self.tick_code_search(cx);
         self.tick_workbench(cx);
         self.tick_terminal(cx);
@@ -1212,7 +1202,6 @@ impl Gx {
             }
         }
         let mut redraw = changed | self.browser.drain() | self.browser.service() | self.ext_panels.drain();
-        browser::deliver_copied(self, cx);
         let blink = (self.caret_since.elapsed().as_millis() / 530) % 2 == 0;
         if blink != self.caret_on {
             self.caret_on = blink;
@@ -1762,8 +1751,6 @@ impl Gx {
     fn ed(&mut self) -> &mut Editor {
         if self.palette.is_some() {
             &mut self.query
-        } else if self.browser.has_prompt_dialog() {
-            self.browser.dialog_prompt_mut()
         } else if self.settings && self.picker.editing_hex {
             &mut self.picker.hex
         } else if self.browser.editing_address {
@@ -1781,7 +1768,7 @@ impl Gx {
 
     /// Whether typing goes to a one-line field in a side panel rather than the prompt.
     fn side_input(&self) -> bool {
-        self.browser.has_prompt_dialog() || self.browser.editing_address || self.bench.editing_message || self.bench.editing_code || self.bench.field_ref().is_some() || (self.settings && self.picker.editing_hex)
+        self.browser.editing_address || self.bench.editing_message || self.bench.editing_code || self.bench.field_ref().is_some() || (self.settings && self.picker.editing_hex)
     }
 
     /// Show `/command` or `@file` suggestions for the token under the cursor.
@@ -2436,11 +2423,6 @@ impl Gx {
                 cx.notify();
                 return;
             }
-            if this.browser.has_dialog() {
-                this.browser.confirm_dialog();
-                cx.notify();
-                return;
-            }
             if this.browser.editing_address {
                 let text = this.browser.address.text.clone();
                 this.browser.go(&text);
@@ -2576,8 +2558,6 @@ impl Gx {
                 } else {
                     this.bench.editing_code = false;
                 }
-            } else if this.browser.has_dialog() {
-                this.browser.dismiss_dialog();
             } else if this.browser.editing_address {
                 this.browser.editing_address = false;
                 let url = this.browser.tab.url.clone();
@@ -4194,8 +4174,6 @@ impl EntityInputHandler for Gx {
         }
         if self.palette.is_some() {
             self.query.ime_marked()
-        } else if self.browser.has_prompt_dialog() {
-            self.browser.dialog_prompt().ime_marked()
         } else if self.browser.editing_address {
             self.browser.address.ime_marked()
         } else if self.bench.editing_message {
@@ -4553,7 +4531,9 @@ impl Render for Gx {
             .capture_any_mouse_down(cx.listener(|this, _, window, _| {
                 // The terminal takes focus back in its own mouse-down.
                 this.term.focused = false;
-                this.ext_panels.focused = false;
+                if this.ext_panels.focused {
+                    this.ext_panels.release_focus();
+                }
                 if this.browser.open {
                     this.browser.release_focus();
                     window.focus(&this.focus);
@@ -5179,6 +5159,11 @@ fn main() {
         pty_host::serve();
         return;
     }
+    // The browser panel's WebKitGTK needs GTK set up first.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = gtk::init() {
+        eprintln!("gx: GTK didn't start, so the browser panel won't work: {e}");
+    }
     // Velopack install/update hooks; may apply a downloaded update and relaunch.
     updates::init();
     // Desktop launchers commonly use the user's home or the filesystem root.
@@ -5207,12 +5192,11 @@ fn main() {
         }
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &CheckForUpdates, cx| updates::check(cx));
-        // Headless Chromium goes when gx does.
+        // Extension panel processes go when gx does.
         cx.on_app_quit(|_| {
             // Terminal shells keep running for next time.
             pty_host::quitting();
             ext_panel::shutdown();
-            cdp::shutdown();
             async {}
         })
         .detach();
