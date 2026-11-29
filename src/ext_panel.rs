@@ -821,8 +821,11 @@ mod tests {
     fn spawn_waits_for_the_port_and_reports_failures() {
         let dir = std::env::temp_dir().join(format!("gx-ext-spawn-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let ok = PanelSpec { command: "python3".into(), args: vec!["-m".into(), "http.server".into(), "--bind".into(), "127.0.0.1".into(), "{port}".into()], env: HashMap::new() };
-        let (key, port) = spawn(&ok, &dir).expect("http.server starts");
+        // A bare listener: http.server resolves the host name (getfqdn) between
+        // bind and listen, which can stall past the start timeout on CI runners.
+        let listen = "import socket, sys, time\ns = socket.socket()\ns.bind(('127.0.0.1', int(sys.argv[1])))\ns.listen()\ntime.sleep(120)";
+        let ok = PanelSpec { command: "python3".into(), args: vec!["-c".into(), listen.into(), "{port}".into()], env: HashMap::new() };
+        let (key, port) = spawn(&ok, &dir).expect("the listener starts");
         assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
         stop_child(key);
         assert!(child_exited(key));
