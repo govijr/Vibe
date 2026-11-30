@@ -236,7 +236,7 @@ impl Gx {
         let names: Vec<String> = self.run.targets.iter().map(|t| t.name.clone()).collect();
         for n in names {
             if let Err(e) = self.start_target(&n) {
-                self.flash = Some(e);
+                self.show_flash(e);
             }
         }
     }
@@ -377,7 +377,7 @@ impl Gx {
     fn fix_run_errors(&mut self) {
         let Some((shown, prompt)) = self.run_errors() else { return };
         if !self.can_prompt() {
-            self.flash = Some(self.wait_message());
+            self.show_flash(self.wait_message());
             return;
         }
         self.run.failed = None;
@@ -388,7 +388,7 @@ impl Gx {
     /// Ask the agent to work out what this project can run.
     fn set_up_run(&mut self) {
         if !self.can_prompt() {
-            self.flash = Some(self.wait_message());
+            self.show_flash(self.wait_message());
             return;
         }
         self.run.menu = false;
@@ -511,7 +511,7 @@ impl Gx {
                 let name = self.run.targets[0].name.clone();
                 if self.run.live.is_empty() {
                     if let Err(e) = self.start_target(&name) {
-                        self.flash = Some(e);
+                        self.show_flash(e);
                     }
                 } else {
                     self.stop_target(&name);
@@ -555,7 +555,7 @@ impl Gx {
                 } else {
                     pill("run-start", INK).child(play_icon(INK)).child("Run").on_click(cx.listener(move |this, _, _, cx| {
                         if let Err(e) = this.start_target(&name) {
-                            this.flash = Some(e);
+                            this.show_flash(e);
                         }
                         cx.notify();
                     }))
@@ -631,7 +631,7 @@ impl Gx {
                         if this.is_live(&name) {
                             this.stop_target(&name);
                         } else if let Err(e) = this.start_target(&name) {
-                            this.flash = Some(e);
+                            this.show_flash(e);
                         }
                         cx.notify();
                     })),

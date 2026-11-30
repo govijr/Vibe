@@ -28,7 +28,7 @@ use alacritty_terminal::{
     vte::ansi::{Color, CursorShape, NamedColor},
 };
 use gpui::{
-    canvas, div, prelude::*, Bounds, ClipboardItem, Context, DispatchPhase, ElementId, FontStyle, FontWeight, Hsla, KeyDownEvent,
+    canvas, div, prelude::*, Bounds, ClipboardItem, Context, DispatchPhase, ElementId, ElementInputHandler, FontStyle, FontWeight, Hsla, KeyDownEvent,
     Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, SharedString,
     StrikethroughStyle, StyledText, TextRun, UnderlineStyle, Window,
 };
@@ -1311,7 +1311,9 @@ impl Gx {
         let grid = render_grid(&mut self.term.tabs[i], focused, cell_w, line_h, font_size, scale, &mut self.term.pictures);
         let origin = self.term.tabs[i].origin.clone();
         let pill = if active { self.render_add_to_chat(cell_w, line_h, r.w, cx) } else { None };
-        let entity = cx.entity().downgrade();
+        let input_entity = cx.entity().clone();
+        let entity = input_entity.downgrade();
+        let focus = self.focus.clone();
         div()
             .id(ElementId::NamedInteger("term-pane".into(), id))
             .absolute()
@@ -1322,7 +1324,10 @@ impl Gx {
             .overflow_hidden()
             .child(canvas(
                 move |b: Bounds<Pixels>, _, _| origin.set(b.origin),
-                move |_, _, window, _| {
+                move |bounds, _, window, cx| {
+                    if focused {
+                        window.handle_input(&focus, ElementInputHandler::new(bounds, input_entity.clone()), cx);
+                    }
                     // The pane's ordinary mouse-move handler only sees hovered events.
                     window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
                         if phase != DispatchPhase::Capture {

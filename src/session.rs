@@ -126,6 +126,61 @@ impl SavedNode {
     }
 }
 
+/// The model and effort a conversation was using. Agents don't reliably
+/// keep these with a conversation: some reopen it on whatever their own
+/// settings say now. Each has its own file in ~/.gx/models, so windows
+/// and other copies of gx can't overwrite each other's.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Choice {
+    pub agent: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl Choice {
+    fn file(session: &str) -> String {
+        format!("models/{}", crate::compose::chat_file_name(session).replace(".md", ".json"))
+    }
+
+    /// What `session` was using, if it was with this agent.
+    pub fn load(session: &str, agent: &str) -> Option<Choice> {
+        let choice: Choice = serde_json::from_str(&crate::load_state(&Self::file(session))?).ok()?;
+        (choice.agent == agent).then_some(choice)
+    }
+
+    pub fn save(&self, session: &str) {
+        crate::save_state(&Self::file(session), &serde_json::to_string(self).unwrap_or_default());
+    }
+
+    pub fn forget(session: &str) {
+        if let Some(file) = crate::state_file(&Self::file(session)) {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    /// The next change that brings a session at `model` and `effort` back to
+    /// this, or None once it's there. The model goes first: it decides which
+    /// efforts there are. When the model is gone, its effort means nothing.
+    pub fn next_step(&mut self, model: Option<&str>, models: &[&str], effort: Option<&str>, efforts: &[&str]) -> Option<Step> {
+        if let Some(want) = self.model.take().filter(|m| model != Some(m.as_str())) {
+            if !models.contains(&want.as_str()) {
+                self.effort = None;
+                return None;
+            }
+            return Some(Step::Model(want));
+        }
+        let want = self.effort.take().filter(|e| effort != Some(e.as_str()) && efforts.contains(&e.as_str()))?;
+        Some(Step::Effort(want))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Model(String),
+    Effort(String),
+}
+
 impl Saved {
     pub fn load() -> Option<Saved> {
         let text = crate::load_state(FILE)?;
@@ -274,6 +329,22 @@ mod tests {
         assert_eq!(saved.to_node(&|i| (i == 0).then_some(1)), Some(Node::Leaf(1)));
         let twice = SavedNode::Split { row: false, ratio: 0.5, a: Box::new(SavedNode::Leaf(0)), b: Box::new(SavedNode::Leaf(0)) };
         assert_eq!(twice.to_node(&|i| Some(i as u64)), Some(Node::Leaf(0)));
+    }
+
+    #[test]
+    fn a_choice_restores_the_model_then_its_effort() {
+        let saved = Choice { agent: "codex".into(), model: Some("sol".into()), effort: Some("medium".into()) };
+        // Reopened on another model: model first, then effort.
+        let mut c = saved.clone();
+        assert_eq!(c.next_step(Some("luna"), &["luna", "sol"], Some("high"), &["high"]), Some(Step::Model("sol".into())));
+        assert_eq!(c.next_step(Some("sol"), &["luna", "sol"], Some("high"), &["medium", "high"]), Some(Step::Effort("medium".into())));
+        assert_eq!(c.next_step(Some("sol"), &["luna", "sol"], Some("medium"), &["medium", "high"]), None);
+        // Already right: nothing to send.
+        assert_eq!(saved.clone().next_step(Some("sol"), &["sol"], Some("medium"), &["medium"]), None);
+        // The model is gone: its effort isn't put on another model.
+        let mut c = saved.clone();
+        assert_eq!(c.next_step(Some("luna"), &["luna"], Some("high"), &["medium", "high"]), None);
+        assert_eq!(c.next_step(Some("luna"), &["luna"], Some("high"), &["medium", "high"]), None);
     }
 
     #[test]

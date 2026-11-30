@@ -13,8 +13,9 @@ use std::time::Duration;
 use gpui::{App, PromptLevel};
 use velopack::{sources::GithubSource, UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
-/// The public repository whose GitHub Releases carry the Velopack feed.
-const RELEASES_REPO: &str = "https://github.com/govijr/agent-phone-v2";
+/// The public, downloads-only repository whose GitHub Releases carry the Velopack
+/// feed. gx's source repository is private, so installed copies can't read it.
+const RELEASES_REPO: &str = "https://github.com/govijr/gx-releases";
 /// How often a long-running gx looks for a newer release.
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 

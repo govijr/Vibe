@@ -451,10 +451,8 @@ pub fn slash_choices(commands: &[Command], query: &str) -> Vec<Choice> {
 
 /// Files and folders whose path matches every character of `query` in
 /// order; shorter, name-matching paths first. Folders end in `/`.
-pub fn file_choices(files: &[String], query: &str) -> Vec<Choice> {
-    let q = query.to_lowercase();
-    let q = q.trim_end_matches('/');
-    let mut scored: Vec<(i64, &String)> = files
+pub(crate) fn ranked_file_entries<'a>(files: &'a [String], q: &str) -> Vec<&'a str> {
+    let mut scored: Vec<_> = files
         .iter()
         .filter_map(|f| {
             let lower = f.to_lowercase();
@@ -466,12 +464,18 @@ pub fn file_choices(files: &[String], query: &str) -> Vec<Choice> {
             } else if name.contains(q) {
                 score -= 500;
             }
-            Some((score + f.len() as i64, f))
+            let exact_rank = if lower == q { 0 } else if name == q { 1 } else { 2 };
+            Some((exact_rank, score + f.len() as i64, f.as_str()))
         })
         .collect();
-    scored.sort_by_key(|(s, _)| *s);
+    scored.sort_by_key(|(exact_rank, score, _)| (*exact_rank, *score));
+    scored.into_iter().map(|(_, _, path)| path).collect()
+}
+
+pub fn file_choices(files: &[String], query: &str) -> Vec<Choice> {
+    let q = query.to_lowercase();
     let (mut files_out, mut dirs_out) = (Vec::new(), Vec::new());
-    for (_, f) in scored {
+    for f in ranked_file_entries(files, q.trim_end_matches('/')) {
         let folder = f.ends_with('/');
         let bare = f.trim_end_matches('/');
         let (dir, name) = bare.rsplit_once('/').map_or(("", bare), |(d, n)| (d, n));
@@ -694,6 +698,20 @@ mod tests {
         let d = file_choices(&files, "src");
         assert!(d.iter().any(|c| c.kind == Kind::Folder && c.insert == "src"));
         assert_eq!(file_choices(&files, "smd")[0].label, "md.rs");
+    }
+
+    #[test]
+    fn file_ranking_prefers_exact_paths_and_names() {
+        let files = [
+            "src/main.rs",
+            "main.rs.bak",
+            "examples/long-folder/main.rs",
+            "build notes.md",
+        ].map(str::to_string);
+
+        assert_eq!(&ranked_file_entries(&files, "main.rs")[..2], ["src/main.rs", "examples/long-folder/main.rs"]);
+        assert_eq!(ranked_file_entries(&files, "examples/long-folder/main.rs")[0], "examples/long-folder/main.rs");
+        assert_eq!(ranked_file_entries(&files, "bnotes"), ["build notes.md"]);
     }
 
     #[test]

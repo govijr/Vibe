@@ -29,20 +29,24 @@ use std::{
 };
 
 use gpui::{
-    div, prelude::*, px as gpx, AnyElement, Context, CursorStyle, ElementId, Entity, EventEmitter, FocusHandle, FontWeight,
+    div, prelude::*, px as gpx, AnimationExt as _, AnyElement, Context, CursorStyle, ElementId, Entity, EventEmitter, FocusHandle, FontWeight,
     KeyDownEvent, MouseButton, MouseMoveEvent, SharedString, Subscription, Task, Window,
 };
 
 use crate::{
-    load_state, menu_row, save_state, save_workspace,
+    line_icon, load_state, menu_row, save_state, save_workspace,
     session::{Saved, SavedNode, SavedView},
     theme::{px, rgb, rgba},
-    Gx, Status, ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED,
+    inbox, Gx, Status, ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED,
 };
 
 /// What a `Gx` asks of the window around it.
 pub enum ShellEvent {
     ToggleSwitcher,
+    /// The agent inbox: every conversation's state, the ones that want you first.
+    ToggleInbox,
+    /// Something else is opening in the inbox's place.
+    CloseInbox,
     /// ⌃Tab / ⌃⇧Tab: step through the open workspaces.
     CycleWorkspace { back: bool },
     /// The workspace cards, with the current one picked (the button).
@@ -236,8 +240,13 @@ pub struct Shell {
     /// A divider being dragged.
     dragging: Option<(Vec<bool>, Axis, Rect)>,
     switcher: bool,
+    /// The agent inbox's sidebar, while it's open.
+    inbox: Option<inbox::Inbox>,
+    /// How many conversations want you, as of the last change seen.
+    attention: usize,
     machine: Option<crate::remote::Host>,
     machine_menu: bool,
+    folder_actions: Option<PathBuf>,
     saved_hosts: Vec<crate::remote::Host>,
     remote_projects: HashMap<String, Vec<PathBuf>>,
     /// Projects opened before, most recent first; kept in ~/.gx/projects.
@@ -277,18 +286,15 @@ pub struct Shell {
 }
 
 const MAX_PROJECTS: usize = 12;
+/// Inbox states: waiting on you, and finished.
+const AMBER: u32 = 0xd99a1e;
+const GREEN: u32 = 0x2f9e5a;
 const LOCAL_MACHINE: &str = if cfg!(target_os = "macos") { "This Mac" } else { "This computer" };
 
 impl Shell {
     /// The window's root. With `restore`, it reopens the workspaces saved
     /// last time and keeps saving them; `workspace` is shown too.
     pub fn new(workspace: PathBuf, restore: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let projects: Vec<PathBuf> = load_state("projects")
-            .and_then(|s| serde_json::from_str::<Vec<PathBuf>>(&s).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| p.is_dir())
-            .collect();
         let mut shell = Shell {
             views: Vec::new(),
             next_id: 0,
@@ -297,12 +303,14 @@ impl Shell {
             zoomed: false,
             dragging: None,
             switcher: false,
+            inbox: None,
+            attention: 0,
             machine: None,
             machine_menu: false,
+            folder_actions: None,
             saved_hosts: Vec::new(),
-            remote_projects: load_state("remote-projects")
-                .and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default(),
-            projects,
+            remote_projects: load_remote_projects(),
+            projects: load_projects(),
             tasks: HashMap::new(),
             branches: HashMap::new(),
             confirm_remove: None,
@@ -365,6 +373,9 @@ impl Shell {
             shell.switcher = true;
             shell.refresh_tasks(cx);
         }
+        if std::env::var("GX_SHOW").as_deref() == Ok("inbox") {
+            shell.inbox = Some(Default::default());
+        }
         match std::env::var("GX_SPLIT").as_deref() {
             Ok("row") => shell.split(shell.focused, Axis::Row, window, cx),
             Ok("column") => shell.split(shell.focused, Axis::Column, window, cx),
@@ -411,6 +422,9 @@ impl Shell {
                         this.set_focus(id, window, cx);
                         this.toggle_switcher(window, cx);
                     }
+                    ShellEvent::ToggleInbox => this.toggle_inbox(window, cx),
+                    ShellEvent::CloseInbox if this.inbox.is_some() => this.close_inbox(window, cx),
+                    ShellEvent::CloseInbox => {}
                     ShellEvent::OpenProject(path) => {
                         // A pane still asking for a folder just takes it.
                         let empty = matches!(gx.read(cx).status, Status::NeedsFolder);
@@ -460,9 +474,12 @@ impl Shell {
                 }
                 cx.notify();
             }),
-            // Redraw the switcher's busy dots while it's open.
+            // Redraw the switcher's busy dots and the inbox while they're
+            // open, and the inbox badge when what wants you changes.
             cx.observe(&gx, |this, _, cx| {
-                if this.switcher {
+                let attention = this.attention_count(cx);
+                if this.switcher || this.inbox.is_some() || attention != this.attention {
+                    this.attention = attention;
                     cx.notify();
                 }
             }),
@@ -600,10 +617,30 @@ impl Shell {
 
     fn remember_project(&mut self, path: &Path) {
         let path = project_of(path);
+        self.projects = load_projects();
         self.projects.retain(|p| *p != path);
         self.projects.insert(0, path);
         self.projects.truncate(MAX_PROJECTS);
         save_state("projects", &serde_json::to_string(&self.projects).unwrap_or_default());
+    }
+
+    fn forget_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(machine) = &self.machine {
+            self.remote_projects = load_remote_projects();
+            if let Some(folders) = self.remote_projects.get_mut(&machine.target()) {
+                folders.retain(|folder| folder != path);
+            }
+            save_state("remote-projects", &serde_json::to_string(&self.remote_projects).unwrap_or_default());
+        } else {
+            self.projects = load_projects();
+            self.projects.retain(|project| project != path);
+            save_state("projects", &serde_json::to_string(&self.projects).unwrap_or_default());
+            self.branches.remove(path);
+            self.tasks.remove(path);
+        }
+        self.folder_actions = None;
+        self.confirm_remove = None;
+        cx.notify();
     }
 
     fn toggle_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -612,6 +649,10 @@ impl Shell {
             return;
         }
         self.switcher = true;
+        self.inbox = None;
+        self.projects = load_projects();
+        self.remote_projects = load_remote_projects();
+        self.folder_actions = None;
         self.machine = self.view(self.focused).and_then(|view| view.machine.clone());
         self.machine_menu = false;
         self.saved_hosts = crate::remote::load_hosts().unwrap_or_default();
@@ -623,6 +664,441 @@ impl Shell {
         }
         window.focus(&self.focus);
         cx.notify();
+    }
+
+    // ---------- agent inbox ----------
+
+    /// Every conversation in this window, most urgent first.
+    fn inbox_entries(&self, cx: &gpui::App) -> Vec<inbox::Entry> {
+        let mut out: Vec<inbox::Entry> = self.views.iter().flat_map(|v| v.gx.read(cx).inbox_entries(&v.gx, v.id, cx)).collect();
+        inbox::sort(&mut out);
+        out
+    }
+
+    fn attention_count(&self, cx: &gpui::App) -> usize {
+        let one = |g: &Gx| g.agent_state().wants_you() as usize;
+        self.views
+            .iter()
+            .map(|v| {
+                let g = v.gx.read(cx);
+                one(g) + g.split_chats.iter().map(|(_, c)| one(c.read(cx))).sum::<usize>()
+            })
+            .sum()
+    }
+
+    fn toggle_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inbox.is_some() {
+            self.close_inbox(window, cx);
+            return;
+        }
+        self.switcher = false;
+        self.cycler = None;
+        // The chat history opens in the same place.
+        for v in &self.views {
+            v.gx.update(cx, |g, cx| {
+                g.sidebar = false;
+                for (_, chat) in &g.split_chats {
+                    chat.update(cx, |c, _| c.sidebar = false);
+                }
+                cx.notify();
+            });
+        }
+        // Opens with the top row picked: what's waited on most.
+        self.inbox = Some(Default::default());
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn close_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inbox = None;
+        self.focus_conversation(window, cx);
+        cx.notify();
+    }
+
+    /// Put the keyboard back in the conversation that had it, split off or not.
+    fn focus_conversation(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(v) = self.view(self.focused) else { return };
+        let g = v.gx.read(cx);
+        let chat = g.split_chats.iter().find(|(id, _)| *id == g.chat_focus);
+        let focus = chat.map_or(&g.focus, |(_, c)| &c.read(cx).focus).clone();
+        window.focus(&focus);
+    }
+
+    /// Go to a conversation from the inbox.
+    fn inbox_open(&mut self, (view, chat): inbox::Id, window: &mut Window, cx: &mut Context<Self>) {
+        self.inbox = None;
+        if self.view(view).is_none() {
+            return;
+        }
+        self.show(view, window, cx);
+        if let (Some(chat), Some(v)) = (chat, self.view(view)) {
+            v.gx.clone().update(cx, |g, cx| {
+                g.focus_split_chat(chat, window, cx);
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    fn inbox_answer(&mut self, gx: &Entity<Gx>, turn: usize, item: usize, option: String, cx: &mut Context<Self>) {
+        gx.update(cx, |g, cx| {
+            g.answer_permission(turn, item, option);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// The conversations the open tab lists.
+    fn inbox_listed(&self, cx: &gpui::App) -> Vec<inbox::Entry> {
+        let only = self.inbox.as_ref().and_then(|i| i.only);
+        let mut entries = self.inbox_entries(cx);
+        entries.retain(|e| only.is_none_or(|g| e.state.group() == g));
+        entries
+    }
+
+    fn inbox_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Only plain keys: ⌘D isn't "deny".
+        let m = ev.keystroke.modifiers;
+        if m.platform || m.control || m.alt || m.function {
+            return;
+        }
+        let entries = self.inbox_listed(cx);
+        let ids: Vec<_> = entries.iter().map(inbox::Entry::id).collect();
+        let Some(inbox) = self.inbox.as_mut() else { return };
+        // Keys act on the row that was highlighted, never on one that just took its place.
+        let shown = inbox.picked;
+        let at = inbox.settle(&ids);
+        let picked = at.filter(|_| inbox.picked == shown).map(|i| &entries[i]);
+        // Once a row is dealt with, the one below it is next.
+        let next = at.and_then(|i| ids.get(i + 1).or(i.checked_sub(1).and_then(|i| ids.get(i)))).copied();
+        match ev.keystroke.key.as_str() {
+            "escape" => return self.close_inbox(window, cx),
+            key @ ("up" | "k" | "down" | "j") => {
+                let Some(i) = at else { return };
+                let to = if matches!(key, "up" | "k") { i.saturating_sub(1) } else { (i + 1).min(ids.len() - 1) };
+                inbox.picked = Some(ids[to]);
+                // The list's children are its rows and the header above each section.
+                let headers = entries[..=to].chunk_by(|a, b| a.state.group() == b.state.group()).count();
+                inbox.scroll.scroll_to_item(if to == 0 { 0 } else { to + headers });
+            }
+            key @ ("tab" | "left" | "right") => {
+                inbox.step_tab(key == "left" || m.shift);
+                inbox.scroll.scroll_to_item(0);
+            }
+            "enter" => {
+                if let Some(id) = picked.map(inbox::Entry::id) {
+                    return self.inbox_open(id, window, cx);
+                }
+            }
+            // Allow / deny the picked one's question with its first option of that kind.
+            key @ ("a" | "d") => {
+                if let Some((e, ask)) = picked.and_then(|e| e.ask.as_ref().map(|a| (e, a))) {
+                    let allow = key == "a";
+                    if let Some((option, _, _)) = ask.options.iter().find(|o| o.2 == allow) {
+                        inbox.picked = next;
+                        let (gx, turn, item, option) = (e.gx.clone(), ask.turn, ask.item, option.clone());
+                        self.inbox_answer(&gx, turn, item, option, cx);
+                    }
+                }
+            }
+            // Mark read: a finished one moves down to Idle.
+            "x" => {
+                if let Some(e) = picked.filter(|e| e.state.group() == inbox::Group::Finished) {
+                    inbox.picked = next;
+                    let gx = e.gx.clone();
+                    self.inbox_mark_read([gx], cx);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn inbox_mark_read(&mut self, read: impl IntoIterator<Item = Entity<Gx>>, cx: &mut Context<Self>) {
+        for gx in read {
+            gx.update(cx, |g, cx| {
+                g.unread = false;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    fn render_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let all = self.inbox_entries(cx);
+        let entries = self.inbox_listed(cx);
+        let ids: Vec<_> = entries.iter().map(inbox::Entry::id).collect();
+        let Some(inbox) = self.inbox.as_mut() else { return div().into_any_element() };
+        let picked = inbox.settle(&ids);
+        let (only, scroll) = (inbox.only, inbox.scroll.clone());
+
+        // The top bar's left buttons again, in the same spot, so they stay
+        // put while this is open; the inbox button closes it.
+        let tools = self.view(self.focused).map(|v| v.gx.clone()).map(|gx| gx.update(cx, |g, cx| g.render_chat_tools(false, true, cx)));
+        let header = div().relative().flex_none().h(gpx(crate::LIGHTS_Y * 2.)).children(tools);
+
+        let finished: Vec<_> = all.iter().filter(|e| e.state.group() == inbox::Group::Finished).map(|e| e.gx.clone()).collect();
+        let title = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(36.))
+            .px_4()
+            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).child("Inbox"))
+            .when(self.attention > 0, |d| {
+                d.child(
+                    div()
+                        .min_w(px(18.))
+                        .h(px(18.))
+                        .px_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .bg(rgb(HOVER_BG))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(BODY))
+                        .child(self.attention.to_string()),
+                )
+            })
+            .child(div().flex_1())
+            .when(!finished.is_empty(), |d| {
+                d.child(
+                    small_button("inbox-read-all".into(), "Mark all read", MUTED)
+                        .on_click(cx.listener(move |this, _, _, cx| this.inbox_mark_read(finished.clone(), cx))),
+                )
+            });
+
+        let tabs = div().flex_none().flex().gap_1p5().px_4().pt_1().pb_3().border_b_1().border_color(rgba(0x0000000d)).children(
+            inbox::TABS.into_iter().enumerate().map(|(n, tab)| {
+                let on = tab == only;
+                div()
+                    .id(ElementId::NamedInteger("inbox-tab".into(), n as u64))
+                    .px_2()
+                    .py(px(3.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgba(if on { 0x00000014 } else { 0x0000000d }))
+                    .when(on, |d| d.bg(rgb(HOVER_BG)))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if on { INK } else { MUTED }))
+                    .hover(|s| s.text_color(rgb(INK)).bg(rgb(HOVER_BG)))
+                    .cursor_pointer()
+                    .child(tab.map_or("All", inbox::Group::label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(inbox) = this.inbox.as_mut() {
+                            inbox.only = tab;
+                            inbox.scroll.scroll_to_item(0);
+                        }
+                        cx.notify();
+                    }))
+            }),
+        );
+
+        let mut list = div().id("inbox-list").flex_1().min_h_0().flex().flex_col().pb_2().overflow_y_scroll().track_scroll(&scroll);
+        let mut group = None;
+        for (i, e) in entries.iter().enumerate() {
+            let g = e.state.group();
+            if group != Some(g) {
+                group = Some(g);
+                list = list.child(inbox_section(g, entries.iter().filter(|x| x.state.group() == g).count()));
+            }
+            list = list.child(self.render_inbox_row(picked == Some(i), e, cx));
+        }
+        if entries.is_empty() {
+            list = list.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .pb(px(60.))
+                    .text_size(px(12.5))
+                    .text_color(rgb(MUTED))
+                    .child(line_icon("icons/inbox.svg", FAINT).size(px(26.)))
+                    .child(only.map_or("No conversations open", inbox::Group::empty)),
+            );
+        }
+
+        // Only the keys that do something for the picked row.
+        let on = picked.map(|i| &entries[i]);
+        let mut keys = vec![("↑↓", "Move")];
+        if let Some(e) = on {
+            keys.push(("↵", "Open"));
+            if let Some(ask) = &e.ask {
+                keys.extend(ask.options.iter().any(|o| o.2).then_some(("A", "Allow")));
+                keys.extend(ask.options.iter().any(|o| !o.2).then_some(("D", "Deny")));
+            }
+            if e.state.group() == inbox::Group::Finished {
+                keys.push(("X", "Mark read"));
+            }
+        }
+        let footer = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_3()
+            .h(px(36.))
+            .px_4()
+            .border_t_1()
+            .border_color(rgba(0x0000000d))
+            .text_size(px(11.))
+            .text_color(rgb(MUTED))
+            .whitespace_nowrap()
+            .children(keys.into_iter().map(|(key, does)| {
+                let cap = div()
+                    .min_w(px(17.))
+                    .h(px(17.))
+                    .px(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgba(0x00000014))
+                    .text_size(px(10.))
+                    .text_color(rgb(BODY))
+                    .child(key);
+                div().flex().items_center().gap_1p5().child(cap).child(does)
+            }));
+
+        // The whole window's height on its left edge, over every pane and
+        // dock, like the chat history.
+        let vp = window.viewport_size();
+        let panel = div()
+            .id("inbox")
+            .absolute()
+            .left_0()
+            .top_0()
+            .h(vp.height)
+            .w(px(inbox::WIDTH).min(vp.width))
+            .flex()
+            .flex_col()
+            .bg(rgb(0xfcfcfd))
+            .border_r_1()
+            .border_color(rgba(0x0000000d))
+            .shadow_lg()
+            .font_family(".SystemUIFont")
+            .text_size(px(13.))
+            .occlude()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.inbox_key(ev, window, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &crate::ToggleInbox, window, cx| this.close_inbox(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::ToggleHistory, window, cx| {
+                this.close_inbox(window, cx);
+                window.dispatch_action(Box::new(crate::ToggleHistory), cx);
+            }))
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                this.inbox = None;
+                // Unless the click puts the keyboard somewhere itself.
+                cx.defer_in(window, |this, window, cx| {
+                    if this.inbox.is_none() && this.focus.is_focused(window) {
+                        this.focus_conversation(window, cx);
+                    }
+                });
+                cx.notify();
+            }))
+            .child(header)
+            .child(title)
+            .child(tabs)
+            .child(list)
+            .child(footer)
+            .with_animation("inbox-in", gpui::Animation::new(std::time::Duration::from_millis(crate::SWING_MS)), |el, t| {
+                el.opacity((t * 2.2).min(1.)).ml(px(-28. * (1. - crate::theme::swing(t))))
+            });
+        // Over anything a pane draws above itself.
+        gpui::deferred(panel).with_priority(2).into_any_element()
+    }
+
+    fn render_inbox_row(&self, picked: bool, e: &inbox::Entry, cx: &mut Context<Self>) -> AnyElement {
+        let id = e.id();
+        let name = format!("inbox-{}-{}", id.0, id.1.unwrap_or(0));
+        let (icon, color) = inbox_icon(&e.state);
+        let idle = e.state.group() == inbox::Group::Idle;
+        let failed = matches!(e.state, inbox::AgentState::Failed(_));
+        let when = e.since.map(inbox::ago).unwrap_or_default();
+        let one_line = |d: gpui::Div| d.min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis();
+        let top = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                one_line(div().flex_1())
+                    .font_weight(if idle { FontWeight::NORMAL } else { FontWeight::MEDIUM })
+                    .text_color(rgb(if idle { BODY } else { INK }))
+                    .child(e.title.clone()),
+            )
+            .child(one_line(div().flex_none().max_w(px(96.))).text_size(px(11.)).text_color(rgb(MUTED)).child(e.agent.clone()))
+            .when(!when.is_empty(), |d| {
+                d.child(div().flex_none().min_w(px(22.)).text_right().text_size(px(11.)).text_color(rgb(MUTED)).child(when))
+            });
+        let bottom = div()
+            .flex()
+            .gap_2()
+            .text_size(px(12.))
+            .when(!e.place.is_empty(), |d| d.child(one_line(div().flex_none().max_w(px(120.))).text_color(rgb(MUTED)).child(e.place.clone())))
+            .child(
+                one_line(div().flex_1())
+                    .text_color(rgb(if failed { DANGER } else if idle { MUTED } else { BODY }))
+                    .child(e.summary.clone()),
+            );
+        let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(3.)).child(top).child(bottom);
+        if let Some(ask) = &e.ask {
+            // The first way to say yes stands out; the rest are outlined.
+            let main = ask.options.iter().position(|o| o.2);
+            let mut buttons = div().flex().flex_wrap().gap_1p5().pt_1p5();
+            for (n, (option, label, _)) in ask.options.iter().enumerate() {
+                let (gx, turn, item, option) = (e.gx.clone(), ask.turn, ask.item, option.clone());
+                let button = div()
+                    .id(ElementId::Name(format!("{name}-ask-{n}").into()))
+                    .max_w_full()
+                    .px_2()
+                    .py(px(3.))
+                    .rounded_md()
+                    .border_1()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .child(label.clone());
+                let button = if main == Some(n) {
+                    button.bg(rgb(INK)).border_color(rgb(INK)).text_color(rgb(0xffffff)).hover(|s| s.opacity(0.85))
+                } else {
+                    button.border_color(rgba(0x0000001a)).text_color(rgb(BODY)).hover(|s| s.bg(rgba(0x0000000a)).text_color(rgb(INK)))
+                };
+                buttons = buttons.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.inbox_answer(&gx, turn, item, option.clone(), cx);
+                })));
+            }
+            body = body.child(buttons);
+        }
+        div()
+            .id(ElementId::Name(name.into()))
+            .flex_none()
+            .flex()
+            .items_start()
+            .gap_2p5()
+            .mx_2()
+            .mt(px(2.))
+            .px_2()
+            .py_2()
+            .rounded_lg()
+            .line_height(px(17.))
+            .when(picked, |d| d.bg(rgb(HOVER_BG)))
+            .when(!picked, |d| d.hover(|s| s.bg(rgba(0x00000008))))
+            .cursor_pointer()
+            .child(div().flex_none().h(px(17.)).flex().items_center().child(line_icon(icon, color)))
+            .child(body)
+            .on_click(cx.listener(move |this, _, window, cx| this.inbox_open(id, window, cx)))
+            .into_any_element()
     }
 
     fn close_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -705,7 +1181,7 @@ impl Shell {
                         this.activate_path(path, window, cx);
                         if let (Some(why), Some(v)) = (why, this.view(this.focused)) {
                             v.gx.update(cx, |g, cx| {
-                                g.flash = Some(why);
+                                g.show_flash(why);
                                 cx.notify();
                             });
                         }
@@ -716,7 +1192,7 @@ impl Shell {
                             if let Some(v) = this.view(this.focused) {
                                 let msg = format!("Couldn't create a worktree: {e}");
                                 v.gx.update(cx, |g, cx| {
-                                    g.flash = Some(msg);
+                                    g.show_flash(msg);
                                     cx.notify();
                                 });
                             }
@@ -843,6 +1319,7 @@ impl Shell {
     }
 
     fn activate_remote(&mut self, host: crate::remote::Host, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.remote_projects = load_remote_projects();
         let projects = self.remote_projects.entry(host.target()).or_default();
         projects.retain(|saved| *saved != path);
         projects.insert(0, path.clone());
@@ -873,6 +1350,8 @@ impl Shell {
         }
         self.machine = host.clone();
         self.machine_menu = false;
+        self.folder_actions = None;
+        self.confirm_remove = None;
         if let Some(host) = host.filter(|host| {
             !self.remote_projects.contains_key(&host.target())
                 && !self.views.iter().any(|view| same_machine(view.machine.as_ref(), Some(host)))
@@ -888,8 +1367,10 @@ impl Shell {
         let choice = self.machine.as_ref().map(|host| host.target()).unwrap_or_else(|| LOCAL_MACHINE.into());
         let mut header = div().flex().flex_col().pb_1p5().mb_1().border_b_1().border_color(rgba(0x0000000d))
             .child(menu_row("machine-picker".into(), false).flex().items_center().justify_between()
-                .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("Machine"))
-                .child(div().font_weight(FontWeight::MEDIUM).child(format!("{choice}  ⌄")))
+                .gap_3()
+                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).child("Workspace"))
+                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                    .text_size(px(11.5)).text_color(rgb(MUTED)).child(format!("{choice}  ⌄")))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.machine_menu = !this.machine_menu;
                     cx.notify();
@@ -1024,9 +1505,8 @@ impl Shell {
     /// Open the cards on the next (or previous) workspace, or move along
     /// when they're open.
     fn cycle(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.switcher {
-            self.switcher = false;
-        }
+        self.switcher = false;
+        self.inbox = None;
         match &mut self.cycler {
             Some((order, i)) => {
                 let n = order.len().max(1);
@@ -1069,6 +1549,9 @@ impl Shell {
                 crate::snapshot::Pinch::Out if self.cycler.is_some() => self.cancel_cycler(window, cx),
                 crate::snapshot::Pinch::Out => {}
             }
+        }
+        if self.inbox.is_some() {
+            cx.notify();
         }
         let due = self.last_snapshot.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
         if due && window.is_window_active() {
@@ -1383,14 +1866,30 @@ impl Shell {
     // ---------- drawing ----------
 
     fn render_switcher(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let active_path = self.view(self.focused).map(|v| v.path.clone());
-        let mut list = div().id("switcher-list").flex().flex_col().gap_0p5().max_h(px(480.)).overflow_y_scroll();
+        let active_path = self.view(self.focused)
+            .filter(|view| same_machine(view.machine.as_ref(), self.machine.as_ref()))
+            .map(|view| &view.path);
+        let active_project = active_path.filter(|_| self.machine.is_none()).and_then(|path| {
+            self.tasks.iter().find(|(_, tasks)| tasks.iter().any(|task| task.path == *path))
+                .map(|(project, _)| project)
+        });
+        let mut folders = match &self.machine {
+            Some(host) => self.remote_projects.get(&host.target()).cloned().unwrap_or_default(),
+            None => self.projects.clone(),
+        };
+        if let Some(index) = folders.iter().position(|path| Some(path) == active_project.or(active_path)) {
+            folders[..=index].rotate_right(1);
+        }
+        let max_list_height = (window.viewport_size().height - px(132.)).max(px(60.)).min(px(400.));
+        let mut list = div().id("switcher-list").flex().flex_col().gap_0p5().min_h_0()
+            .max_h(max_list_height).overflow_y_scroll();
 
         // The open workspaces on the selected machine.
         let views: Vec<_> = self.views.iter()
             .filter(|view| same_machine(view.machine.as_ref(), self.machine.as_ref())).collect();
-        if !views.is_empty() && (self.views.len() > 1 || self.machine.is_some()) {
-            list = list.child(div().px_2().pt_1().pb_1().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(rgb(FAINT)).child("Open workspaces"));
+        let active_saved = active_project.or(active_path).is_some_and(|path| folders.contains(path));
+        if !views.is_empty() && (views.len() > 1 || !active_saved) {
+            list = list.child(switcher_label("Open workspaces"));
             for v in views {
                 let g = v.gx.read(cx);
                 let id = v.id;
@@ -1413,11 +1912,12 @@ impl Shell {
                                 .flex_1()
                                 .min_w_0()
                                 .flex()
-                                .flex_col()
-                                .child(div().text_color(rgb(INK)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
-                                .child(div().text_size(px(11.)).text_color(rgb(MUTED)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(if v.machine.is_some() { v.path.display().to_string() } else { place_label(&v.path) })),
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().text_color(rgb(INK)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+                                .child(div().flex_none().max_w(px(106.)).text_size(px(11.)).text_color(rgb(MUTED)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(folder_name(&v.path))),
                         )
-                        .child(
+                        .when(self.views.len() > 1, |row| row.child(
                             div()
                                 .id(ElementId::NamedInteger("workspace-close".into(), id))
                                 .size(px(20.))
@@ -1435,123 +1935,41 @@ impl Shell {
                                     cx.stop_propagation();
                                     this.close_workspace(id, window, cx);
                                 })),
-                        )
+                        ))
                         .on_click(cx.listener(move |this, _, window, cx| this.show(id, window, cx))),
                 );
             }
             list = list.child(div().mx_2().my_1p5().h(px(1.)).bg(rgba(0x0000000d)));
         }
 
-        // Projects, the active one first.
-        let mut projects = if self.machine.is_none() { self.projects.clone() } else { Vec::new() };
-        if self.machine.is_none() {
-            if let Some(a) = active_path.as_ref().map(|p| project_of(p)) {
-                if let Some(i) = projects.iter().position(|p| *p == a) {
-                    let p = projects.remove(i);
-                    projects.insert(0, p);
+        list = list.child(switcher_label("Folders"));
+        if folders.is_empty() {
+            list = list.child(div().px_2().py_2().text_size(px(12.)).text_color(rgb(MUTED)).child("No saved folders"));
+        }
+        for (index, path) in folders.iter().enumerate() {
+            list = list.child(self.render_folder_row(index, path, active_path == Some(path), cx));
+        }
+
+        if self.machine.is_none() && folders.iter().any(|path| self.tasks.get(path).is_some_and(|tasks| !tasks.is_empty())) {
+            list = list.child(switcher_label("Worktrees").mt_2());
+            for (pi, project) in folders.iter().enumerate() {
+                for (ti, wt) in self.tasks.get(project).into_iter().flatten().enumerate() {
+                    let detail = if wt.uncommitted > 0 {
+                        format!("{} changed file{}", wt.uncommitted, plural(wt.uncommitted))
+                    } else if wt.unapplied > 0 {
+                        format!("{} unapplied commit{}", wt.unapplied, plural(wt.unapplied))
+                    } else {
+                        "Up to date".into()
+                    };
+                    list = list.child(self.render_worktree_row(
+                        ElementId::Name(format!("task-{pi}-{ti}").into()),
+                        project,
+                        wt,
+                        detail,
+                        active_path == Some(&wt.path),
+                        cx,
+                    ));
                 }
-            }
-        }
-        for (pi, project) in projects.iter().enumerate() {
-            let name = folder_name(project);
-            let header = div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .px_2()
-                .pt(px(if pi == 0 { 4. } else { 12. }))
-                .pb_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .gap_2()
-                        .min_w_0()
-                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).child(name))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(FAINT))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(tilde(project)),
-                        ),
-                )
-                .child({
-                    let (p, p2) = (project.clone(), project.clone());
-                    let mut buttons = div().flex().gap_0p5().child(
-                        small_button(ElementId::NamedInteger("new-chat".into(), pi as u64), "+ New chat", ACCENT).on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.new_chat(p.clone(), false, window, cx);
-                            },
-                        )),
-                    );
-                    if self.branches.contains_key(project) {
-                        buttons = buttons.child(
-                            small_button(ElementId::NamedInteger("new-worktree-chat".into(), pi as u64), "+ New worktree", BODY)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.new_chat(p2.clone(), true, window, cx);
-                                })),
-                        );
-                    }
-                    buttons
-                });
-            list = list.child(header);
-
-            // The project's own folder.
-            let branch = self.branches.get(project).cloned();
-            list = list.child(self.render_place_row(
-                ElementId::NamedInteger("project".into(), pi as u64),
-                project.clone(),
-                branch.map(|b| format!("on {b}")).unwrap_or_default(),
-                active_path.as_ref() == Some(project),
-                None,
-                cx,
-            ));
-            for (ti, wt) in self.tasks.get(project).into_iter().flatten().enumerate() {
-                let into = wt.base.clone().or_else(|| self.branches.get(project).cloned()).unwrap_or_else(|| "your project".into());
-                let detail = if wt.uncommitted > 0 {
-                    format!("worktree · {} changed file{}", wt.uncommitted, plural(wt.uncommitted))
-                } else if wt.unapplied > 0 {
-                    format!("worktree · {} commit{} to apply to {into}", wt.unapplied, plural(wt.unapplied))
-                } else {
-                    format!("worktree · nothing to apply to {into}")
-                };
-                list = list.child(self.render_place_row(
-                    ElementId::Name(format!("task-{pi}-{ti}").into()),
-                    wt.path.clone(),
-                    detail,
-                    active_path.as_ref() == Some(&wt.path),
-                    Some((project.clone(), wt.clone())),
-                    cx,
-                ));
-            }
-        }
-
-        if let Some(machine) = &self.machine {
-            let projects = self.remote_projects.get(&machine.target()).map(Vec::as_slice).unwrap_or_default();
-            for (index, path) in projects.iter().enumerate() {
-                let detail = path.display().to_string();
-                let name = folder_name(path);
-                let path = path.clone();
-                let machine = machine.clone();
-                let new_path = path.clone();
-                let new_machine = machine.clone();
-                list = list.child(menu_row(ElementId::NamedInteger("remote-project".into(), index as u64), false)
-                    .flex().items_center().gap_2()
-                    .child(div().flex_1().min_w_0().flex().flex_col()
-                        .child(div().text_color(rgb(INK)).child(name))
-                        .child(div().text_size(px(11.)).text_color(rgb(MUTED)).overflow_hidden().text_ellipsis().child(detail)))
-                    .child(small_button(ElementId::NamedInteger("remote-new-workspace".into(), index as u64), "+ Workspace", ACCENT)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            let id = this.open_view(new_path.clone(), Some(new_machine.clone()), window, cx);
-                            this.show(id, window, cx);
-                        })))
-                    .on_click(cx.listener(move |this, _, window, cx| this.activate_remote(machine.clone(), path.clone(), window, cx))));
             }
         }
 
@@ -1572,7 +1990,7 @@ impl Shell {
                     .text_color(rgb(status.as_ref().map(|s| s.1).unwrap_or(FAINT)))
                     .child(status.map(|s| s.0).unwrap_or_default()),
             )
-            .child(small_button("open-project".into(), open_label, BODY).on_click(cx.listener(move |this, _, window, cx| {
+            .child(small_button("open-project".into(), open_label, BODY).flex_none().on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(machine) = open_machine.clone() {
                     this.choose_remote_folder(machine, window, cx);
                 } else {
@@ -1583,14 +2001,16 @@ impl Shell {
 
         let panel = div()
             .id("switcher")
-            .w(px(460.))
+            .w(px(376.))
+            .max_w_full()
+            .max_h_full()
             .flex()
             .flex_col()
             .p_1p5()
             .rounded_xl()
-            .bg(rgba(0xffffffee))
+            .bg(rgb(0xffffff))
             .border_1()
-            .border_color(rgba(0x0000000d))
+            .border_color(rgba(0x00000020))
             .shadow_lg()
             .text_size(px(12.5))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1598,7 +2018,6 @@ impl Shell {
             .child(list)
             .child(footer);
 
-        let _ = window;
         div()
             .id("switcher-scrim")
             .absolute()
@@ -1607,10 +2026,16 @@ impl Shell {
             .justify_center()
             .items_start()
             .pt(px(40.))
+            .px_2()
+            .pb_2()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
-                    this.close_switcher(window, cx);
+                    if this.folder_actions.take().is_some() {
+                        cx.notify();
+                    } else {
+                        this.close_switcher(window, cx);
+                    }
                 }
                 cx.stop_propagation();
             }))
@@ -1622,37 +2047,100 @@ impl Shell {
             .into_any_element()
     }
 
-    /// One place to switch to: a project's checkout or one of its tasks.
-    fn render_place_row(
+    fn render_folder_row(&self, index: usize, path: &Path, current: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let expanded = self.folder_actions.as_deref() == Some(path);
+        let folder = path.to_path_buf();
+        let actions_path = folder.clone();
+        let machine = self.machine.clone();
+        let icon = crate::line_icon("icons/files.svg", if current { INK } else { MUTED });
+        let row = menu_row(ElementId::NamedInteger("folder".into(), index as u64), current)
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(icon)
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                .text_color(rgb(INK)).child(folder_name(path)))
+            .when_some(self.branches.get(path), |row, branch| {
+                row.child(div().max_w(px(100.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                    .text_size(px(11.)).text_color(rgb(MUTED)).child(branch.clone()))
+            })
+            .child(
+                small_button(ElementId::NamedInteger("folder-actions".into(), index as u64), "⋯", MUTED)
+                    .flex_none()
+                    .text_size(px(16.))
+                    .line_height(px(16.))
+                    .when(expanded, |button| button.bg(rgb(HOVER_BG)).text_color(rgb(INK)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.folder_actions = (!expanded).then(|| actions_path.clone());
+                        this.confirm_remove = None;
+                        cx.notify();
+                    })),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(host) = machine.clone() {
+                    this.activate_remote(host, folder.clone(), window, cx);
+                } else {
+                    this.activate_path(folder.clone(), window, cx);
+                }
+            }));
+        let mut entry = div().flex().flex_col().child(row);
+        if expanded {
+            let chat_path = path.to_path_buf();
+            let worktree_path = chat_path.clone();
+            let remove_path = chat_path.clone();
+            let machine = self.machine.clone();
+            entry = entry.child(
+                div().flex().items_center().gap_1().px_2().pb_1().flex_wrap()
+                    .child(small_button("folder-new-chat".into(), "New chat", BODY).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            if let Some(host) = machine.clone() {
+                                let id = this.open_view(chat_path.clone(), Some(host), window, cx);
+                                this.show(id, window, cx);
+                            } else {
+                                this.new_chat(chat_path.clone(), false, window, cx);
+                            }
+                        },
+                    )))
+                    .when(self.branches.contains_key(path), |actions| {
+                        actions.child(small_button("folder-new-worktree".into(), "New worktree", BODY)
+                            .on_click(cx.listener(move |this, _, window, cx| this.new_chat(worktree_path.clone(), true, window, cx))))
+                    })
+                    .child(small_button("folder-forget".into(), "Remove from list", MUTED)
+                        .on_click(cx.listener(move |this, _, _, cx| this.forget_folder(&remove_path, cx)))),
+            );
+        }
+        entry
+    }
+
+    fn render_worktree_row(
         &self,
         id: ElementId,
-        path: PathBuf,
+        project: &Path,
+        wt: &Worktree,
         detail: String,
         current: bool,
-        task: Option<(PathBuf, Worktree)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let path = wt.path.clone();
         let views: Vec<&Gx> = self.views.iter().filter(|v| v.machine.is_none() && v.path == path).map(|v| v.gx.read(cx)).collect();
         let busy = views.iter().any(|g| g.busy());
-        let loaded = !views.is_empty();
-        let title = views.iter().find_map(|g| g.title.clone()).unwrap_or_else(|| match &task {
-            Some((_, wt)) if !wt.branch.starts_with("gx/task-") => wt.branch.trim_start_matches("gx/").replace('-', " "),
-            Some(_) => "New chat".into(),
-            None => folder_name(&path),
+        let title = views.iter().find_map(|g| g.title.clone()).unwrap_or_else(|| {
+            if wt.branch.starts_with("gx/task-") {
+                "New chat".into()
+            } else {
+                wt.branch.trim_start_matches("gx/").replace('-', " ")
+            }
         });
-        let detail = match (busy, detail.is_empty()) {
-            (true, true) => "Working".to_string(),
-            (true, false) => format!("Working · {detail}"),
-            (false, _) => detail,
-        };
+        let detail = format!("{} · {detail}", folder_name(project));
+        let detail = if busy { format!("Working · {detail}") } else { detail };
         let group: SharedString = format!("place-{}", path.display()).into();
-        let dot = div().size(px(7.)).rounded_full().when(busy, |d| d.bg(rgb(ACCENT))).when(!busy && loaded, |d| d.border_1().border_color(rgb(MUTED)));
         let mut row = menu_row(id.clone(), current)
             .group(group.clone())
             .flex()
             .items_center()
             .gap_2p5()
-            .child(div().w(px(10.)).flex().justify_center().child(dot))
+            .child(crate::line_icon("icons/branch.svg", if busy { ACCENT } else { MUTED }))
             .child(
                 div()
                     .flex_1()
@@ -1670,38 +2158,36 @@ impl Shell {
                             .child(detail),
                     ),
             );
-        if let Some((project, wt)) = task {
-            let confirming = self.confirm_remove.as_ref() == Some(&wt.path);
-            let into = wt.base.clone().or_else(|| self.branches.get(&project).cloned()).unwrap_or_else(|| "project".into());
-            // What Discard would lose, said on the second click.
-            let discard = match (confirming, wt.uncommitted, wt.unapplied) {
-                (false, 0, 0) => "Clear".to_string(),
-                (false, ..) => "Discard".to_string(),
-                (true, 0, 0) => "Clear?".to_string(),
-                (true, 0, n) => format!("Discard {n} unapplied commit{}?", plural(n)),
-                (true, n, _) => format!("Discard {n} changed file{}?", plural(n)),
-            };
-            let (p1, w1, p2, w2) = (project.clone(), wt.clone(), project, wt.clone());
-            let mut buttons = div().flex().gap_0p5().when(!confirming, |d| d.opacity(0.).group_hover(group, |s| s.opacity(1.)));
-            if wt.has_work() && !confirming {
-                buttons = buttons.child(
-                    small_button(ElementId::Name(format!("{id:?}-apply").into()), &format!("Apply to {into}"), ACCENT).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.merge_task(p1.clone(), w1.clone(), cx);
-                        },
-                    )),
-                );
-            }
+        let confirming = self.confirm_remove.as_ref() == Some(&wt.path);
+        let into = wt.base.clone().or_else(|| self.branches.get(project).cloned()).unwrap_or_else(|| "project".into());
+        // What Discard would lose, said on the second click.
+        let discard = match (confirming, wt.uncommitted, wt.unapplied) {
+            (false, 0, 0) => "Clear".to_string(),
+            (false, ..) => "Discard".to_string(),
+            (true, 0, 0) => "Clear?".to_string(),
+            (true, 0, n) => format!("Discard {n} unapplied commit{}?", plural(n)),
+            (true, n, _) => format!("Discard {n} changed file{}?", plural(n)),
+        };
+        let (p1, w1, p2, w2) = (project.to_path_buf(), wt.clone(), project.to_path_buf(), wt.clone());
+        let mut buttons = div().flex().gap_0p5().when(!confirming, |d| d.opacity(0.).group_hover(group, |s| s.opacity(1.)));
+        if wt.has_work() && !confirming {
             buttons = buttons.child(
-                small_button(ElementId::Name(format!("{id:?}-discard").into()), &discard, if confirming && wt.has_work() { DANGER } else { MUTED })
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                small_button(ElementId::Name(format!("{id:?}-apply").into()), &format!("Apply to {into}"), ACCENT).on_click(cx.listener(
+                    move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.remove_task(p2.clone(), w2.clone(), window, cx);
-                    })),
+                        this.merge_task(p1.clone(), w1.clone(), cx);
+                    },
+                )),
             );
-            row = row.child(buttons);
         }
+        buttons = buttons.child(
+            small_button(ElementId::Name(format!("{id:?}-discard").into()), &discard, if confirming && wt.has_work() { DANGER } else { MUTED })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.remove_task(p2.clone(), w2.clone(), window, cx);
+                })),
+        );
+        row = row.child(buttons);
         row.on_click(cx.listener(move |this, _, window, cx| this.activate_path(path.clone(), window, cx)))
             .into_any_element()
     }
@@ -1712,7 +2198,10 @@ impl Render for Shell {
         for old in self.retired.drain(..) {
             let _ = window.drop_image(old);
         }
-        self.overlay_drawn = self.switcher || self.cycler.is_some();
+        self.overlay_drawn = self.switcher || self.cycler.is_some() || self.inbox.is_some();
+        self.attention = self.attention_count(cx);
+        let attention = self.attention;
+        let inbox_shown = self.inbox.is_some();
         let vp = window.viewport_size();
         let area = Rect { x: 0., y: 0., w: f32::from(vp.width), h: f32::from(vp.height) };
         let mut panes = Vec::new();
@@ -1735,6 +2224,8 @@ impl Render for Shell {
                 gx.pane_focused = focused || count == 1;
                 gx.pane_multi = multi;
                 gx.pane_zoomed = zoomed;
+                gx.inbox_count = attention;
+                gx.inbox_shown = inbox_shown;
             });
             let id = *id;
             root = root.child(
@@ -1832,10 +2323,69 @@ impl Render for Shell {
         if self.cycler.is_some() {
             root = root.child(self.render_cycler(window, cx));
         }
+        if self.inbox.is_some() {
+            root = root.child(self.render_inbox(window, cx));
+        }
         // ⌃Tab from the project switcher, which holds the keyboard itself.
         root.on_action(cx.listener(|this, _: &crate::NextWorkspace, window, cx| this.cycle(false, window, cx)))
             .on_action(cx.listener(|this, _: &crate::PreviousWorkspace, window, cx| this.cycle(true, window, cx)))
     }
+}
+
+/// An agent state's icon and its colour.
+fn inbox_icon(state: &inbox::AgentState) -> (&'static str, u32) {
+    use inbox::AgentState as S;
+    match state {
+        S::NeedsInput | S::NeedsAuth => ("icons/state-ask.svg", AMBER),
+        S::Failed(_) => ("icons/state-failed.svg", DANGER),
+        S::Starting => ("icons/state-starting.svg", ACCENT),
+        S::Working => ("icons/state-working.svg", ACCENT),
+        S::Done => ("icons/state-done.svg", GREEN),
+        S::Stopped(_) => ("icons/state-stopped.svg", AMBER),
+        S::Idle => ("icons/state-idle.svg", MUTED),
+    }
+}
+
+/// A section's header: a band across the list, tinted with its colour.
+fn inbox_section(group: inbox::Group, count: usize) -> gpui::Div {
+    let (icon, color) = inbox_icon(&match group {
+        inbox::Group::NeedsYou => inbox::AgentState::NeedsInput,
+        inbox::Group::Working => inbox::AgentState::Working,
+        inbox::Group::Finished => inbox::AgentState::Done,
+        inbox::Group::Idle => inbox::AgentState::Idle,
+    });
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2p5()
+        .h(px(32.))
+        .px_4()
+        .mt(px(2.))
+        .bg(rgba(color << 8 | 0x12))
+        .text_size(px(12.5))
+        .child(line_icon(icon, color))
+        .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(INK)).child(group.label()))
+        .child(div().text_color(rgb(MUTED)).child(count.to_string()))
+}
+
+fn load_projects() -> Vec<PathBuf> {
+    load_state("projects")
+        .and_then(|text| serde_json::from_str::<Vec<PathBuf>>(&text).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+fn load_remote_projects() -> HashMap<String, Vec<PathBuf>> {
+    load_state("remote-projects")
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn switcher_label(label: &'static str) -> gpui::Div {
+    div().px_2().pt_1().pb_0p5().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(rgb(MUTED)).child(label)
 }
 
 fn small_button(id: ElementId, label: &str, color: u32) -> gpui::Stateful<gpui::Div> {
@@ -2207,14 +2757,6 @@ fn plural(n: usize) -> &'static str {
 
 fn folder_name(p: &Path) -> String {
     p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned())
-}
-
-fn tilde(p: &Path) -> String {
-    let s = p.to_string_lossy().into_owned();
-    match crate::platform::home_dir().and_then(|h| p.strip_prefix(h).ok().map(Path::to_path_buf)) {
-        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
-        None => s,
-    }
 }
 
 /// What the title bar shows for a folder: "project" or "project › task".

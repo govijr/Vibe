@@ -139,7 +139,7 @@ enum DiffRow {
 }
 
 #[derive(Clone, Copy)]
-enum MediaKind {
+pub(crate) enum MediaKind {
     Image(gpui::ImageFormat),
     Audio,
     Video,
@@ -267,6 +267,7 @@ pub struct Workbench {
     pub branch_menu: Option<Vec<String>>,
     /// A diff or file open in the main pane, over the conversation.
     pub doc: Option<Doc>,
+    agent_tab_closed: bool,
     pub find: Editor,
     pub replace: Editor,
     pub find_open: bool,
@@ -1187,7 +1188,7 @@ fn lang_for(path: &str) -> String {
     .to_string()
 }
 
-fn media_kind_for(path: &str) -> Option<MediaKind> {
+pub(crate) fn media_kind_for(path: &str) -> Option<MediaKind> {
     let ext = path.rsplit('.').next()?.to_ascii_lowercase();
     let image = match ext.as_str() {
         "png" => Some(gpui::ImageFormat::Png),
@@ -1272,6 +1273,7 @@ impl Gx {
 
     /// Forget everything about the old folder when the workspace changes.
     pub fn reset_workbench(&mut self) {
+        self.dismiss_palette_file_search();
         let open = self.bench.open;
         let tab = self.bench.tab;
         self.bench = Workbench { open, tab, file_epoch: self.bench.file_epoch + 1, ..Default::default() };
@@ -2022,17 +2024,42 @@ impl Gx {
             self.bench.doc = None;
             self.bench.blur();
             self.bench.find_open = false;
+            self.bench.replace_open = false;
         }
+        self.bench.agent_tab_closed = false;
+    }
+
+    fn close_agent_tab(&mut self) {
+        if self.bench.file_busy {
+            return;
+        }
+        if self.bench.doc.is_none() {
+            let id = if self.bench.file.viewing.is_some() {
+                self.bench.file.id
+            } else if let Some(file) = self.bench.files().next() {
+                file.id
+            } else {
+                return;
+            };
+            self.activate_file_tab(id);
+        }
+        self.bench.agent_tab_closed = true;
     }
 
     fn remove_file_tab(&mut self, id: u64) {
         if self.bench.file.id != id {
             self.bench.file_tabs.remove(&id);
+            if self.bench.file_tabs.is_empty() && self.bench.file.viewing.is_none() {
+                self.bench.agent_tab_closed = false;
+            }
             return;
         }
         self.bench.file = FileBuffer::default();
         let neighbor = self.bench.file_tabs.range(id..).next().or_else(|| self.bench.file_tabs.last_key_value())
             .map(|(&id, _)| id);
+        if neighbor.is_none() {
+            self.bench.agent_tab_closed = false;
+        }
         if matches!(self.bench.doc, Some(Doc::File)) {
             self.bench.file_request += 1;
             if let Some(neighbor) = neighbor {
@@ -2048,8 +2075,18 @@ impl Gx {
         }
     }
 
-    pub fn view_file(&mut self, rel: &str, cx: &mut Context<Self>) {
-        self.view_file_at(rel, None, cx);
+    pub(crate) fn workspace_entries_reader(&self) -> impl FnOnce() -> Result<Vec<String>, String> + Send + 'static {
+        let dir = Directory::from_view(self);
+        move || dir.files()
+    }
+
+    pub(crate) fn has_text_file_open(&self) -> bool {
+        matches!(self.bench.doc, Some(Doc::File)) && !self.bench.file_busy
+            && self.bench.file.viewing.as_ref().is_some_and(|file| file.note.is_none())
+    }
+
+    pub fn view_file(&mut self, rel: &str, cx: &mut Context<Self>) -> bool {
+        self.view_file_at(rel, None, cx)
     }
 
     pub fn view_search_hit(&mut self, hit: crate::code_search::Hit, cx: &mut Context<Self>) -> bool {
@@ -3373,6 +3410,35 @@ impl Gx {
         for path in b.files().filter_map(FileBuffer::path) {
             *names.entry(file_name(path)).or_insert(0) += 1;
         }
+        let tab_close = |id: ElementId| div().id(id)
+            .flex_none().flex().items_center().justify_center().size(px(17.))
+            .rounded_sm().text_size(px(10.)).text_color(rgb(MUTED))
+            .hover(|s| s.bg(rgb(0xebebed)).text_color(rgb(INK)))
+            .child("×");
+        let agent_active = b.doc.is_none();
+        let agent_tab = div().id("editor-agent-tab")
+            .flex().flex_none().items_center().gap_1p5().h(px(27.)).pl_2().pr_1()
+            .rounded_md().cursor_pointer()
+            .when(agent_active, |d| d.bg(rgb(0xf0f0f2)))
+            .hover(|s| s.bg(rgb(HOVER_BG)))
+            .child(div().text_size(px(11.5)).text_color(rgb(if agent_active { INK } else { MUTED }))
+                .child(if b.agent_tab_closed { "Open Agent" } else { "Agent" }))
+            .when(!b.agent_tab_closed, |d| d.child(
+                tab_close("editor-agent-tab-close".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_agent_tab();
+                        cx.notify();
+                    })),
+            ))
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.focus);
+                this.browser.release_focus();
+                this.term.focused = false;
+                this.show_conversation_with_tabs();
+                this.touch_caret();
+                cx.notify();
+            }));
         let mut strip = div().id("editor-tabs").flex().flex_1().min_w_0().h_full()
             .items_center().gap_1().px_1p5().overflow_x_scroll().track_scroll(&b.file_tab_scroll);
         for file in b.files() {
@@ -3380,11 +3446,7 @@ impl Gx {
             let id = file.id;
             let active = showing_file && id == b.file.id;
             let name = file_name(path);
-            let close = div().id(ElementId::NamedInteger("editor-tab-close".into(), id))
-                .flex_none().flex().items_center().justify_center().size(px(17.))
-                .rounded_sm().text_size(px(10.)).text_color(rgb(MUTED))
-                .hover(|s| s.bg(rgb(0xebebed)).text_color(rgb(INK)))
-                .child("×")
+            let close = tab_close(ElementId::NamedInteger("editor-tab-close".into(), id))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.close_file_tab(id);
@@ -3414,13 +3476,14 @@ impl Gx {
                     })),
             );
         }
-        strip.into_any_element()
+        div().flex().flex_1().min_w_0().h_full().items_center().pl_1p5()
+            .child(agent_tab).child(strip).into_any_element()
     }
 
     pub fn render_conversation_file_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         (self.bench.doc.is_none() && self.bench.files().next().is_some()).then(|| {
             div().absolute().top(px(38.)).left_0().right_0().h(px(36.))
-                .flex().border_b_1().border_color(rgba(0x0000000d)).bg(rgb(0xffffff))
+                .flex().pr(px(66.)).border_b_1().border_color(rgba(0x0000000d)).bg(rgb(0xffffff))
                 .child(self.render_file_tabs(false, cx)).into_any_element()
         })
     }
@@ -3581,6 +3644,12 @@ impl Gx {
         div().id("media-preview-scroll").flex_1().min_h_0().w_full().overflow_y_scroll().child(content).into_any_element()
     }
 
+    /// Reads a file of this workspace, wherever it is, off the main thread.
+    pub(crate) fn file_reader(&self, rel: String) -> impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static {
+        let dir = Directory::from_view(self);
+        move || dir.read_file_preview(&rel)
+    }
+
     fn render_markdown_preview(&self, path: &str, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let source = &self.bench.file.code.text;
         let mut content = div().mx_auto().w_full().max_w(px(width.min(900.))).flex().flex_col().gap_3().px_6().py_5();
@@ -3666,6 +3735,16 @@ impl Gx {
                         table = table.child(row);
                     }
                     content = content.child(table);
+                }
+                md::MdBlock::Media { alt, src } => {
+                    let base = self.workspace.join(parent_path(path));
+                    let mut seen = self.doc_media.borrow_mut();
+                    if seen.0 != path {
+                        *seen = (path.to_string(), Default::default());
+                    }
+                    let media = crate::media::Media::cached(&seen.1, 0, &alt, &src);
+                    let media = self.render_media(format!("markdown-media-{index}"), &media, &base, width.min(900.) - 48., cx);
+                    content = content.child(div().flex().child(media));
                 }
                 md::MdBlock::Rule => {
                     content = content.child(div().my_1().h(px(1.)).bg(rgb(0xe8e8eb)));
@@ -4144,7 +4223,7 @@ impl Gx {
                 match result {
                     Ok(_) => {
                         this.palette = None;
-                        this.flash = Some(format!("On new branch {name}"));
+                        this.show_flash(format!("On new branch {name}"));
                         this.bench.last_poll = None;
                         this.poll_git(cx);
                     }
@@ -4190,12 +4269,12 @@ impl Gx {
     /// changes would be overwritten; its message shows.
     fn switch_branch(&mut self, branch: String, cx: &mut Context<Self>) {
         let dir = Directory::from_view(self);
-        self.flash = Some(format!("Switching to {branch}…"));
+        self.show_flash(format!("Switching to {branch}…"));
         cx.spawn(async move |this, cx| {
             let b = branch.clone();
             let result = cx.background_executor().spawn(async move { git(&dir, &["switch", &b]) }).await;
             this.update(cx, |this, cx| {
-                this.flash = Some(match result {
+                this.show_flash(match result {
                     Ok(_) => format!("On {branch}"),
                     Err(e) => e.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("Couldn't switch branch").to_string(),
                 });

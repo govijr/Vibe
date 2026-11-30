@@ -78,7 +78,7 @@ impl Gx {
                 self.picker.hsv = to_hsv(c);
                 self.save_custom_theme();
             }
-            None => self.flash = Some("Use a hex colour like #1e88e5".into()),
+            None => self.show_flash("Use a hex colour like #1e88e5"),
         }
         self.picker.hex.set_text(&format!("#{}", theme::hex(self.custom_theme.get(slot))));
         self.picker.editing_hex = false;

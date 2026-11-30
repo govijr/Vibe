@@ -1551,6 +1551,8 @@ impl Gx {
             || self.settings
             || self.shortcuts
             || self.sidebar
+            // Only the panes the inbox reaches over.
+            || (self.inbox_shown && f32::from(self.pane.origin.x) < crate::inbox::WIDTH * self.zoom)
             || self.model_menu
             || self.mode_menu
             || self.confirm_delete.is_some()

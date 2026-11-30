@@ -19,11 +19,15 @@ use crate::{
 pub struct Palette {
     pub mode: PaletteMode,
     pub selected: usize,
+    pub scroll: ScrollHandle,
+    files: Option<Result<Vec<String>, String>>,
+    _file_scan: Option<gpui::Task<()>>,
 }
 
 #[derive(Clone)]
 pub enum PaletteMode {
     Search,
+    FileSearch,
     CodeSearch,
     FileName(crate::workbench::FileNameEdit),
     Rename { id: String },
@@ -78,6 +82,10 @@ enum Act {
     BrowserSignIn,
     Shortcuts,
     SearchWorkspace,
+    OpenFile,
+    File(String),
+    SaveFile,
+    FindInFile { replace: bool },
     Changes,
     Files,
     RemoteHosts,
@@ -102,7 +110,7 @@ impl Gx {
         theme::set_zoom(z);
         self.zoom = theme::zoom();
         save_state("zoom", &self.zoom.to_string());
-        self.flash = Some(format!("Text size {}%", (self.zoom * 100.).round()));
+        self.show_flash(format!("Text size {}%", (self.zoom * 100.).round()));
         cx.notify();
     }
 
@@ -139,13 +147,47 @@ impl Gx {
         self.query = Default::default();
         self.query.set_text(text);
         self.query.select_all();
-        let conversations = !matches!(mode, PaletteMode::CodeSearch | PaletteMode::FileName(_));
-        self.palette = Some(Palette { mode, selected: 0 });
+        let conversations = !matches!(mode, PaletteMode::FileSearch | PaletteMode::CodeSearch | PaletteMode::FileName(_));
+        self.palette = Some(Palette {
+            mode, selected: 0, scroll: ScrollHandle::new(), files: None, _file_scan: None,
+        });
         if conversations && self.sessions.is_empty() && matches!(self.status, Status::Ready) && !self.busy() {
             self.refresh_sessions();
         }
         self.caret_on = true;
         self.caret_since = std::time::Instant::now();
+    }
+
+    pub fn open_search_palette(&mut self, cx: &mut Context<Self>) {
+        self.open_palette(PaletteMode::Search, "");
+        let read_entries = self.workspace_entries_reader();
+        let scan = cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                let mut files = read_entries()?;
+                files.retain(|path| !path.ends_with('/'));
+                files.sort_unstable();
+                Ok(files)
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(palette) = &mut this.palette {
+                    palette.files = Some(result);
+                    if matches!(palette.mode, PaletteMode::FileSearch) || !this.query.text.trim().is_empty() {
+                        palette.selected = 0;
+                        palette.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    }
+                    cx.notify();
+                }
+            });
+        });
+        if let Some(palette) = &mut self.palette {
+            palette._file_scan = Some(scan);
+        }
+    }
+
+    pub fn dismiss_palette_file_search(&mut self) {
+        if self.palette.as_ref().is_some_and(|p| matches!(p.mode, PaletteMode::Search | PaletteMode::FileSearch)) {
+            self.palette = None;
+        }
     }
 
     pub fn open_code_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -405,7 +447,7 @@ impl Gx {
     fn entries(&self) -> Vec<Entry> {
         match self.palette.as_ref().map(|p| &p.mode) {
             Some(PaletteMode::RemoteHosts) => return self.remote_entries(),
-            Some(PaletteMode::RemoteEdit { .. } | PaletteMode::RemoteFolder { .. }) => return Vec::new(),
+            Some(PaletteMode::FileSearch | PaletteMode::RemoteEdit { .. } | PaletteMode::RemoteFolder { .. }) => return Vec::new(),
             _ => {}
         }
         let mut out = Vec::new();
@@ -458,6 +500,15 @@ impl Gx {
                 cmd(&format!("Mode: {}", m.name), "⇧tab", Act::Mode(m.value.clone()));
             }
         }
+        let mut editor = |label: &str, detail: String, act: Act| {
+            out.push(Entry { group: "Editor", label: label.into(), detail, act });
+        };
+        editor("Open File…", String::new(), Act::OpenFile);
+        if self.has_text_file_open() {
+            editor("Save File", crate::keymap::hint("SaveFile"), Act::SaveFile);
+            editor("Find in File", crate::keymap::hint("Find"), Act::FindInFile { replace: false });
+            editor("Find and Replace", crate::keymap::hint("FindReplace"), Act::FindInFile { replace: true });
+        }
         for s in &self.sessions {
             let folder = s.cwd.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
             let when = s.updated.as_deref().map(crate::relative_time).unwrap_or_default();
@@ -479,19 +530,44 @@ impl Gx {
             .enumerate()
             .filter_map(|(i, e)| {
                 if q.is_empty() {
-                    // With no query, lead with recent conversations.
-                    let rank = if e.group == "Conversations" { 0 } else { 1 };
+                    let rank = match e.group {
+                        "Editor" => -1,
+                        "Conversations" => 0,
+                        _ => 1,
+                    };
                     return Some((rank, i, e));
                 }
                 let hay = e.label.to_lowercase();
                 let detail_matches = matches!(self.palette.as_ref().map(|p| &p.mode), Some(PaletteMode::RemoteHosts))
                     && e.detail.to_lowercase().contains(&q);
-                let score = if hay.contains(&q) || detail_matches { 0 } else { compose::fuzzy(&hay, &q)? + 100 };
+                let score = if hay.trim_end_matches('…') == q {
+                    -2
+                } else if e.group == "Editor" && hay.starts_with(&q) {
+                    -1
+                } else if hay.contains(&q) || detail_matches {
+                    0
+                } else {
+                    compose::fuzzy(&hay, &q)? + 100
+                };
                 Some((score, i, e))
             })
             .collect();
         scored.sort_by_key(|(s, i, _)| (*s, *i));
-        scored.into_iter().map(|(_, _, e)| e).collect()
+        let first_file = scored.partition_point(|(score, _, _)| *score < 0);
+        let mut entries: Vec<_> = scored.into_iter().map(|(_, _, e)| e).collect();
+        if let Some(palette) = &self.palette {
+            let files_only = matches!(palette.mode, PaletteMode::FileSearch);
+            if (files_only || !q.is_empty()) && let Some(Ok(files)) = &palette.files {
+                let matches = compose::ranked_file_entries(files, &q).into_iter()
+                    .take(if files_only { 50 } else { 12 })
+                    .map(|path| {
+                        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+                        Entry { group: "Workspace files", label: name.into(), detail: dir.into(), act: Act::File(path.into()) }
+                    });
+                entries.splice(first_file..first_file, matches);
+            }
+        }
+        entries
     }
 
     pub fn move_palette(&mut self, down: bool) {
@@ -504,6 +580,8 @@ impl Gx {
             p.selected = if down { (p.selected + 1) % n } else { (p.selected + n - 1) % n };
             if code_search && !self.code_search.results.hits.is_empty() {
                 self.code_search.scroll.scroll_to_item(p.selected);
+            } else if !code_search {
+                p.scroll.scroll_to_item(p.selected);
             }
         }
     }
@@ -541,11 +619,35 @@ impl Gx {
         }
         let entries = self.filtered();
         let Some(entry) = entries.into_iter().nth(ix.unwrap_or(p.selected)) else { return };
-        self.palette = None;
-        match entry.act {
+        self.run_palette_action(entry.act, window, cx);
+    }
+
+    fn run_palette_action(&mut self, action: Act, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(action, Act::OpenFile | Act::File(_)) {
+            self.palette = None;
+        }
+        match action {
+            Act::OpenFile => {
+                if let Some(palette) = &mut self.palette {
+                    palette.mode = PaletteMode::FileSearch;
+                    palette.selected = 0;
+                    palette.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    self.query.set_text("");
+                    self.caret_on = true;
+                    self.caret_since = Instant::now();
+                }
+            }
+            Act::File(path) => {
+                if self.view_file(&path, cx) {
+                    self.palette = None;
+                    window.focus(&self.focus);
+                } else {
+                    self.show_flash("Finish the current file operation before opening another file.");
+                }
+            }
             Act::New => {
                 if self.busy() {
-                    self.flash = Some(self.wait_message());
+                    self.show_flash(self.wait_message());
                 } else {
                     self.start_new_conversation();
                 }
@@ -565,7 +667,7 @@ impl Gx {
             }
             Act::RemoteShell(host) => {
                 if let Err(error) = self.connect_remote(host) {
-                    self.flash = Some(error);
+                    self.show_flash(error);
                 }
             }
             Act::AddHost(address) => self.edit_remote_host(None, &address),
@@ -583,6 +685,8 @@ impl Gx {
             }
             Act::Shortcuts => self.open_shortcuts(),
             Act::SearchWorkspace => self.open_code_search(window, cx),
+            Act::SaveFile => self.save_file(),
+            Act::FindInFile { replace } => self.open_find(replace),
             Act::Changes => self.open_workbench(crate::workbench::Tab::Changes, cx),
             Act::Files => self.open_workbench(crate::workbench::Tab::Files, cx),
             Act::Appearance(a) => self.set_appearance(a, cx),
@@ -604,7 +708,8 @@ impl Gx {
             PaletteMode::RemoteHosts => "Search remote hosts",
             PaletteMode::RemoteEdit { .. } => "user@host[:port] [local:remote]",
             PaletteMode::RemoteFolder { .. } => "Remote folder path, e.g. ~/projects/my-app",
-            PaletteMode::Search => "Search conversations and actions",
+            PaletteMode::Search => "Search files, conversations, and commands",
+            PaletteMode::FileSearch => "Search workspace files by name or path",
             PaletteMode::CodeSearch => "Search code in this workspace",
             PaletteMode::FileName(ref edit) => edit.title(),
         };
@@ -734,18 +839,31 @@ impl Gx {
                 .p_1p5()
                 .max_h(px(380.))
                 .overflow_y_scroll()
+                .track_scroll(&p.scroll)
                 .border_t_1()
                 .border_color(rgba(0x0000000d));
             if entries.is_empty() {
-                list = list.child(div().px_3().py_3().text_size(px(12.5)).text_color(rgb(FAINT)).child("Nothing matches"));
+                let message = if matches!(p.mode, PaletteMode::FileSearch) {
+                    match &p.files {
+                        None => "Loading workspace files…",
+                        Some(Err(error)) => error,
+                        Some(Ok(files)) if files.is_empty() => "No workspace files",
+                        Some(Ok(_)) => "No matching files",
+                    }
+                } else {
+                    "Nothing matches"
+                };
+                list = list.child(div().px_3().py_3().text_size(px(12.5)).text_color(rgb(FAINT)).child(message.to_string()));
             }
             let mut last_group = "";
             for (i, e) in entries.iter().enumerate() {
+                let mut item = div();
                 if e.group != last_group {
-                    list = list.child(div().px_3().pt_2().pb_1().text_size(px(10.5)).text_color(rgb(FAINT)).child(e.group));
+                    item = item.child(div().px_3().pt_2().pb_1().text_size(px(10.5)).text_color(rgb(FAINT)).child(e.group));
                     last_group = e.group;
                 }
-                list = list.child(
+                let action = e.act.clone();
+                list = list.child(item.child(
                     menu_row(ElementId::NamedInteger("palette".into(), i as u64), i == p.selected)
                         .flex()
                         .items_center()
@@ -769,10 +887,10 @@ impl Gx {
                             _ => None,
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.run_palette(Some(i), window, cx);
+                            this.run_palette_action(action.clone(), window, cx);
                             cx.notify();
                         })),
-                );
+                ));
             }
             card = card.child(list);
         }
@@ -1042,7 +1160,7 @@ impl Gx {
             let _ = std::fs::write(&path, mcp::TEMPLATE);
         }
         cx.open_with_system(&path);
-        self.flash = Some("Save the file, then reopen settings to see your servers".into());
+        self.show_flash("Save the file, then reopen settings to see your servers");
     }
 
     pub(crate) fn render_mcp_settings(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1318,6 +1436,7 @@ impl Gx {
         }
         self.sessions.retain(|s| s.id != id);
         self.titles.remove(&id);
+        crate::session::Choice::forget(&id);
         if self.session_id.as_deref() == Some(id.as_str()) && !self.busy() {
             self.start_new_conversation();
             self.sidebar = true;
@@ -1326,7 +1445,7 @@ impl Gx {
 
     pub fn export(&mut self, cx: &mut Context<Self>) {
         if self.turns.is_empty() {
-            self.flash = Some("Nothing to export yet".into());
+            self.show_flash("Nothing to export yet");
             cx.notify();
             return;
         }
@@ -1347,7 +1466,7 @@ impl Gx {
                     Err(e) => format!("Couldn't save: {e}"),
                 };
                 this.update(cx, |this, cx| {
-                    this.flash = Some(msg);
+                    this.show_flash(msg);
                     cx.notify();
                 })
                 .ok();
@@ -1372,6 +1491,7 @@ impl Gx {
                         out.push_str(text.trim_end());
                         out.push_str("\n\n");
                     }
+                    Item::Media(media) => out.push_str(&format!("{}\n\n", media.to_markdown())),
                     Item::Tool(tc) => out.push_str(&format!("- *{}*\n", tc.title)),
                     Item::Diff { path, old, new, .. } => {
                         out.push_str(&format!("\n`{path}`\n\n```diff\n"));
@@ -1391,7 +1511,7 @@ impl Gx {
                         out.push('\n');
                     }
                     Item::Notice(n) => out.push_str(&format!("> {n}\n\n")),
-                    Item::Thought { .. } | Item::Ask { .. } | Item::Hint(_) => {}
+                    Item::Thought { .. } | Item::Ask { .. } => {}
                 }
             }
         }

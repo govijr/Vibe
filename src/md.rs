@@ -27,6 +27,8 @@ pub enum MdBlock {
     Code { text: String, lang: String },
     /// Rows of cells; the first row is the header when `header` is set.
     Table { rows: Vec<Vec<(String, Spans)>>, header: bool },
+    /// `![alt](src)`, or an `<img>` or `<video>` tag.
+    Media { alt: String, src: String },
     Rule,
 }
 
@@ -39,8 +41,7 @@ pub fn parse(src: &str) -> Vec<MdBlock> {
 
     fn flush_para(lines: &mut Vec<String>, kind: ParaKind, out: &mut Vec<MdBlock>) {
         if !lines.is_empty() {
-            let (text, spans, links) = inline_links(&lines.join("\n"));
-            out.push(MdBlock::Para { text, spans, kind, links });
+            push_prose(&lines.join("\n"), kind, out);
             lines.clear();
         }
     }
@@ -102,8 +103,7 @@ pub fn parse(src: &str) -> Vec<MdBlock> {
             out.push(MdBlock::Rule);
         } else if trimmed.starts_with("# ") || trimmed.starts_with("##") {
             flush_para(&mut para, ParaKind::Body, &mut out);
-            let (text, spans, links) = inline_links(trimmed.trim_start_matches('#').trim());
-            out.push(MdBlock::Para { text, spans, kind: ParaKind::Heading, links });
+            push_prose(trimmed.trim_start_matches('#').trim(), ParaKind::Heading, &mut out);
         } else if let Some(rest) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
@@ -137,6 +137,106 @@ pub fn parse(src: &str) -> Vec<MdBlock> {
     flush_para(&mut quote, ParaKind::Quote, &mut out);
     flush_para(&mut para, ParaKind::Body, &mut out);
     out
+}
+
+/// A paragraph, split wherever there's media so that sits on its own.
+fn push_prose(src: &str, kind: ParaKind, out: &mut Vec<MdBlock>) {
+    fn push_text(src: &str, kind: ParaKind, out: &mut Vec<MdBlock>) {
+        let src = src.trim_matches('\n').trim_end();
+        // Not the bullet left by a list item that was only an image.
+        if !src.trim().trim_matches('•').is_empty() {
+            let (text, spans, links) = inline_links(src);
+            out.push(MdBlock::Para { text, spans, kind, links });
+        }
+    }
+    let (mut start, mut i) = (0, 0);
+    while i < src.len() {
+        let rest = &src[i..];
+        if rest.starts_with('`') {
+            // Code is left alone, up to a closing run of as many backticks.
+            let ticks = rest.len() - rest.trim_start_matches('`').len();
+            i += rest[ticks..].find(&rest[..ticks]).map_or(ticks, |n| n + 2 * ticks);
+        } else if let Some((alt, target, len)) = media_at(rest) {
+            push_text(&src[start..i], kind, out);
+            out.push(MdBlock::Media { alt, src: target });
+            i += len;
+            start = i;
+        } else {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    push_text(&src[start..], kind, out);
+}
+
+/// Media at the start of `src`: its alt text, its target, and its length.
+fn media_at(src: &str) -> Option<(String, String, usize)> {
+    // An image that's also a link, like a badge: `[![alt](src)](url)`.
+    if src.starts_with("[![") {
+        let (alt, target, len) = media_at(&src[1..])?;
+        let after = src[1 + len..].strip_prefix("](")?;
+        let (_, link) = link_target(after)?;
+        return Some((alt, target, 1 + len + 2 + link));
+    }
+    if let Some(rest) = src.strip_prefix("![") {
+        let close = rest.find("](")?;
+        let alt = &rest[..close];
+        if alt.contains('\n') {
+            return None;
+        }
+        let (target, len) = link_target(&rest[close + 2..])?;
+        return (!target.is_empty()).then(|| (alt.to_string(), target, 2 + close + 2 + len));
+    }
+    let tag = ["<img", "<video"].into_iter().find(|t| src.strip_prefix(*t).is_some_and(|r| r.starts_with([' ', '\n', '>'])))?;
+    let mut end = src.find('>')? + 1;
+    if tag == "<video" {
+        end = src.find("</video>").map_or(end, |n| n + "</video>".len());
+    }
+    let target = attribute(&src[..end], "src")?;
+    let alt = attribute(&src[..end], "alt").unwrap_or_default();
+    Some((alt, target, end))
+}
+
+/// The target of a link whose `(` was just before `src`, and the length
+/// through its `)`. Takes `<a b.png>`, spaces, paired brackets and a title.
+fn link_target(src: &str) -> Option<(String, usize)> {
+    let line = &src[..src.find('\n').unwrap_or(src.len())];
+    if let Some(rest) = line.trim_start().strip_prefix('<') {
+        let close = rest.find('>')?;
+        let from = line.len() - rest.len() + close + 1;
+        let end = from + line[from..].find(')')? + 1;
+        return Some((rest[..close].to_string(), end));
+    }
+    let mut depth = 0;
+    let close = line.char_indices().find_map(|(i, c)| {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some(i),
+            ')' => depth -= 1,
+            _ => {}
+        }
+        None
+    })?;
+    let mut target = line[..close].trim();
+    for quote in [" \"", " '"] {
+        if target.ends_with(&quote[1..]) {
+            target = target.split_once(quote).map_or(target, |(t, _)| t.trim_end());
+        }
+    }
+    Some((target.to_string(), close + 1))
+}
+
+/// An HTML attribute's quoted value.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let mut rest = tag;
+    loop {
+        let at = rest.find(name)?;
+        let own_word = rest[..at].ends_with([' ', '\n', '"', '\'']);
+        rest = &rest[at + name.len()..];
+        let Some(value) = rest.strip_prefix('=').filter(|_| own_word) else { continue };
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let value = &value[1..];
+        return Some(value[..value.find(quote)?].to_string()).filter(|v| !v.is_empty());
+    }
 }
 
 /// Strip inline markers and return the plain text plus styled ranges.
@@ -250,32 +350,6 @@ pub fn inline_links(src: &str) -> (String, Spans, Links) {
         }
     }
     (out, spans, links)
-}
-
-/// Sentence ranges in `text`, used to make each sentence clickable.
-pub fn sentences(text: &str) -> Vec<Range<usize>> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let bytes = text.as_bytes();
-    for (i, ch) in text.char_indices() {
-        let end_mark = matches!(ch, '.' | '?' | '!') && bytes.get(i + 1).is_none_or(|b| *b == b' ' || *b == b'\n');
-        if end_mark || ch == '\n' {
-            let end = if ch == '\n' { i } else { i + 1 };
-            push_trimmed(text, start, end, &mut out);
-            start = end;
-        }
-    }
-    push_trimmed(text, start, text.len(), &mut out);
-    out
-}
-
-fn push_trimmed(text: &str, start: usize, end: usize, out: &mut Vec<Range<usize>>) {
-    let slice = &text[start..end];
-    let lead = slice.len() - slice.trim_start().len();
-    let trail = slice.len() - slice.trim_end().len();
-    if end - trail > start + lead {
-        out.push(start + lead..end - trail);
-    }
 }
 
 // ---------- code colours ----------
@@ -419,6 +493,33 @@ mod tests {
         assert!(matches!(blocks[3], MdBlock::Rule));
         assert!(matches!(&blocks[4], MdBlock::Code { lang, .. } if lang == "rust"));
         assert!(matches!(&blocks[5], MdBlock::Para { text, .. } if text == "•  one\n☑  done"));
+    }
+
+    #[test]
+    fn media_stands_alone() {
+        let shape = |src: &str| -> Vec<String> {
+            parse(src)
+                .into_iter()
+                .map(|b| match b {
+                    MdBlock::Para { text, .. } => text,
+                    MdBlock::Media { alt, src } => format!("{alt}|{src}"),
+                    _ => "other".into(),
+                })
+                .collect()
+        };
+        assert_eq!(shape("Here:\n![A shot](/tmp/a.png)\nDone."), ["Here:", "A shot|/tmp/a.png", "Done."]);
+        assert_eq!(shape("![](</tmp/my shot (1).png>)"), ["|/tmp/my shot (1).png"]);
+        assert_eq!(shape("![x](/tmp/my shot (1).png \"Title\")"), ["x|/tmp/my shot (1).png"]);
+        assert_eq!(shape("- ![x](a.png)\n- text"), ["x|a.png", "•  text"]);
+        assert_eq!(shape("[![Badge](b.svg)](https://a.dev) after"), ["Badge|b.svg", " after"]);
+        assert_eq!(shape("<img width=\"9\" data-src=\"no\" src='a.png' alt=\"A\">"), ["A|a.png"]);
+        assert_eq!(shape("<video controls><source src=\"d.mp4\"></video>"), ["|d.mp4"]);
+        // Code, half-written images and plain text stay text.
+        assert_eq!(shape("use `![x](a.png)` here"), ["use ![x](a.png) here"]);
+        assert_eq!(shape("wow ![x](/tmp/a"), ["wow ![x](/tmp/a"]);
+        assert_eq!(shape("an unclosed ` tick ![x](a.png)"), ["an unclosed  tick", "x|a.png"]);
+        assert_eq!(shape("`héllo` → ![é](ü.png)"), ["héllo →", "é|ü.png"]);
+        assert_eq!(shape("a <imgx src=\"b\">"), ["a <imgx src=\"b\">"]);
     }
 
     #[test]

@@ -405,7 +405,7 @@ impl Gx {
                 self.settings = false;
                 self.exts.open = false;
                 self.editor.set_text(&agent_prompt(&skill));
-                self.flash = Some("Finish the sentence with what your extension should do, then send it".into());
+                self.show_flash("Finish the sentence with what your extension should do, then send it");
             }
             Err(e) => self.exts.message = Some((e, true)),
         }

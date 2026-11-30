@@ -12,17 +12,20 @@ mod extensions;
 mod ext_panel;
 mod registry;
 mod file_icons;
+mod inbox;
 mod mcp;
 #[cfg(target_os = "macos")]
 mod native_input;
 mod keymap;
 mod kitty;
 mod md;
+mod media;
 mod panels;
 mod platform;
 mod pty_host;
 mod shortcuts;
 mod run;
+mod select;
 mod session;
 mod snapshot;
 mod shell;
@@ -74,7 +77,7 @@ actions!(
         ToggleComment, ToggleBlockComment, IndentLines, OutdentLines, MoveLineUp, MoveLineDown, CopyLineUp, CopyLineDown,
         DeleteLines, InsertLineBelow, InsertLineAbove, SelectLine, SelectNextOccurrence, FindNext, FindPrevious,
         NewWindow, OpenShortcuts, ToggleSwitcher, SplitRight, SplitDown, TogglePaneZoom, ClosePane, RunApp,
-        NextWorkspace, PreviousWorkspace,
+        NextWorkspace, PreviousWorkspace, ToggleInbox,
     ]
 );
 
@@ -110,7 +113,10 @@ enum Pending {
     List { cursors: HashSet<String> },
     Load,
     Prompt,
-    SetModel,
+    /// The model and effort from before, for when the agent says no.
+    SetModel { model: Option<String>, effort: Option<String> },
+    /// Putting a reopened conversation back on what it was using.
+    RestoreChoice { session: String, step: session::Step },
     SetMode,
     Delete,
     Authenticate,
@@ -123,16 +129,27 @@ struct ToolCall {
     title: String,
     status: String,
     details: Vec<String>,
+    /// Images and files it returned.
+    media: Vec<media::Media>,
+}
+
+impl ToolCall {
+    /// Whether its media is what it was for, like a generated image, rather
+    /// than something the agent looked at.
+    fn makes_media(&self) -> bool {
+        let name = format!("{} {}", self.name, self.title).to_lowercase().replace(['_', '-'], " ");
+        ["image generation", "imagegen", "image gen", "generate image", "generate video"].iter().any(|n| name.contains(n))
+    }
 }
 
 enum Item {
     Text { id: Option<String>, text: String, shown: usize },
+    Media(media::Media),
     Thought { text: String },
     Tool(ToolCall),
     Diff { tool_id: String, path: String, old: String, new: String },
     Ask { request_id: Value, title: String, options: Vec<AskOption>, chosen: Option<String> },
     Notice(String),
-    Hint(String),
     Plan(Vec<PlanEntry>),
 }
 
@@ -153,13 +170,19 @@ struct Turn {
     items: Vec<Item>,
     running: bool,
     expanded: Vec<usize>,
+    /// What its replies' images and videos have loaded.
+    media: media::Cache,
     /// Why the agent stopped early (cancelled, ran out of tokens…), if it did.
     stopped: Option<String>,
+    /// When it was sent here, and when the agent finished it (replayed turns
+    /// have neither end).
+    started: Instant,
+    ended: Option<Instant>,
 }
 
 impl Turn {
     fn new(prompt: String, running: bool) -> Self {
-        Self { prompt, attachments: Vec::new(), items: Vec::new(), running, expanded: Vec::new(), stopped: None }
+        Self { prompt, attachments: Vec::new(), items: Vec::new(), running, expanded: Vec::new(), media: Default::default(), stopped: None, started: Instant::now(), ended: None }
     }
 
     fn push_replayed_prompt(&mut self, content: &Value) {
@@ -248,11 +271,10 @@ struct SessionRow {
     updated: Option<String>,
 }
 
+/// Text picked out of the conversation for the next message to quote.
 struct Quote {
     turn: usize,
-    item: usize,
-    block: usize,
-    range: Range<usize>,
+    span: (select::Place, select::Place),
     text: String,
 }
 
@@ -289,6 +311,9 @@ struct Gx {
     session_id: Option<String>,
     /// A conversation from the last launch to reopen once the agent starts.
     restore_session: Option<String>,
+    /// The model and effort the conversation being opened was using, until
+    /// the agent is back on them.
+    wanted: Option<session::Choice>,
     /// That conversation is loading; if it can't, a fresh one starts instead.
     restoring: bool,
     /// A message being left out (start-up chatter), so its later chunks are too.
@@ -302,7 +327,7 @@ struct Gx {
     models: Vec<ModelOption>,
     model: Option<String>,
     model_menu: bool,
-    flash: Option<String>,
+    flash: Option<(String, Instant)>,
     modes: Vec<ModeOption>,
     mode: Option<String>,
     /// The agent lists modes the older way (session/set_mode), not as a config option.
@@ -338,6 +363,16 @@ struct Gx {
     zoom: f32,
     notify: bool,
     window_active: bool,
+    /// A turn ended (or the agent failed) since this conversation was last
+    /// on screen: the inbox lists it as finished until you look.
+    unread: bool,
+    /// How many conversations in the window want you, for the inbox button.
+    /// Set by the shell before each draw.
+    inbox_count: usize,
+    /// The inbox sidebar is open. Set by the shell before each draw.
+    inbox_shown: bool,
+    /// The inbox state last reported to the workspace (split chats only).
+    inbox_key: Option<inbox::Key>,
     /// Context window use from the agent: (tokens used, window size).
     context: Option<(u64, u64)>,
     palette: Option<panels::Palette>,
@@ -380,6 +415,8 @@ struct Gx {
     /// A chat pane from Split: only a conversation, inside its workspace's
     /// window. Its workspace (`host`) has the tools.
     chat_only: bool,
+    /// Whether a split-off chat's pane runs up under its host's top bar.
+    under_bar: bool,
     host: Option<gpui::WeakEntity<Gx>>,
     /// The chat area, split between this conversation (0) and `split_chats`.
     split_chats: Vec<(u64, gpui::Entity<Gx>)>,
@@ -395,9 +432,6 @@ struct Gx {
     run: run::Runner,
     /// The built-in MCP server that lets the agent use the browser.
     browser_mcp: Option<browser_mcp::Server>,
-    /// When a link click just opened the browser, so the same click doesn't
-    /// also quote the sentence around it.
-    link_clicked: Option<Instant>,
 
     sidebar: bool,
     all_history_folders: bool,
@@ -405,6 +439,10 @@ struct Gx {
     sessions_loading: bool,
 
     quote: Option<Quote>,
+    /// Media in the Markdown file being previewed, with that file's path.
+    doc_media: std::cell::RefCell<(String, media::Cache)>,
+    /// Text selected in the turn on screen.
+    selection: select::Selection,
     minimap_hovered: bool,
     /// Which turn's dash the pointer is on in the left rail.
     minimap_hover: Option<usize>,
@@ -474,6 +512,7 @@ impl Gx {
             pending: HashMap::new(),
             session_id: None,
             restore_session: saved.session_id.clone(),
+            wanted: None,
             restoring: false,
             muted_msg: None,
             title: saved.title.clone(),
@@ -510,6 +549,10 @@ impl Gx {
             zoom: load_state("zoom").and_then(|z| z.parse().ok()).unwrap_or(1.0),
             notify: load_state("notify").as_deref() != Some("off"),
             window_active: true,
+            unread: false,
+            inbox_count: 0,
+            inbox_shown: false,
+            inbox_key: None,
             context: None,
             palette: None,
             query: Editor::default(),
@@ -539,6 +582,7 @@ impl Gx {
             bench: workbench::Workbench::default(),
             docks: docks::Docks::load(),
             chat_only: false,
+            under_bar: true,
             host: None,
             split_chats: Vec::new(),
             chat_tree: shell::Node::Leaf(0),
@@ -550,12 +594,13 @@ impl Gx {
             remote: panels::RemotePicker::default(),
             run: run::Runner::default(),
             browser_mcp,
-            link_clicked: None,
             sidebar: false,
             all_history_folders: false,
             sessions: Vec::new(),
             sessions_loading: false,
             quote: None,
+            doc_media: Default::default(),
+            selection: select::Selection::default(),
             minimap_hovered: false,
             minimap_hover: None,
             minimap_card_hovered: false,
@@ -618,11 +663,14 @@ impl Gx {
         self.acp = None;
         self.pending.clear();
         self.sessions_loading = false;
+        self.context = None;
+        self.flash = None;
         if self.remote_host.is_none() && (!self.workspace.is_dir() || self.workspace == PathBuf::from("/")) {
             self.status = Status::NeedsFolder;
             return;
         }
         self.status = Status::Starting;
+        self.wanted = None;
         self.models.clear();
         self.model = None;
         self.modes.clear();
@@ -637,7 +685,6 @@ impl Gx {
         self.commands.clear();
         self.files = None;
         self.completion = None;
-        self.context = None;
         let agent = self.agent.clone();
         let connection = if let Some(host) = &self.remote_host {
             Acp::spawn_remote(host, &agent, &self.workspace)
@@ -676,12 +723,13 @@ impl Gx {
             return;
         }
         if self.busy() {
-            self.flash = Some(self.wait_message());
+            self.show_flash(self.wait_message());
             return;
         }
         save_state("agent", agent.id());
         self.agent = agent;
         self.turns.clear();
+        self.selection.clear();
         self.active = 0;
         self.title = None;
         self.session_id = None;
@@ -711,7 +759,7 @@ impl Gx {
             Some(args) => {
                 let command = if self.remote_host.is_some() { Some(self.agent.remote_command(args)) } else { self.agent.shell_command(args) };
                 let Some(command) = command else {
-                    self.flash = Some(format!("{} isn't installed", self.agent.label()));
+                    self.show_flash(format!("{} isn't installed", self.agent.label()));
                     return;
                 };
                 match self.spawn_command_tab(&command) {
@@ -719,7 +767,7 @@ impl Gx {
                         self.auth_tab = Some(tab);
                         self.status = Status::NeedsAuth(format!("Finish logging in to {} in the terminal below.", self.agent.label()));
                     }
-                    Err(e) => self.flash = Some(format!("Couldn't open a terminal: {e}")),
+                    Err(e) => self.show_flash(format!("Couldn't open a terminal: {e}")),
                 }
             }
             None => {
@@ -747,6 +795,11 @@ impl Gx {
 
     fn wait_message(&self) -> String {
         format!("Wait for {} to finish first", self.agent.label())
+    }
+
+    fn show_flash(&mut self, text: impl Into<String>) {
+        self.flash = Some((text.into(), Instant::now() + FLASH_FOR));
+        wake::poke();
     }
 
     fn request(&mut self, method: &str, params: Value, kind: Pending) {
@@ -800,6 +853,7 @@ impl Gx {
         self.reset_workbench();
         save_workspace(&self.workspace);
         self.turns.clear();
+        self.selection.clear();
         self.active = 0;
         self.title = None;
         self.session_id = None;
@@ -887,6 +941,11 @@ impl Gx {
     }
 
     fn new_session(&mut self) {
+        self.session_id = None;
+        self.context = None;
+        self.flash = None;
+        self.replaying = false;
+        self.pending.retain(|_, kind| !matches!(kind, Pending::NewSession | Pending::Load));
         self.reset_browser_session();
         for (_, tx) in self.desktop_asks.drain() {
             let _ = tx.send(Err("The conversation has changed".into()));
@@ -901,10 +960,12 @@ impl Gx {
 
     fn start_new_conversation(&mut self) {
         self.turns.clear();
+        self.selection.clear();
         self.active = 0;
         self.title = None;
         self.quote = None;
         self.sidebar = false;
+        self.wanted = None;
         self.new_session();
     }
 
@@ -927,11 +988,11 @@ impl Gx {
 
     fn load_session(&mut self, id: String, cwd: String) {
         if self.turns.last().is_some_and(|t| t.running) {
-            self.flash = Some(self.wait_message());
+            self.show_flash(self.wait_message());
             return;
         }
         if !self.can_load_sessions {
-            self.flash = Some(format!("{} can't reopen past conversations", self.agent.label()));
+            self.show_flash(format!("{} can't reopen past conversations", self.agent.label()));
             return;
         }
         let workspace_changed = !cwd.is_empty() && self.remote_host.is_none() && self.workspace != std::path::Path::new(&cwd);
@@ -939,12 +1000,17 @@ impl Gx {
             return;
         }
         self.turns.clear();
+        self.selection.clear();
         self.active = 0;
         self.quote = None;
         self.replaying = true;
         self.reset_browser_session();
         self.last_user_msg = None;
+        self.context = None;
+        self.flash = None;
+        self.pending.retain(|_, kind| !matches!(kind, Pending::NewSession | Pending::Load));
         self.session_id = Some(id.clone());
+        self.wanted = session::Choice::load(&id, self.agent.id());
         if workspace_changed {
             self.workspace = PathBuf::from(&cwd);
             self.reset_workbench();
@@ -966,7 +1032,7 @@ impl Gx {
             return;
         }
         if self.busy() {
-            self.flash = Some(self.wait_message());
+            self.show_flash(self.wait_message());
             return;
         }
         if !matches!(self.status, Status::Ready) || self.session_id.is_none() {
@@ -974,11 +1040,11 @@ impl Gx {
         }
         let (text, extra) = self.expand_mentions(&text);
         let prompt = match self.quote.take() {
-            Some(q) => format!("About this part of your last reply: \"{}\"\n\n{}", q.text, text),
+            Some(q) => quoted_prompt(&q.text, q.turn + 1 == self.turns.len() && q.span.0.key.0 > 0, &text),
             None => text.clone(),
         };
         if !self.can_read_images && self.attachments.iter().any(|a| matches!(a, Attachment::Image { .. })) {
-            self.flash = Some(format!("{} can't read images", self.agent.label()));
+            self.show_flash(format!("{} can't read images", self.agent.label()));
             return;
         }
         self.editor.clear();
@@ -999,7 +1065,7 @@ impl Gx {
     /// so the agent still sees the earlier attempt.
     fn retry(&mut self, t: usize) {
         if self.busy() {
-            self.flash = Some(self.wait_message());
+            self.show_flash(self.wait_message());
             return;
         }
         let Some(text) = self.turns.get(t).filter(|t| !t.prompt.is_empty() || !t.attachments.is_empty()).map(|t| t.prompt.clone()) else {
@@ -1018,6 +1084,7 @@ impl Gx {
         self.editor.set_text(&text);
         self.editor.select_all();
         self.quote = None;
+        self.selection.clear();
         self.active = self.turns.len().saturating_sub(1);
         self.follow = true;
         self.scroll.scroll_to_bottom();
@@ -1041,7 +1108,9 @@ impl Gx {
         turn.attachments = attachments;
         self.turns.push(turn);
         self.active = self.turns.len() - 1;
+        self.selection.clear();
         self.follow = true;
+        self.remember_choice();
         self.request("session/prompt", json!({"sessionId": session, "prompt": blocks}), Pending::Prompt);
     }
 
@@ -1069,42 +1138,81 @@ impl Gx {
     fn set_model(&mut self, value: String) {
         self.model_menu = false;
         if self.busy() {
-            self.flash = Some(self.wait_message());
+            self.show_flash(self.wait_message());
             return;
         }
         let Some(session) = self.session_id.clone() else { return };
+        self.wanted = None;
+        let before = self.choice_before();
         self.model = Some(value.clone());
-        if self.legacy_models {
-            self.request("session/set_model", json!({"sessionId": session, "modelId": value}), Pending::SetModel);
-        } else {
-            self.request(
-                "session/set_config_option",
-                json!({"sessionId": session, "configId": "model", "value": value}),
-                Pending::SetModel,
-            );
-        }
+        self.request_model(&session, &value, before);
     }
 
     fn set_effort(&mut self, value: String) {
         self.model_menu = false;
         if self.busy() {
-            self.flash = Some(self.wait_message());
+            self.show_flash(self.wait_message());
             return;
         }
+        let before = self.choice_before();
         let (Some(session), Some(effort)) = (self.session_id.clone(), self.effort.as_mut()) else { return };
+        self.wanted = None;
         effort.current = Some(value.clone());
         let id = effort.id.clone();
-        self.request(
-            "session/set_config_option",
-            json!({"sessionId": session, "configId": id, "value": value}),
-            Pending::SetModel,
-        );
+        self.request("session/set_config_option", json!({"sessionId": session, "configId": id, "value": value}), before);
+    }
+
+    fn choice_before(&self) -> Pending {
+        Pending::SetModel { model: self.model.clone(), effort: self.effort.as_ref().and_then(|e| e.current.clone()) }
+    }
+
+    fn request_model(&mut self, session: &str, value: &str, kind: Pending) {
+        if self.legacy_models {
+            self.request("session/set_model", json!({"sessionId": session, "modelId": value}), kind);
+        } else {
+            self.request("session/set_config_option", json!({"sessionId": session, "configId": "model", "value": value}), kind);
+        }
+    }
+
+    /// Note which model and effort this conversation uses, for when it's reopened.
+    fn remember_choice(&self) {
+        let Some(session) = &self.session_id else { return };
+        let effort = self.effort.as_ref().and_then(|e| e.current.clone());
+        if self.model.is_some() || effort.is_some() {
+            session::Choice { agent: self.agent.id().to_string(), model: self.model.clone(), effort }.save(session);
+        }
+    }
+
+    /// A conversation just opened: put it back on the model and effort it was
+    /// using, one change at a time, then it's ready. Until then nothing can
+    /// be sent, so a prompt never goes to the wrong model.
+    fn restore_choice(&mut self) {
+        let step = self.wanted.as_mut().and_then(|wanted| {
+            let models: Vec<&str> = self.models.iter().map(|m| m.value.as_str()).collect();
+            let efforts: Vec<&str> = self.effort.iter().flat_map(|e| &e.options).map(|(v, _)| v.as_str()).collect();
+            let effort = self.effort.as_ref().and_then(|e| e.current.as_deref());
+            wanted.next_step(self.model.as_deref(), &models, effort, &efforts)
+        });
+        let (Some(session), Some(step)) = (self.session_id.clone(), step) else {
+            self.wanted = None;
+            self.status = Status::Ready;
+            return;
+        };
+        self.status = Status::Starting;
+        let kind = Pending::RestoreChoice { session: session.clone(), step: step.clone() };
+        match step {
+            session::Step::Model(value) => self.request_model(&session, &value, kind),
+            session::Step::Effort(value) => {
+                let id = self.effort.as_ref().map(|e| e.id.clone()).unwrap_or_default();
+                self.request("session/set_config_option", json!({"sessionId": session, "configId": id, "value": value}), kind);
+            }
+        }
     }
 
     fn set_mode(&mut self, value: String) {
         self.mode_menu = false;
         if self.busy() {
-            self.flash = Some(self.wait_message());
+            self.show_flash(self.wait_message());
             return;
         }
         let Some(session) = self.session_id.clone() else { return };
@@ -1184,7 +1292,9 @@ impl Gx {
                     }
                     if let Some(t) = self.turns.last_mut() {
                         t.running = false;
+                        t.ended = Some(Instant::now());
                     }
+                    self.unread = true;
                 }
             }
         }
@@ -1210,6 +1320,15 @@ impl Gx {
         if let Some((title, body)) = self.pending_notice.take() {
             if self.notify && (!self.window_active || !self.shown) {
                 panels::post_notification(&title, &body);
+            }
+        }
+        // A split chat isn't watched by the shell; tell its workspace when
+        // its inbox state moves so the inbox and its badge keep up.
+        if self.chat_only {
+            let key = inbox::key(&self.agent_state());
+            if self.inbox_key != Some(key) {
+                self.inbox_key = Some(key);
+                self.on_host(cx, |_, _| {});
             }
         }
         if let Some(calls) = self.browser_mcp.as_ref().map(browser_mcp::Server::take_calls).filter(|c| !c.is_empty()) {
@@ -1280,6 +1399,15 @@ impl Gx {
                 next = next.min(left);
             }
         }
+        if let Some((_, expires)) = &self.flash {
+            let left = expires.saturating_duration_since(now);
+            if left.is_zero() {
+                self.flash = None;
+                redraw = true;
+            } else {
+                next = next.min(left);
+            }
+        }
         if let Some(due) = self.code_search.due {
             next = next.min(due.saturating_duration_since(now));
         }
@@ -1306,7 +1434,19 @@ impl Gx {
             (Some(method), Some(id)) => self.handle_request(&method, id, &v["params"]),
             (Some(method), None) => {
                 if method == "session/update" {
-                    self.handle_update(&v["params"]["update"]);
+                    let update = &v["params"]["update"];
+                    let session = v["params"]["sessionId"].as_str();
+                    if update["sessionUpdate"] == "usage_update"
+                        && (session.is_none() || session != self.session_id.as_deref())
+                    {
+                        return;
+                    }
+                    // A subagent's settings aren't this conversation's.
+                    let other = session.zip(self.session_id.as_deref()).is_some_and(|(a, b)| a != b);
+                    if other && update.get("configOptions").is_some() {
+                        return;
+                    }
+                    self.handle_update(update);
                 }
             }
             (None, Some(id)) => self.handle_response(id.as_u64().unwrap_or(0), &v),
@@ -1333,7 +1473,10 @@ impl Gx {
                     let mcp = &result["agentCapabilities"]["mcpCapabilities"];
                     self.mcp_http = mcp["http"].as_bool().unwrap_or(false);
                     self.mcp_sse = mcp["sse"].as_bool().unwrap_or(false);
-                    match self.restore_session.take().filter(|_| self.can_load_sessions) {
+                    let restore = self.restore_session.take();
+                    // Kept even if it can't reopen: the fresh one uses the same model.
+                    self.wanted = restore.as_deref().and_then(|id| session::Choice::load(id, self.agent.id()));
+                    match restore.filter(|_| self.can_load_sessions) {
                         Some(id) => {
                             self.restoring = true;
                             let cwd = self.workspace.to_string_lossy().into_owned();
@@ -1349,7 +1492,7 @@ impl Gx {
                 None => {
                     self.session_id = result["sessionId"].as_str().map(str::to_string);
                     self.read_config(result);
-                    self.status = Status::Ready;
+                    self.restore_choice();
                     // Test hooks: GX_PROMPT sends a prompt at startup,
                     // GX_SHOW=models|sidebar|settings opens a panel.
                     // GX_ATTACH=path attaches a file first, as a paste would.
@@ -1379,7 +1522,7 @@ impl Gx {
             Pending::List { mut cursors } => {
                 self.sessions_loading = false;
                 if let Some(e) = error {
-                    self.flash = Some(format!("Couldn't load conversation history: {e}"));
+                    self.show_flash(format!("Couldn't load conversation history: {e}"));
                     return;
                 }
                 if cursors.is_empty() {
@@ -1427,20 +1570,27 @@ impl Gx {
                         self.session_id = None;
                         self.title = None;
                         self.turns.clear();
+                        self.selection.clear();
                         self.new_session();
                     }
-                    Some(e) => self.flash = Some(e),
+                    Some(e) => {
+                        self.wanted = None;
+                        self.show_flash(e);
+                    }
                     None => {
                         self.read_config(result);
-                        self.status = Status::Ready;
+                        self.restore_choice();
                     }
                 }
             }
             Pending::Prompt => {
+                self.unread = true;
                 if let Some(t) = self.turns.last_mut() {
                     t.running = false;
+                    t.ended = Some(Instant::now());
                     if let Some(e) = error {
                         t.items.push(Item::Notice(e.clone()));
+                        self.show_flash(e.clone());
                         if needs_auth {
                             self.status = Status::NeedsAuth(e);
                         }
@@ -1463,7 +1613,7 @@ impl Gx {
             }
             Pending::Delete => {
                 if let Some(e) = error {
-                    self.flash = Some(format!("Couldn't delete: {e}"));
+                    self.show_flash(format!("Couldn't delete: {e}"));
                 }
                 self.cancel_session_refresh();
                 self.refresh_sessions();
@@ -1475,8 +1625,44 @@ impl Gx {
                     self.new_session();
                 }
             },
-            Pending::SetModel | Pending::SetMode => match error {
-                Some(e) => self.flash = Some(e),
+            Pending::SetModel { model, effort } => match error {
+                Some(e) => {
+                    self.model = model;
+                    if let Some(select) = self.effort.as_mut() {
+                        select.current = effort;
+                    }
+                    self.show_flash(e);
+                }
+                None => {
+                    self.read_config(result);
+                    self.remember_choice();
+                }
+            },
+            Pending::RestoreChoice { session, step } => {
+                if self.session_id.as_ref() != Some(&session) {
+                    return;
+                }
+                match error {
+                    Some(e) => {
+                        self.wanted = None;
+                        self.show_flash(format!("Couldn't go back to this conversation's model: {e}"));
+                    }
+                    None => {
+                        match step {
+                            session::Step::Model(value) => self.model = Some(value),
+                            session::Step::Effort(value) => {
+                                if let Some(select) = self.effort.as_mut() {
+                                    select.current = Some(value);
+                                }
+                            }
+                        }
+                        self.read_config(result);
+                    }
+                }
+                self.restore_choice();
+            }
+            Pending::SetMode => match error {
+                Some(e) => self.show_flash(e),
                 None => self.read_config(result),
             },
         }
@@ -1600,7 +1786,14 @@ impl Gx {
                 self.muted_msg = msg_id.clone();
             }
             "agent_message_chunk" if self.agent.is_notice(text) => {
-                self.current_turn().items.push(Item::Hint(clip(text, 220)));
+                if !replaying {
+                    self.show_flash(clip(text, 220));
+                }
+            }
+            "agent_message_chunk" if u["content"]["type"].as_str().is_some_and(|t| t != "text") => {
+                if let Some(media) = media::Media::from_content(&u["content"]) {
+                    self.current_turn().items.push(Item::Media(media));
+                }
             }
             "agent_message_chunk" => {
                 let turn = self.current_turn();
@@ -1642,6 +1835,7 @@ impl Gx {
                             title: String::new(),
                             status: "pending".into(),
                             details: Vec::new(),
+                            media: Vec::new(),
                         }));
                         match turn.items.last_mut() {
                             Some(Item::Tool(t)) => t,
@@ -1677,6 +1871,7 @@ impl Gx {
                     }
                 }
                 let mut texts = Vec::new();
+                let mut found = Vec::new();
                 for c in u["content"].as_array().into_iter().flatten() {
                     match c["type"].as_str() {
                         Some("diff") => diffs.push((
@@ -1688,9 +1883,14 @@ impl Gx {
                             if let Some(t) = c["content"]["text"].as_str() {
                                 texts.push(t.to_string());
                             }
+                            found.extend(media::Media::from_content(&c["content"]));
                         }
                         _ => {}
                     }
+                }
+                // Each update has all of the tool's content so far.
+                if !found.is_empty() {
+                    tool.media = found;
                 }
                 if !texts.is_empty() {
                     let joined = texts.join("\n");
@@ -1807,6 +2007,7 @@ impl Gx {
     fn edited(&mut self) {
         if let Some(p) = self.palette.as_mut() {
             p.selected = 0;
+            p.scroll.set_offset(gpui::point(px(0.), px(0.)));
             if matches!(p.mode, panels::PaletteMode::CodeSearch) {
                 self.queue_code_search();
             } else if matches!(p.mode, panels::PaletteMode::FileName(_)) {
@@ -1924,7 +2125,7 @@ impl Gx {
                         let text = format!("Instructions from {} (files it mentions are relative to that folder):\n\n{body}", choice.insert);
                         self.insert_mention(range, &name, &name, Kind::Skill, name.trim_start_matches('/').to_string(), Some(text));
                     }
-                    Err(e) => self.flash = Some(format!("Couldn't read that skill: {e}")),
+                    Err(e) => self.show_flash(format!("Couldn't read that skill: {e}")),
                 }
             }
             // gx's own commands run now and leave the text as it was.
@@ -1948,7 +2149,7 @@ impl Gx {
                     .and_then(|p| std::fs::read_to_string(p).ok())
                     .or_else(|| compose::claude_transcript(&chat.id));
                 if text.is_none() {
-                    self.flash = Some("gx hasn't seen this chat's messages yet. Open it from history once to make them available.".into());
+                    self.show_flash("gx hasn't seen this chat's messages yet. Open it from history once to make them available.");
                 }
                 let name = format!("@{}", chat.title.chars().take(40).collect::<String>().trim().replace(' ', "\u{a0}"));
                 self.insert_mention(range, &name, &name, Kind::Chat, chat.title.clone(), text);
@@ -1965,7 +2166,7 @@ impl Gx {
         match name {
             "new" => {
                 if self.busy() {
-                    self.flash = Some(self.wait_message());
+                    self.show_flash(self.wait_message());
                 } else {
                     self.start_new_conversation();
                 }
@@ -2188,7 +2389,7 @@ impl Gx {
             match Attachment::from_path(p) {
                 // Dropped or pasted files join the text as chips; images stay as thumbnails.
                 Some(Attachment::File { .. }) if self.remote_host.is_some() => {
-                    self.flash = Some("Use a path on the remote host in your prompt.".into());
+                    self.show_flash("Use a path on the remote host in your prompt.");
                 }
                 Some(Attachment::File { path }) => {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -2210,8 +2411,33 @@ impl Gx {
 
     /// Attachments only show in the box under the latest turn.
     fn focus_last_turn(&mut self) {
-        self.active = self.turns.len().saturating_sub(1);
+        let last = self.turns.len().saturating_sub(1);
+        if self.active != last {
+            self.selection.clear();
+        }
+        self.active = last;
         self.follow = true;
+    }
+
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selection.text() {
+            self.copy_text("selection".into(), text, cx);
+        }
+    }
+
+    /// Quote the selected text in the next message.
+    fn quote_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(span), Some(text)) = (self.selection.span(), self.selection.text()) else { return };
+        self.quote = Some(Quote { turn: self.active, span, text: text.trim().to_string() });
+        self.selection.clear();
+        window.focus(&self.focus);
+        // The box is under the latest turn; there, stay where you were reading.
+        if self.active + 1 != self.turns.len() {
+            self.focus_last_turn();
+            self.scroll.scroll_to_bottom();
+        }
+        self.touch_caret();
+        cx.notify();
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
@@ -2249,6 +2475,8 @@ impl Gx {
             self.model_menu = false;
             self.mode_menu = false;
             self.sidebar = false;
+        } else if self.selection.span().is_some() {
+            self.selection.clear();
         } else if self.quote.is_some() {
             self.quote = None;
         } else if self.turns.last().is_some_and(|t| t.running) {
@@ -2300,6 +2528,7 @@ impl Gx {
         window.focus(&self.focus);
         self.browser.editing_address = false;
         self.bench.blur();
+        self.selection.clear();
         let ix = self.editor.index_for_mouse(ev.position);
         match ev.click_count {
             2 => self.editor.select_word_at(ix),
@@ -2353,11 +2582,20 @@ impl Gx {
             let ix = self.editor.index_for_mouse(ev.position);
             self.editor.select_to(ix);
             cx.notify();
+            return;
+        }
+        if self.selection.dragging && ev.dragging() {
+            self.drag_selection(ev.position);
+            cx.notify();
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.editor.selecting = false;
+        if std::mem::take(&mut self.selection.dragging) {
+            // The selection's buttons appear once the drag ends.
+            cx.notify();
+        }
         self.bench.file.code.selecting = false;
         if self.picker.drag.take().is_some() {
             self.save_custom_theme();
@@ -2584,6 +2822,7 @@ impl Gx {
             cx.notify();
         }))
         .on_action(cx.listener(|_, _: &ToggleSwitcher, _, cx| cx.emit(shell::ShellEvent::ToggleSwitcher)))
+        .on_action(cx.listener(|_, _: &ToggleInbox, _, cx| cx.emit(shell::ShellEvent::ToggleInbox)))
         .on_action(cx.listener(|_, _: &NextWorkspace, _, cx| cx.emit(shell::ShellEvent::CycleWorkspace { back: false })))
         .on_action(cx.listener(|_, _: &PreviousWorkspace, _, cx| cx.emit(shell::ShellEvent::CycleWorkspace { back: true })))
         .on_action(cx.listener(|_, _: &SplitRight, _, cx| cx.emit(shell::ShellEvent::Split(shell::Axis::Row))))
@@ -2652,7 +2891,7 @@ impl Gx {
         }))
         .on_action(cx.listener(|this, _: &NewConversation, _, cx| {
             if this.busy() {
-                this.flash = Some(this.wait_message());
+                this.show_flash(this.wait_message());
             } else {
                 this.start_new_conversation();
             }
@@ -2671,6 +2910,8 @@ impl Gx {
             }
             if let Some(text) = this.ed().selected_text() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+            } else if this.palette.is_none() && !this.side_input() {
+                this.copy_selection(cx);
             }
         }))
         .on_action(cx.listener(|this, _: &Cut, _, cx| {
@@ -2714,11 +2955,12 @@ impl Gx {
         .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.set_zoom(theme::step_zoom(true), cx)))
         .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.set_zoom(theme::step_zoom(false), cx)))
         .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.set_zoom(1.0, cx)))
-        .on_action(cx.listener(|this, _: &TogglePalette, _, cx| {
+        .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
             if this.palette.is_some() {
                 this.palette = None;
             } else {
-                this.open_palette(panels::PaletteMode::Search, "");
+                window.focus(&this.focus);
+                this.open_search_palette(cx);
             }
             cx.notify();
         }))
@@ -2797,7 +3039,10 @@ impl Gx {
                     .font_weight(FontWeight::SEMIBOLD)
                     .line_height(relative(1.4))
                     .text_color(rgb(INK))
-                    .child(turn.prompt.clone()),
+                    .children((!turn.prompt.is_empty()).then(|| {
+                        let text = turn.prompt.as_str();
+                        self.selectable((0, 0, 0), "\n\n", text, self.marked(t, (0, 0, 0), text, text, Vec::new()))
+                    })),
                 (!turn.prompt.is_empty() || !turn.attachments.is_empty()).then_some(edit),
             )),
         );
@@ -2815,6 +3060,18 @@ impl Gx {
                     }
                     let is_tail = i == turn.items.len();
                     col = col.child(self.render_steps(t, start..i, turn.running && is_tail, cx));
+                    // What a tool made is part of the reply, unless the reply shows it itself.
+                    for (n, item) in turn.items[start..i].iter().enumerate() {
+                        let Item::Tool(tool) = item else { continue };
+                        for (m, media) in tool.media.iter().enumerate().filter(|_| tool.makes_media()) {
+                            let in_reply = turn.items.iter().any(|i| matches!(i, Item::Text { text, .. } if media.shown_in(text)));
+                            if !in_reply {
+                                let id = format!("made-{t}-{}-{m}", start + n);
+                                let el = self.render_media(id, media, &self.workspace, theme::content_w(), cx);
+                                col = col.child(row(div().flex().child(el), None));
+                            }
+                        }
+                    }
                     continue;
                 }
                 Item::Text { text, shown, .. } => {
@@ -2823,10 +3080,13 @@ impl Gx {
                         col = col.child(el);
                     }
                 }
+                Item::Media(media) => {
+                    let el = self.render_media(format!("media-{t}-{i}"), media, &self.workspace, theme::content_w(), cx);
+                    col = col.child(row(div().flex().child(el), None));
+                }
                 Item::Diff { path, old, new, .. } => {
                     let open = turn.is_expanded(DIFF_FOLD + i);
-                    let el = render_diff(&self.workspace, path, old, new, open);
-                    let (el, total) = el;
+                    let (el, total) = self.render_diff(t, i + 1, path, old, new, open);
                     let mut block = div().flex().flex_col().child(el);
                     if total > FOLD_AT {
                         block = block.child(self.fold_toggle(t, DIFF_FOLD + i, total - FOLD_PREVIEW, open, cx));
@@ -2836,15 +3096,7 @@ impl Gx {
                 Item::Ask { title, options, chosen, .. } => {
                     col = col.child(self.render_ask(t, i, title, options, chosen.as_deref(), cx))
                 }
-                Item::Notice(text) => {
-                    col = col.child(row(div().text_size(px(13.)).text_color(rgb(DANGER)).child(text.clone()), None))
-                }
-                Item::Hint(text) => {
-                    col = col.child(row(
-                        div().text_size(px(11.5)).line_height(relative(1.5)).text_color(rgb(0xb0b0b5)).child(text.clone()),
-                        None,
-                    ))
-                }
+                Item::Notice(_) => {}
                 Item::Plan(entries) => col = col.child(render_plan(entries)),
             }
             i += 1;
@@ -2896,16 +3148,41 @@ impl Gx {
             let tail = streaming && b + 1 == count;
             match block {
                 md::MdBlock::Code { text, lang } => {
-                    out.push(row(self.render_code(format!("code-{t}-{item}-{b}"), &text, &lang, (t, CODE_FOLD + item * 1000 + b), cx), None))
+                    out.push(row(self.render_code(format!("code-{t}-{item}-{b}"), (item + 1, b), &text, &lang, (t, CODE_FOLD + item * 1000 + b), cx), None))
                 }
                 md::MdBlock::Para { text, spans, kind, links } => {
-                    out.push(self.render_para(t, item, b, text, spans, links, kind, tail, streaming, cx))
+                    // Media that's only linked to is shown under the paragraph:
+                    // video and audio, and an image linked on a line of its own.
+                    let linked: Vec<_> = links
+                        .iter()
+                        .filter(|(range, target)| match media::kind(target) {
+                            Some(media::Kind::Image) => {
+                                let before = text[..range.start].rsplit('\n').next().unwrap_or_default();
+                                let after = text[range.end..].split('\n').next().unwrap_or_default();
+                                !streaming && before.trim_matches([' ', '•']).is_empty() && after.trim().is_empty()
+                            }
+                            Some(_) => !streaming,
+                            None => false,
+                        })
+                        .map(|(range, target)| (text[range.clone()].to_string(), target.clone()))
+                        .collect();
+                    out.push(self.render_para(t, item, b, text, spans, links, kind, tail, cx));
+                    for (n, (alt, target)) in linked.into_iter().enumerate() {
+                        out.push(self.render_text_media(t, item, (b, n + 1), &alt, &target, cx));
+                    }
                 }
-                md::MdBlock::Table { rows, header } => out.push(row(render_table(rows, header), None)),
+                md::MdBlock::Media { alt, src } => out.push(self.render_text_media(t, item, (b, 0), &alt, &src, cx)),
+                md::MdBlock::Table { rows, header } => out.push(row(self.render_table(t, (item + 1, b), rows, header), None)),
                 md::MdBlock::Rule => out.push(row(div().my_1().h(px(1.)).bg(rgb(0xebebed)), None)),
             }
         }
         out
+    }
+
+    fn render_text_media(&self, t: usize, item: usize, at: (usize, usize), alt: &str, target: &str, cx: &mut Context<Self>) -> AnyElement {
+        let media = media::Media::cached(&self.turns[t].media, item, alt, target);
+        let id = format!("media-{t}-{item}-{}-{}", at.0, at.1);
+        row(div().flex().child(self.render_media(id, &media, &self.workspace, theme::content_w(), cx)), None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2919,18 +3196,9 @@ impl Gx {
         links: md::Links,
         kind: md::ParaKind,
         tail: bool,
-        streaming: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut highlights = span_styles(&spans);
-
-        let quoted = self
-            .quote
-            .as_ref()
-            .filter(|q| q.turn == t && q.item == item && q.block == b && q.range.end <= text.len());
-        if let Some(q) = quoted {
-            highlights.push((q.range.clone(), HighlightStyle { background_color: Some(rgb(LIME).into()), ..Default::default() }));
-        }
         if tail {
             let len = text.len();
             let mid = floor_boundary(&text, len.saturating_sub(FADE));
@@ -2938,52 +3206,23 @@ impl Gx {
             highlights.push((mid..near, color(0xa0a0a4)));
             highlights.push((near..len, color(0xd4d4d8)));
         }
-        let highlights = normalize(highlights);
-
-        let ranges = if streaming { Vec::new() } else { md::sentences(&text) };
-        // Links come first: a click on one opens it and skips the quote.
-        let n_links = links.len();
-        let click_ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).chain(ranges.iter().cloned()).collect();
-        let source = text.clone();
+        let key = (item + 1, b, 0);
+        let styled = self.marked(t, key, &text, &text, highlights);
+        let layout = styled.layout().clone();
+        let (ranges, targets): (Vec<_>, Vec<_>) = links.into_iter().unzip();
         let view = cx.entity().downgrade();
-        let paragraph = InteractiveText::new(
-            ElementId::Name(format!("p-{t}-{item}-{b}").into()),
-            StyledText::new(SharedString::from(text)).with_highlights(highlights),
-        )
-        .on_click(click_ranges, move |ix, window, cx| {
-            if ix < n_links {
-                let url = links[ix].1.clone();
-                let external = window.modifiers().secondary();
-                view.update(cx, |this, cx| {
-                    this.link_clicked = Some(Instant::now());
-                    if external || !url.starts_with("http") {
-                        cx.open_url(&url);
-                    } else {
-                        this.open_browser(Some(&url));
-                    }
-                    cx.notify();
-                })
-                .ok();
-                return;
-            }
-            let ix = ix - n_links;
-            let just_opened = view
-                .upgrade()
-                .is_some_and(|v| v.read(cx).link_clicked.is_some_and(|at| at.elapsed() < Duration::from_millis(300)));
-            if just_opened {
-                return;
-            }
-            let range = ranges[ix].clone();
-            let sentence = source[range.clone()].to_string();
+        let paragraph = InteractiveText::new(ElementId::Name(format!("p-{t}-{item}-{b}").into()), styled).on_click(ranges, move |ix, window, cx| {
+            let external = window.modifiers().secondary();
             view.update(cx, |this, cx| {
-                let same = this.quote.as_ref().is_some_and(|q| q.turn == t && q.item == item && q.block == b && q.range == range);
-                this.quote = if same { None } else { Some(Quote { turn: t, item, block: b, range, text: sentence }) };
-                cx.notify();
+                // The end of a drag over the link, not a click on it.
+                if this.selection.span().is_none() {
+                    this.open_link(&targets[ix], external, cx);
+                }
             })
             .ok();
         });
+        let paragraph = self.selection.block(key, "\n\n", text, layout, paragraph);
 
-        let margin = quoted.map(|_| self.render_quote_note(cx));
         let heading = kind == md::ParaKind::Heading;
         let size = if heading { 16. } else { 15. };
         let mut el = div().text_size(px(size)).line_height(relative(1.65)).text_color(rgb(BODY)).child(paragraph);
@@ -2992,7 +3231,65 @@ impl Gx {
             md::ParaKind::Quote => el = el.pl_3().border_l_2().border_color(rgb(0xe3e3e6)).text_color(rgb(0x6b6b70)),
             md::ParaKind::Body => {}
         }
-        row(el, margin)
+        row(el, None)
+    }
+
+    /// Web pages open in gx's browser, or outside it with `external`.
+    fn open_link(&mut self, url: &str, external: bool, cx: &mut Context<Self>) {
+        if external || !url.starts_with("http") {
+            cx.open_url(url);
+        } else {
+            self.show_in_browser(url, cx);
+        }
+        cx.notify();
+    }
+
+    /// Open `url` in the browser panel; a split-off chat uses its workspace's.
+    fn show_in_browser(&mut self, url: &str, cx: &mut Context<Self>) {
+        if !self.on_host(cx, |host, _| host.open_browser(Some(url))) {
+            self.open_browser(Some(url));
+        }
+    }
+
+    /// `shown` with `highlights`, plus whatever is selected or quoted of its
+    /// `text` (an empty line of code is shown as a space).
+    fn marked(&self, t: usize, key: select::Key, text: &str, shown: &str, mut highlights: Vec<(Range<usize>, HighlightStyle)>) -> StyledText {
+        let background = |c: gpui::Hsla| HighlightStyle { background_color: Some(c), ..Default::default() };
+        if let Some(range) = self.quote.as_ref().filter(|q| q.turn == t).and_then(|q| select::covered(key, text, q.span)) {
+            highlights.push((range, background(rgb(LIME).into())));
+        }
+        if let Some(range) = self.selection.span().and_then(|span| select::covered(key, text, span)) {
+            highlights.push((range, background(rgba(0x4a6cf733).into())));
+        }
+        StyledText::new(SharedString::from(shown.to_string())).with_highlights(normalize(highlights))
+    }
+
+    /// Quote and Copy, beside the selected text.
+    fn render_selection_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.selection.span().filter(|_| !self.selection.dragging)?;
+        let item = |id: &'static str, label: &'static str| {
+            div().id(id).px_2p5().py_1().rounded_md().hover(|s| s.bg(rgb(HOVER_BG))).cursor_pointer().child(label)
+        };
+        let copied = self.was_copied("selection");
+        let bar = div()
+            .flex()
+            .gap_0p5()
+            .p_0p5()
+            .rounded_lg()
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(rgba(0x00000014))
+            .shadow_md()
+            .font_family(".SystemUIFont")
+            .text_size(px(12.5))
+            .text_color(rgb(INK))
+            .whitespace_nowrap()
+            .occlude()
+            // Pressing a button keeps the selection.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(item("quote-selection", "Quote").on_click(cx.listener(|this, _, window, cx| this.quote_selection(window, cx))))
+            .child(item("copy-selection", if copied { "Copied" } else { "Copy" }).on_click(cx.listener(|this, _, _, cx| this.copy_selection(cx))));
+        self.selection.floating(bar, 124.)
     }
 
     /// A small text button that copies `text` and says so for a moment.
@@ -3008,15 +3305,17 @@ impl Gx {
             .on_click(cx.listener(move |this, _, _, cx| this.copy_text(key.clone(), text.clone(), cx)))
     }
 
-    fn render_code(&self, key: String, text: &str, lang: &str, fold: (usize, usize), cx: &mut Context<Self>) -> AnyElement {
+    fn render_code(&self, key: String, at: (usize, usize), text: &str, lang: &str, fold: (usize, usize), cx: &mut Context<Self>) -> AnyElement {
         let mut lines = div().flex().flex_col().py_2().px_3();
         let total = text.lines().count();
         let (t, fold_key) = fold;
         let open = self.turns[t].is_expanded(fold_key);
         let shown_lines = if total > FOLD_AT && !open { FOLD_PREVIEW } else { total };
-        for line in text.lines().take(shown_lines) {
-            let shown = if line.is_empty() { " ".to_string() } else { line.to_string() };
-            let hl: Vec<_> = md::highlight(&shown, lang).into_iter().map(|(r, t)| (r, token_style(t))).collect();
+        for (n, line) in text.lines().take(shown_lines).enumerate() {
+            let shown = if line.is_empty() { " " } else { line };
+            let hl: Vec<_> = md::highlight(shown, lang).into_iter().map(|(r, t)| (r, token_style(t))).collect();
+            let place = (at.0, at.1, n);
+            let sep = if n == 0 { "\n\n" } else { "\n" };
             lines = lines.child(
                 div()
                     .font_family(crate::platform::MONO_FONT)
@@ -3024,7 +3323,7 @@ impl Gx {
                     .line_height(relative(1.7))
                     .text_color(rgb(BODY))
                     .whitespace_nowrap()
-                    .child(StyledText::new(SharedString::from(shown)).with_highlights(hl)),
+                    .child(self.selectable(place, sep, line, self.marked(t, place, line, shown, hl))),
             );
         }
         let group: SharedString = format!("g-{key}").into();
@@ -3050,6 +3349,94 @@ impl Gx {
             .child(bar)
             .when(total > FOLD_AT, |d| d.child(self.fold_toggle(t, fold_key, total - FOLD_PREVIEW, open, cx)))
             .into_any_element()
+    }
+
+    fn render_table(&self, t: usize, at: (usize, usize), rows: Vec<Vec<(String, md::Spans)>>, header: bool) -> AnyElement {
+        let cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        let mut table = div().flex().flex_col().text_size(px(13.5)).line_height(relative(1.5)).text_color(rgb(BODY));
+        for (r, cells) in rows.into_iter().enumerate() {
+            let is_head = header && r == 0;
+            let mut line = div().flex().gap_4().py_1p5().border_b_1().border_color(rgb(if is_head { 0xdedee2 } else { 0xf0f0f2 }));
+            if is_head {
+                line = line.font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK));
+            }
+            let mut cells = cells.into_iter();
+            for c in 0..cols {
+                let (text, spans) = cells.next().unwrap_or_default();
+                let key = (at.0, at.1, r * cols + c);
+                let sep = if c > 0 { "\t" } else if r > 0 { "\n" } else { "\n\n" };
+                let styled = self.selectable(key, sep, &text, self.marked(t, key, &text, &text, span_styles(&spans)));
+                line = line.child(div().flex_1().flex_basis(px(0.)).min_w_0().child(styled));
+            }
+            table = table.child(line);
+        }
+        table.into_any_element()
+    }
+
+    /// The diff, and how many changed lines it has. Long ones show a preview
+    /// until `open`.
+    fn render_diff(&self, t: usize, item: usize, path: &str, old: &str, new: &str, open: bool) -> (AnyElement, usize) {
+        let workspace = self.workspace.as_path();
+        const MAX_OPEN: usize = 400;
+        let old_lines: Vec<&str> = old.lines().collect();
+        let new_lines: Vec<&str> = new.lines().collect();
+        let prefix = old_lines.iter().zip(&new_lines).take_while(|(a, b)| a == b).count();
+        let suffix = old_lines[prefix..]
+            .iter()
+            .rev()
+            .zip(new_lines[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let removed = &old_lines[prefix..old_lines.len() - suffix];
+        let added = &new_lines[prefix..new_lines.len() - suffix];
+
+        let mut lines: Vec<(char, &str)> = Vec::new();
+        lines.extend(removed.iter().map(|l| ('-', *l)));
+        lines.extend(added.iter().map(|l| ('+', *l)));
+        let total = lines.len();
+        let max = if open { MAX_OPEN } else if total > FOLD_AT { FOLD_PREVIEW } else { total };
+        let hidden = if open { total.saturating_sub(MAX_OPEN) } else { 0 };
+        lines.truncate(max);
+
+        let mut code = div().flex().flex_col().py_2().font_family(crate::platform::MONO_FONT).text_size(px(11.5)).line_height(relative(1.7));
+        for (n, (sign, line)) in lines.iter().enumerate() {
+            let (bg, fg) = if *sign == '+' { (rgba(0x34c75914), rgb(0x2d6a3e)) } else { (rgba(0xff3b3012), rgb(0x9b2c2c)) };
+            let key = (item, 0, n);
+            let text = format!("{sign} {line}");
+            let sep = if n == 0 { "\n\n" } else { "\n" };
+            let text = self.selectable(key, sep, &text, self.marked(t, key, &text, &text, Vec::new()));
+            code = code.child(div().px_3().bg(bg).text_color(fg).whitespace_nowrap().child(text));
+        }
+        if hidden > 0 {
+            code = code.child(div().px_3().text_color(rgb(MUTED)).child(format!("… {hidden} more lines")));
+        }
+        // Show paths relative to the project; agents send absolute or relative ones.
+        let short = std::path::Path::new(path)
+            .strip_prefix(workspace)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| {
+                // macOS reports /private/tmp for /tmp and the like, so fall back to a short tail.
+                let ws_name = workspace.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                match path.split_once(&format!("/{ws_name}/")) {
+                    Some((_, rest)) if !ws_name.is_empty() => rest.to_string(),
+                    _ => path.to_string(),
+                }
+            });
+        let stats = format!("+{}  −{}", added.len(), removed.len());
+        let el = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .text_size(px(11.5))
+                    .child(div().text_color(rgb(MUTED)).child(short))
+                    .child(div().text_color(rgb(FAINT)).child(stats)),
+            )
+            .child(div().rounded_md().bg(rgb(0xf9f9fa)).border_1().border_color(rgba(0x0000000a)).overflow_hidden().child(code));
+        (fade_in(el, format!("diff-{path}")).into_any_element(), total)
     }
 
     /// "Show N more lines" / "Show less" under a long block.
@@ -3233,14 +3620,19 @@ impl Gx {
         Some(col.into_any_element())
     }
 
-    fn render_quote_note(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// What the next message quotes, above the prompt box.
+    fn render_quote_note(&self, quote: &Quote, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex()
+            .items_start()
             .gap_3()
-            .text_size(px(12.5))
-            .line_height(relative(1.55))
+            .pl_3()
+            .border_l_2()
+            .border_color(rgb(LIME))
+            .text_size(px(13.))
+            .line_height(relative(1.5))
             .text_color(rgb(0x6b6b70))
-            .child(div().flex_1().child("Ask about this sentence. Your next message will quote it."))
+            .child(div().flex_1().min_w_0().line_clamp(3).child(clip(&quote.text.split_whitespace().collect::<Vec<_>>().join(" "), 240)))
             .child(
                 div()
                     .id("quote-close")
@@ -3324,6 +3716,11 @@ impl Gx {
             Item::Thought { text } => ("~", FAINT, "Thinking".into(), text.lines().map(|l| clip(l, 140)).collect()),
             _ => return div().into_any_element(),
         };
+        let media: &[media::Media] = match item {
+            // Already under the steps.
+            Item::Tool(tc) if !tc.makes_media() => &tc.media,
+            _ => &[],
+        };
         let mut col = div().flex().flex_col().pl_4().gap_1().child(
             div()
                 .id(ElementId::Name(format!("step-{t}-{ix}").into()))
@@ -3331,7 +3728,7 @@ impl Gx {
                 .gap_2()
                 .text_color(rgb(0x7a7a7f))
                 .hover(|s| s.text_color(rgb(BODY)))
-                .when(!details.is_empty(), |d| d.cursor_pointer())
+                .when(!details.is_empty() || !media.is_empty(), |d| d.cursor_pointer())
                 .child(div().w(px(10.)).text_color(rgb(mark_color)).child(mark))
                 .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -3341,10 +3738,20 @@ impl Gx {
         );
         if open && !details.is_empty() {
             let mut box_ = div().ml_4().flex().flex_col().py_1p5().px_2p5().rounded_md().bg(rgb(0xf7f7f8));
-            for d in details {
-                box_ = box_.child(div().font_family(crate::platform::MONO_FONT).text_size(px(11.)).text_color(rgb(0x6b6b70)).child(d));
+            for (n, d) in details.iter().enumerate() {
+                let place = (ix + 1, 0, n);
+                let sep = if n == 0 { "\n\n" } else { "\n" };
+                let shown = if d.is_empty() { " " } else { d };
+                let line = self.selectable(place, sep, d, self.marked(t, place, d, shown, Vec::new()));
+                box_ = box_.child(div().font_family(crate::platform::MONO_FONT).text_size(px(11.)).text_color(rgb(0x6b6b70)).child(line));
             }
             col = col.child(box_);
+        }
+        if open {
+            for (n, media) in media.iter().enumerate() {
+                let el = self.render_media(format!("step-media-{t}-{ix}-{n}"), media, &self.workspace, theme::content_w() - 40., cx);
+                col = col.child(div().ml_4().flex().child(el));
+            }
         }
         col.into_any_element()
     }
@@ -3391,7 +3798,7 @@ impl Gx {
         let placeholder = match (&self.status, self.quote.is_some(), self.turns.is_empty()) {
             (Status::Starting, _, _) => format!("Starting {}…", self.agent.label()),
             (Status::Failed(_) | Status::NeedsAuth(_) | Status::NeedsFolder, _, _) => String::new(),
-            (_, true, _) => "Ask about the highlighted sentence".into(),
+            (_, true, _) => "Ask about the quoted text".into(),
             (_, _, true) => format!("What should {} do?", self.agent.label()),
             _ => "Ask a follow-up".into(),
         };
@@ -3422,6 +3829,9 @@ impl Gx {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down_input))
             .child(prompt);
         let mut col = div().flex().flex_col().gap_2();
+        if let Some(quote) = &self.quote {
+            col = col.child(self.render_quote_note(quote, cx));
+        }
         if !self.attachments.is_empty() {
             col = col.child(render_chips(&self.attachments, Some(()), cx));
         }
@@ -3538,7 +3948,7 @@ impl Gx {
     fn goto_turn(&mut self, i: usize) {
         self.active = i;
         self.follow = i + 1 == self.turns.len();
-        self.quote = None;
+        self.selection.clear();
         self.scroll.set_offset(point(px(0.), px(0.)));
     }
 
@@ -3547,7 +3957,6 @@ impl Gx {
     /// the start of its reply.
     fn render_minimap(&self, cx: &mut Context<Self>) -> impl IntoElement {
         const ROW: f32 = 11.;
-        const RAIL_W: f32 = 34.;
         let open = self.minimap_hovered || self.minimap_card_hovered;
         let hover = if open { self.minimap_hover } else { None };
 
@@ -3692,7 +4101,7 @@ impl Gx {
             }));
 
         let mut col = div().flex().flex_col().items_end().gap_1p5();
-        if let Some(f) = &self.flash {
+        if let Some((f, _)) = &self.flash {
             col = col.child(div().max_w(px(320.)).text_size(px(11.5)).text_color(rgb(MUTED)).child(f.clone()));
         }
         if self.model_menu {
@@ -3868,7 +4277,13 @@ impl Gx {
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.confirm_delete = None;
-                this.load_session(id.clone(), cwd.clone());
+                // The history panel can belong to the workspace Gx while a
+                // split chat has focus. Route the selection the same way as
+                // the toolbar actions so reopening history follows that chat.
+                this.sidebar = false;
+                if !this.on_focused_chat(cx, |g, _| g.load_session(id.clone(), cwd.clone())) {
+                    this.load_session(id.clone(), cwd.clone());
+                }
                 cx.notify();
             }))
             .into_any_element()
@@ -4008,9 +4423,9 @@ impl Gx {
             // so its buttons act on that pane.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().absolute().top(px(38.)).left(gpui::px(fade.0)).w(gpui::px(fade.1)).h(px(22.)).bg(page_fade(180., 0.)))
-            // History, search and a new chat, beside the traffic lights; they
+            // History, the inbox, search and a new chat, beside the traffic lights; they
             // act on the chat pane with the keyboard.
-            .child(div().flex_1().min_w(gpui::px(if lights { LIGHTS_W } else { 8. }) + px(3. * 24. + 12.)))
+            .child(div().flex_1().min_w(gpui::px(if lights { LIGHTS_W } else { 8. }) + px(5. * 24. + 4. * 2. + 12.)))
             .child(self.render_chat_tools(self.focused_chat_sidebar(cx), lights, cx))
             // The workspace picker.
             .child(switcher)
@@ -4112,10 +4527,10 @@ impl Gx {
     }
 
     /// Do something on the chat pane with the keyboard, when it's a split-off one.
-    fn on_focused_chat(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut Gx)) -> bool {
+    fn on_focused_chat(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut Gx, &mut Context<Gx>)) -> bool {
         let Some((_, g)) = self.split_chats.iter().find(|(id, _)| *id == self.chat_focus) else { return false };
         g.update(cx, |g, cx| {
-            f(g);
+            f(g, cx);
             cx.notify();
         });
         true
@@ -4154,6 +4569,8 @@ impl Gx {
             match ev {
                 shell::ShellEvent::ClosePane => this.close_chat(id),
                 shell::ShellEvent::ToggleSwitcher => cx.emit(shell::ShellEvent::ToggleSwitcher),
+                shell::ShellEvent::ToggleInbox => cx.emit(shell::ShellEvent::ToggleInbox),
+                shell::ShellEvent::CloseInbox => cx.emit(shell::ShellEvent::CloseInbox),
                 shell::ShellEvent::CycleWorkspace { back } => cx.emit(shell::ShellEvent::CycleWorkspace { back: *back }),
                 shell::ShellEvent::OpenCards => cx.emit(shell::ShellEvent::OpenCards),
                 shell::ShellEvent::OpenRemoteFolder(host, path) => cx.emit(shell::ShellEvent::OpenRemoteFolder(host.clone(), path.clone())),
@@ -4190,32 +4607,40 @@ impl Gx {
             .items_center()
             .gap_0p5()
             .child(self.topbar_icon("history", "icons/clock.svg", history_on, false).on_click(cx.listener(|this, _, _, cx| {
-                if !this.on_focused_chat(cx, |g| g.toggle_sidebar()) {
+                cx.emit(shell::ShellEvent::CloseInbox);
+                if !this.on_focused_chat(cx, |g, _| g.toggle_sidebar()) {
                     this.toggle_sidebar();
                 }
                 cx.notify();
             })))
-            .child(self.topbar_icon("chat-search", "icons/search.svg", false, false).on_click(cx.listener(|this, _, _, cx| {
-                let open = |g: &mut Gx| {
+            .child(
+                self.topbar_icon("inbox", "icons/inbox.svg", self.inbox_shown, self.inbox_count > 0)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::ToggleInbox))),
+            )
+            .child(self.topbar_icon("chat-search", "icons/search.svg", false, false).on_click(cx.listener(|this, _, window, cx| {
+                cx.emit(shell::ShellEvent::CloseInbox);
+                let mut open = |g: &mut Gx, cx: &mut Context<Gx>| {
                     g.sidebar = false;
-                    g.open_palette(panels::PaletteMode::Search, "");
+                    window.focus(&g.focus);
+                    g.open_search_palette(cx);
                 };
-                if !this.on_focused_chat(cx, open) {
-                    open(this);
+                if !this.on_focused_chat(cx, &mut open) {
+                    open(this, cx);
                 }
                 cx.notify();
             })))
             .child(self.topbar_icon("chat-new", "icons/new-chat.svg", false, false).on_click(cx.listener(|this, _, _, cx| {
-                let new = |g: &mut Gx| {
+                cx.emit(shell::ShellEvent::CloseInbox);
+                let new = |g: &mut Gx, _: &mut Context<Gx>| {
                     g.sidebar = false;
                     if g.busy() {
-                        g.flash = Some(g.wait_message());
+                        g.show_flash(g.wait_message());
                     } else {
                         g.start_new_conversation();
                     }
                 };
                 if !this.on_focused_chat(cx, new) {
-                    new(this);
+                    new(this, cx);
                 }
                 cx.notify();
             })))
@@ -4332,6 +4757,14 @@ impl Render for Gx {
         theme::set_zoom(self.zoom);
         let vp = window.viewport_size();
         self.window_size = (f32::from(vp.width), f32::from(vp.height));
+        // Drawn in a window in front: whatever finished here has been seen.
+        if self.unread && window.is_window_active() && !self.busy() {
+            self.unread = false;
+            cx.defer_in(window, |this, _, cx| {
+                cx.notify();
+                this.on_host(cx, |_, _| {});
+            });
+        }
         // Split-off chats sit inside this view, so "contains" would count
         // their focus as ours: the workspace's own chat needs the exact handle.
         self.has_focus = if self.chat_only { self.focus.contains_focused(window, cx) } else { self.focus.is_focused(window) };
@@ -4371,10 +4804,13 @@ impl Render for Gx {
         // A narrow pane narrows the column, and drops the notes margin once
         // it can't hang beside the column.
         let pane = own_w / z;
-        let content = (pane - 64.).clamp(280., 580.);
-        let margin = if pane >= content + 2. * (48. + 220.) { 220. } else { 0. };
+        let (content, margin, rail_fits) = chat_columns(pane);
         theme::set_columns(content, margin);
+        // Where this pane's split and close buttons end (see `pane_controls`).
+        let under_bar = if host { leaves.iter().find(|l| l.0 == 0).is_none_or(|l| l.1.y < 1.) } else { self.under_bar };
+        let controls_end = controls_top(under_bar) + 24.;
 
+        self.selection.begin_frame();
         let page = if self.turns.is_empty() || self.replaying {
             if self.replaying {
                 row(div().text_size(px(13.)).text_color(rgb(FAINT)).child("Opening conversation…"), None)
@@ -4399,6 +4835,7 @@ impl Render for Gx {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .on_scroll_wheel(cx.listener(|this, _, _, _| this.follow = false))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_page_mouse_down))
                     // Moving between turns swings the new one in.
                     .child(div().flex().justify_center().pt(px(top_pad)).pb(px(140.)).child(swing_in(
                         div().child(page),
@@ -4407,9 +4844,14 @@ impl Render for Gx {
                     )))
                     .into_any_element(),
             })
+            // Text scrolling up fades out before it reaches the pane's buttons.
+            .when(self.bench.doc.is_none(), |d| {
+                d.child(div().absolute().top_0().left_0().right_0().h(px(controls_end + 4.)).bg(rgb(0xffffff)))
+                    .child(div().absolute().top(px(controls_end + 4.)).left_0().right_0().h(px(16.)).bg(page_fade(180., 0.)))
+            })
             .children(self.render_conversation_file_tabs(cx))
-            .when(self.turns.len() > 1 && self.bench.doc.is_none(), |d| {
-                d.child(div().absolute().left(px(26.)).top(relative(0.36)).child(self.render_minimap(cx)))
+            .when(rail_fits && self.turns.len() > 1 && self.bench.doc.is_none(), |d| {
+                d.child(div().absolute().left(px(RAIL_X)).top(relative(0.36)).child(self.render_minimap(cx)))
             })
             // Same at the bottom, under the model and mode pickers.
             .when(self.bench.doc.is_none(), |d| d.child(div().absolute().bottom_0().left_0().right_0().h(px(64.)).bg(linear_gradient(
@@ -4417,6 +4859,7 @@ impl Render for Gx {
                 linear_color_stop(page_alpha(0.), 0.),
                 linear_color_stop(page_alpha(1.), 0.62),
             ))))
+            .when(self.bench.doc.is_none(), |d| d.children(self.render_selection_bar(cx)))
             // Run lives bottom left, opposite the pickers.
             .when(host, |d| d.child(div().absolute().left(px(14.)).bottom(px(12.)).child(self.render_run_controls(cx))))
             .child(
@@ -4448,9 +4891,12 @@ impl Render for Gx {
                     g.update(cx, |g, _| {
                         g.pane = bounds;
                         g.shown = true;
+                        g.under_bar = r.y < 1.;
                         wake::poke();
                         g.zoom = z;
                         g.appearance = self.appearance;
+                        g.inbox_count = self.inbox_count;
+                        g.inbox_shown = self.inbox_shown;
                     });
                     g.clone().into_any_element()
                 } else {
@@ -4557,7 +5003,7 @@ impl Render for Gx {
                 if id == 0 && self.bench.doc.is_some() {
                     continue;
                 }
-                let top = if r.y < 1. { 44. * z } else { r.y + 8. * z };
+                let top = r.y.max(0.) + controls_top(r.y < 1.) * z;
                 let right = pane_w - (chat_x + r.x + r.w) + 10. * z;
                 let split = |this: &Self, key: &'static str, icon: &'static str, axis: shell::Axis| {
                     this.topbar_icon(key, icon, false, false).on_click(cx.listener(move |this, _, window, cx| {
@@ -4663,6 +5109,31 @@ fn preview_text(md: &str) -> String {
     out
 }
 
+/// The turn rail: its left edge, and its width with room for a swollen dash.
+const RAIL_X: f32 = 26.;
+const RAIL_W: f32 = 34.;
+
+/// Space kept clear on each side of the reading column, so text stays off
+/// the turn rail and the pane's buttons; less in a pane too narrow for it.
+const CHAT_GUTTER: f32 = RAIL_X + RAIL_W + 8.;
+const CHAT_GUTTER_NARROW: f32 = 24.;
+
+/// For a chat pane this wide: the content column, the notes margin beside it
+/// (0 when it can't fit), and whether there's room for the turn rail.
+fn chat_columns(pane: f32) -> (f32, f32, bool) {
+    let rail_fits = pane >= 240. + 2. * CHAT_GUTTER;
+    let gutter = if rail_fits { CHAT_GUTTER } else { CHAT_GUTTER_NARROW };
+    let content = (pane - 2. * gutter).clamp(160., 580.);
+    let margin = if pane >= content + 2. * (48. + 220.) { 220. } else { 0. };
+    (content, margin, rail_fits)
+}
+
+/// How far down its pane a chat's split and close buttons sit: below the top
+/// bar in a pane that runs up under it.
+fn controls_top(under_bar: bool) -> f32 {
+    if under_bar { 44. } else { 8. }
+}
+
 /// Content column plus a margin column, so notes sit beside their paragraph.
 /// Only the content column takes layout width; the notes hang off its right
 /// edge, so the reading column stays centred in the window.
@@ -4730,6 +5201,7 @@ const SWING_MS: u64 = 340;
 
 /// How long after the last key the caret keeps blinking, in ms.
 const CARET_BLINK_FOR: u128 = 10_000;
+const FLASH_FOR: Duration = Duration::from_secs(5);
 
 /// The working dot at `opacity`. `Gx::tick` blinks it twice a second: a
 /// repeating gpui animation would redraw the whole window every display
@@ -4862,26 +5334,6 @@ fn render_chips(items: &[Attachment], removable: Option<()>, cx: &mut Context<Gx
     line.into_any_element()
 }
 
-fn render_table(rows: Vec<Vec<(String, md::Spans)>>, header: bool) -> impl IntoElement {
-    let cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-    let mut table = div().flex().flex_col().text_size(px(13.5)).line_height(relative(1.5)).text_color(rgb(BODY));
-    for (r, cells) in rows.into_iter().enumerate() {
-        let is_head = header && r == 0;
-        let mut line = div().flex().gap_4().py_1p5().border_b_1().border_color(rgb(if is_head { 0xdedee2 } else { 0xf0f0f2 }));
-        if is_head {
-            line = line.font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK));
-        }
-        let mut cells = cells.into_iter();
-        for _ in 0..cols {
-            let (text, spans) = cells.next().unwrap_or_default();
-            let styled = StyledText::new(SharedString::from(text)).with_highlights(normalize(span_styles(&spans)));
-            line = line.child(div().flex_1().flex_basis(px(0.)).min_w_0().child(styled));
-        }
-        table = table.child(line);
-    }
-    table
-}
-
 fn span_styles(spans: &md::Spans) -> Vec<(Range<usize>, HighlightStyle)> {
     spans
         .iter()
@@ -4916,67 +5368,6 @@ fn token_style(tok: md::Tok) -> HighlightStyle {
     })
 }
 
-/// The diff, and how many changed lines it has. Long ones show a preview
-/// until `open`.
-fn render_diff(workspace: &std::path::Path, path: &str, old: &str, new: &str, open: bool) -> (AnyElement, usize) {
-    const MAX_OPEN: usize = 400;
-    let old_lines: Vec<&str> = old.lines().collect();
-    let new_lines: Vec<&str> = new.lines().collect();
-    let prefix = old_lines.iter().zip(&new_lines).take_while(|(a, b)| a == b).count();
-    let suffix = old_lines[prefix..]
-        .iter()
-        .rev()
-        .zip(new_lines[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let removed = &old_lines[prefix..old_lines.len() - suffix];
-    let added = &new_lines[prefix..new_lines.len() - suffix];
-
-    let mut lines: Vec<(char, &str)> = Vec::new();
-    lines.extend(removed.iter().map(|l| ('-', *l)));
-    lines.extend(added.iter().map(|l| ('+', *l)));
-    let total = lines.len();
-    let max = if open { MAX_OPEN } else if total > FOLD_AT { FOLD_PREVIEW } else { total };
-    let hidden = if open { total.saturating_sub(MAX_OPEN) } else { 0 };
-    lines.truncate(max);
-
-    let mut code = div().flex().flex_col().py_2().font_family(crate::platform::MONO_FONT).text_size(px(11.5)).line_height(relative(1.7));
-    for (sign, line) in &lines {
-        let (bg, fg) = if *sign == '+' { (rgba(0x34c75914), rgb(0x2d6a3e)) } else { (rgba(0xff3b3012), rgb(0x9b2c2c)) };
-        code = code.child(div().px_3().bg(bg).text_color(fg).whitespace_nowrap().child(format!("{sign} {line}")));
-    }
-    if hidden > 0 {
-        code = code.child(div().px_3().text_color(rgb(MUTED)).child(format!("… {hidden} more lines")));
-    }
-    // Show paths relative to the project; agents send absolute or relative ones.
-    let short = std::path::Path::new(path)
-        .strip_prefix(workspace)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| {
-            // macOS reports /private/tmp for /tmp and the like, so fall back to a short tail.
-            let ws_name = workspace.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            match path.split_once(&format!("/{ws_name}/")) {
-                Some((_, rest)) if !ws_name.is_empty() => rest.to_string(),
-                _ => path.to_string(),
-            }
-        });
-    let stats = format!("+{}  −{}", added.len(), removed.len());
-    let el = div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            div()
-                .flex()
-                .gap_3()
-                .text_size(px(11.5))
-                .child(div().text_color(rgb(MUTED)).child(short))
-                .child(div().text_color(rgb(FAINT)).child(stats)),
-        )
-        .child(div().rounded_md().bg(rgb(0xf9f9fa)).border_1().border_color(rgba(0x0000000a)).overflow_hidden().child(code));
-    (fade_in(el, format!("diff-{path}")).into_any_element(), total)
-}
-
 fn button(
     id: ElementId,
     label: String,
@@ -4994,6 +5385,13 @@ fn button(
         .cursor_pointer()
         .child(label)
         .on_click(on_click)
+}
+
+/// The message an agent gets: the quoted text, then what was typed.
+fn quoted_prompt(quote: &str, latest: bool, text: &str) -> String {
+    let from = if latest { "your last reply" } else { "our conversation" };
+    let quote = quote.lines().map(|l| format!("> {l}").trim_end().to_string()).collect::<Vec<_>>().join("\n");
+    format!("About this part of {from}:\n\n{quote}\n\n{text}")
 }
 
 fn color(c: u32) -> HighlightStyle {
@@ -5188,6 +5586,17 @@ const GLOBE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 
 const EXTENSIONS_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4.5a2 2 0 0 1 4 0V6h3.5a1.5 1.5 0 0 1 1.5 1.5V11h-1.5a2 2 0 0 0 0 4H19v3.5a1.5 1.5 0 0 1-1.5 1.5H14v-1.5a2 2 0 0 0-4 0V20H6.5A1.5 1.5 0 0 1 5 18.5V15h1.5a2 2 0 0 0 0-4H5V7.5A1.5 1.5 0 0 1 6.5 6H10z"/></svg>"#;
 
+const INBOX_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13.5l2.2-7.2A2 2 0 0 1 8.1 5h7.8a2 2 0 0 1 1.9 1.3l2.2 7.2"/><path d="M4 13.5V17a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3.5h-4.5l-1 2h-5l-1-2z"/></svg>"#;
+
+// Where an agent stands, in the inbox.
+const STATE_ASK_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2"/><path d="M8 4.8v3.6"/><path d="M8 11.1v.01"/></svg>"#;
+const STATE_WORKING_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2"/><path d="M8 4.6a3.4 3.4 0 0 1 0 6.8z" fill="black" stroke="none"/></svg>"#;
+const STATE_STARTING_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2"/><path d="M8 4.6a3.4 3.4 0 0 1 3.4 3.4H8z" fill="black" stroke="none"/></svg>"#;
+const STATE_DONE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="black" fill-rule="evenodd" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zM11.9 6.1L7.2 10.8 4.6 8.2l1-1 1.6 1.6 3.7-3.7z"/></svg>"#;
+const STATE_FAILED_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="black" fill-rule="evenodd" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zM5.7 4.7L8 7l2.3-2.3 1 1L9 8l2.3 2.3-1 1L8 9l-2.3 2.3-1-1L7 8 4.7 5.7z"/></svg>"#;
+const STATE_STOPPED_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2"/><path d="M5.6 8h4.8"/></svg>"#;
+const STATE_IDLE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2" stroke-linecap="butt" stroke-dasharray="1.4 1.85"/></svg>"#;
+
 const CHEVRON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg>"#;
 
 struct Assets;
@@ -5202,6 +5611,14 @@ impl AssetSource for Assets {
             "icons/files.svg" => Some(Cow::Borrowed(FILES_SVG.as_bytes())),
             "icons/chat.svg" => Some(Cow::Borrowed(CHAT_SVG.as_bytes())),
             "icons/slash.svg" => Some(Cow::Borrowed(SLASH_SVG.as_bytes())),
+            "icons/inbox.svg" => Some(Cow::Borrowed(INBOX_SVG.as_bytes())),
+            "icons/state-ask.svg" => Some(Cow::Borrowed(STATE_ASK_SVG.as_bytes())),
+            "icons/state-working.svg" => Some(Cow::Borrowed(STATE_WORKING_SVG.as_bytes())),
+            "icons/state-starting.svg" => Some(Cow::Borrowed(STATE_STARTING_SVG.as_bytes())),
+            "icons/state-done.svg" => Some(Cow::Borrowed(STATE_DONE_SVG.as_bytes())),
+            "icons/state-failed.svg" => Some(Cow::Borrowed(STATE_FAILED_SVG.as_bytes())),
+            "icons/state-stopped.svg" => Some(Cow::Borrowed(STATE_STOPPED_SVG.as_bytes())),
+            "icons/state-idle.svg" => Some(Cow::Borrowed(STATE_IDLE_SVG.as_bytes())),
             "icons/chevron.svg" => Some(Cow::Borrowed(CHEVRON_SVG.as_bytes())),
             "icons/terminal.svg" => Some(Cow::Borrowed(TERMINAL_SVG.as_bytes())),
             "icons/split-right.svg" => Some(Cow::Borrowed(SPLIT_RIGHT_SVG.as_bytes())),
@@ -5422,5 +5839,24 @@ mod key_tests {
         assert_eq!(describe_tool("python3 - <<'EOF'\nprint(1)\nEOF", &raw), "python3 - <<'EOF'");
         // OpenCode's lowercase tool names still get a capital.
         assert_eq!(describe_tool("read", &json!({"filePath": "src/a.rs"})), "Read src/a.rs");
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// The centred column stays clear of the rail at every width that shows it.
+    #[test]
+    fn column_clears_the_rail() {
+        for pane in (200..1600).map(|w| w as f32) {
+            let (content, _, rail_fits) = chat_columns(pane);
+            let side = (pane - content) / 2.;
+            assert!(side >= 20., "pane {pane}: {side}");
+            assert!(!rail_fits || side > RAIL_X + RAIL_W, "pane {pane}: {side}");
+        }
+        // A chat beside a dock keeps at least 380, so it keeps its rail.
+        assert!(chat_columns(380.).2);
+        assert_eq!(chat_columns(1200.), (580., 220., true));
     }
 }
