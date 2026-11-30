@@ -1,1 +1,3 @@
 /target
+/site/waitlist*.csv
+__pycache__/

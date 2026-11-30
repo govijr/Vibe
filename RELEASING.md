@@ -1,10 +1,14 @@
 # Releasing gx
 
+gx is closed source. This repository is private, and everything users download
+comes from [`govijr/gx-releases`](https://github.com/govijr/gx-releases), a public
+repository that holds only a README and releases. **Never push source there.**
+
 ## Updates
 
 gx updates itself on macOS, Windows and Linux (AppImage) through
 [Velopack](https://velopack.io). Installed builds check the GitHub Releases of
-`govijr/agent-phone-v2` at startup and every 6 hours, download the update in the
+`govijr/gx-releases` at startup and every 6 hours, download the update in the
 background, and offer **Restart Now** or **Later**. A postponed update is applied
 the next time gx starts. **Check for Updates…** is in the gx menu.
 
@@ -18,15 +22,34 @@ the next time gx starts. **Check for Updates…** is in the gx menu.
 
 Development builds (`cargo run`), the `.deb` and the tarballs are not Velopack
 installs, so they never check for updates. Copies of 0.1.0 predate the updater
-and must be reinstalled once.
+and must be reinstalled once. So must copies of 0.2.1, which look for updates in this
+private repository and can't find them.
+
+The repository is named in `src/updates.rs`, `.github/workflows/desktop.yml` and
+`site/src/Invite.tsx`. Installed copies keep using the one they were built with, so
+don't rename it, delete it or make it private.
+
+## One-time setup
+
+1. Create the **public** repository `govijr/gx-releases` and push its README.
+   GitHub can't create releases in a repository without commits.
+2. Create a fine-grained personal access token limited to `govijr/gx-releases`,
+   with **Contents: Read and write**. Note when it expires.
+3. Add it to **this** repository as the secret `RELEASES_TOKEN`. This asks for the
+   token, so it stays out of your shell history:
+
+   ```sh
+   gh secret set RELEASES_TOKEN -R govijr/agent-phone-v2
+   ```
 
 ## Publishing a release
 
-1. Bump `version` in `Cargo.toml`, commit, and push to `master`.
+1. Bump `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` matches,
+   commit both, and push to `master`.
 2. Tag that commit `v<version>` and push the tag:
 
    ```sh
-   git tag v0.2.0 && git push origin v0.2.0
+   git tag v0.2.2 && git push origin v0.2.2
    ```
 
 The **Desktop builds** workflow then:
@@ -36,8 +59,10 @@ The **Desktop builds** workflow then:
   signs and notarizes the app through `vpk pack`, then signs, notarizes and
   staples the DMG and checks it with Gatekeeper (`spctl`);
 - downloads the previous release per channel so `vpk` can build delta updates;
-- in the `release` job, runs `vpk upload github --merge --publish` for every
-  channel into one **published** release, then attaches the DMGs, `.deb`,
+- in the `release` job, checks that `RELEASES_TOKEN` is set and that
+  `govijr/gx-releases` is public and has a commit;
+- runs `vpk upload github --merge --publish` for every channel into one
+  **published** release in `govijr/gx-releases`, then attaches the DMGs, `.deb`,
   tarballs and checksums.
 
 Every desktop job must pass for the release job to run.
@@ -75,6 +100,21 @@ storing them.
 
 The `.pkg` installer is skipped: it needs a separate **Developer ID Installer**
 certificate. Set `GX_MACOS_SIGN_INSTALL_IDENTITY` to build it.
+
+## License files
+
+`packaging/notices.py` writes `THIRD-PARTY-NOTICES.txt` and
+`RUST-STANDARD-LIBRARY-NOTICES.html` for the platform being built, and
+`package.py` puts them in every package: in `gx.app/Contents/Resources` on macOS,
+next to the program on Windows and in the AppImage, and in `/usr/share/doc/gx` in
+the `.deb` and tarball. Packaging fails if a dependency's license isn't in
+`ALLOWED` or its text is missing. Review the license before adding it to `ALLOWED`.
+
+MPL-2.0 crates must stay unmodified, or the modified source has to be published.
+
+`packaging/EULA.draft.md` is a draft that doesn't ship. Once it's filled in and
+reviewed, save the final text as `packaging/EULA.txt` and every package includes it.
+gx doesn't ask users to accept it.
 
 ## Local packaging
 
