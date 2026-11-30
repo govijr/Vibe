@@ -26,7 +26,7 @@ and must be reinstalled once. So must copies of 0.2.1, which look for updates in
 private repository and can't find them.
 
 The repository is named in `src/updates.rs`, `.github/workflows/desktop.yml` and
-`site/src/Invite.tsx`. Installed copies keep using the one they were built with, so
+`site/api/invite.ts`. Installed copies keep using the one they were built with, so
 don't rename it, delete it or make it private.
 
 ## One-time setup
@@ -100,6 +100,37 @@ storing them.
 
 The `.pkg` installer is skipped: it needs a separate **Developer ID Installer**
 certificate. Set `GX_MACOS_SIGN_INSTALL_IDENTITY` to build it.
+
+## Invites
+
+The website's `/invite` page works only with a personal signed link.
+`site/api/invite.ts` checks the link, sets a 30-day cookie, and checks that cookie
+before sending an installer. It relies on the installer names in its `FILES` list,
+so update that list if they change.
+
+**This protects the website, not the files.** Anyone who finds `gx-releases` can
+still download gx from GitHub. A link also works for anyone it's forwarded to.
+
+Set up once, from `site/`. This saves a new secret to `.env`, which Git ignores,
+then copies it to Cloudflare without showing it:
+
+```sh
+grep -q '^INVITE_SECRET=' .env || printf '\nINVITE_SECRET=%s\n' "$(openssl rand -hex 32)" >> .env
+grep '^INVITE_SECRET=' .env | cut -d= -f2 | npx wrangler secret put INVITE_SECRET
+```
+
+Keep that secret: changing it cancels every link and session. After updating
+`waitlist.csv`, make the links with your website's address:
+
+```sh
+python3 scripts/make_invites.py --site https://YOUR-DOMAIN
+```
+
+This writes `invites.csv`, which Git ignores. Email each person only their own
+link. Links last 60 days unless you pass `--days`.
+
+To block someone, run `npx wrangler secret put INVITE_BLOCKED` and enter their
+`id` from `invites.csv`. Each time, enter every blocked id, separated by commas.
 
 ## License files
 

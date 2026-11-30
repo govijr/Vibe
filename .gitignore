@@ -1,3 +1,5 @@
 /target
+.env
 /site/waitlist*.csv
+/site/invites*.csv
 __pycache__/

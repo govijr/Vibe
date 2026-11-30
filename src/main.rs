@@ -28,6 +28,7 @@ mod run;
 mod select;
 mod session;
 mod snapshot;
+mod swipe;
 mod shell;
 mod theme;
 mod terminal;
@@ -371,6 +372,8 @@ struct Gx {
     inbox_count: usize,
     /// The inbox sidebar is open. Set by the shell before each draw.
     inbox_shown: bool,
+    /// The window's workspace cards or project switcher are over this pane.
+    covered: bool,
     /// The inbox state last reported to the workspace (split chats only).
     inbox_key: Option<inbox::Key>,
     /// Context window use from the agent: (tokens used, window size).
@@ -552,6 +555,7 @@ impl Gx {
             unread: false,
             inbox_count: 0,
             inbox_shown: false,
+            covered: false,
             inbox_key: None,
             context: None,
             palette: None,
@@ -3345,7 +3349,7 @@ impl Gx {
             .bg(rgb(0xf7f7f8))
             .border_1()
             .border_color(rgba(0x0000000a))
-            .child(div().id(ElementId::Name(format!("{key}-scroll").into())).overflow_x_scroll().child(lines))
+            .child(div().id(ElementId::Name(format!("{key}-scroll").into())).overflow_x_scroll().child(lines.child(swipe::keep_for_content())))
             .child(bar)
             .when(total > FOLD_AT, |d| d.child(self.fold_toggle(t, fold_key, total - FOLD_PREVIEW, open, cx)))
             .into_any_element()

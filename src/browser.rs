@@ -1546,8 +1546,9 @@ impl Gx {
 
     /// Something gx draws that would sit over the page: the native view
     /// would hide it, so the page steps aside while it shows.
-    pub(crate) fn page_covered(&self, cx: &Context<Self>) -> bool {
-        self.palette.is_some()
+    pub(crate) fn page_covered(&self, cx: &gpui::App) -> bool {
+        self.covered
+            || self.palette.is_some()
             || self.settings
             || self.shortcuts
             || self.sidebar

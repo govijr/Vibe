@@ -283,6 +283,12 @@ pub struct Shell {
     last_snapshot: Option<std::time::Instant>,
     /// Replaced snapshots, freed on the next draw.
     retired: Vec<std::sync::Arc<gpui::RenderImage>>,
+    /// Two-finger swipes between workspaces.
+    swipe: crate::swipe::Tracker,
+    /// The swipe's arrow, kept a moment after it to fade.
+    arrow: Option<crate::swipe::Arrow>,
+    /// Counts arrows put away, so a fade's end doesn't take a newer one.
+    arrow_fades: u64,
 }
 
 const MAX_PROJECTS: usize = 12;
@@ -325,6 +331,9 @@ impl Shell {
             _saver: Vec::new(),
             _save_loop: None,
             _watch_loop: None,
+            swipe: Default::default(),
+            arrow: None,
+            arrow_fades: 0,
             overlay_drawn: false,
             last_snapshot: None,
             retired: Vec::new(),
@@ -1575,7 +1584,7 @@ impl Shell {
     /// Photograph each pane on screen for its card (skipped while the
     /// switcher or cards cover them). Shrinking happens off the UI thread.
     fn snap_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay_drawn || self.switcher || self.cycler.is_some() {
+        if self.overlay_drawn || self.switcher || self.cycler.is_some() || self.arrow.is_some() {
             return;
         }
         self.last_snapshot = Some(std::time::Instant::now());
@@ -1599,6 +1608,130 @@ impl Shell {
             })
             .detach();
         }
+    }
+
+    // ---------- swipes ----------
+
+    /// Where a swipe that starts at `at` can go: the workspaces before and
+    /// after that pane's, in the order they were opened (last used would
+    /// only ever swap two), past any showing in other panes. None while
+    /// something is open over it.
+    fn swipe_route(&self, at: gpui::Point<gpui::Pixels>, window: &Window, cx: &gpui::App) -> Option<crate::swipe::Route> {
+        if self.overlay_drawn || self.dragging.is_some() || !crate::swipe::enabled() {
+            return None;
+        }
+        let (x, y) = (f32::from(at.x), f32::from(at.y));
+        let (from, _) = self.pane_rects(window).into_iter().find(|(_, r)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)?;
+        if self.view(from)?.gx.read(cx).page_covered(cx) {
+            return None;
+        }
+        let shown = self.shown_ids();
+        let order: Vec<u64> = self.views.iter().map(|v| v.id).filter(|id| *id == from || !shown.contains(id)).collect();
+        let i = order.iter().position(|id| *id == from)?;
+        Some(crate::swipe::Route { from, left: i.checked_sub(1).map(|i| order[i]), right: order.get(i + 1).copied() })
+    }
+
+    /// Every scroll event: before the panes see it, and again after. True
+    /// if it's part of a swipe, so nothing else should get it.
+    fn on_swipe(&mut self, ev: &gpui::ScrollWheelEvent, after: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        use crate::swipe::{self, Phase, Step};
+        let Some(phase) = swipe::phase() else {
+            swipe::clear_held();
+            return false;
+        };
+        let moved = ev.delta.pixel_delta(gpx(20.));
+        let (dx, dy) = (f32::from(moved.x), f32::from(moved.y));
+        if after {
+            if !self.swipe.undecided() {
+                return false;
+            }
+            let mut tracker = std::mem::take(&mut self.swipe);
+            let began = tracker.judge(dx, dy, swipe::held(), || self.swipe_route(ev.position, window, cx));
+            if began {
+                // This pane's last look, before the arrow is in the picture.
+                self.arrow = None;
+                self.snap_panes(window, cx);
+            }
+            self.swipe = tracker;
+            self.place_arrow(window);
+            return began;
+        }
+        swipe::clear_held();
+        if phase == Phase::Began && self.swipe.swiping() {
+            // The last swipe never heard its fingers lift.
+            self.arrow = None;
+        }
+        match self.swipe.step(phase, dx) {
+            Step::Pass => false,
+            Step::Swallow => true,
+            Step::Moved => {
+                self.place_arrow(window);
+                true
+            }
+            Step::Done(target) => {
+                if let Some((route, side)) = target {
+                    if let Some(to) = route.to(side).filter(|to| self.layout.contains(route.from) && self.view(*to).is_some()) {
+                        self.focused = route.from;
+                        self.show(to, window, cx);
+                    }
+                }
+                self.fade_arrow(cx);
+                true
+            }
+        }
+    }
+
+    /// Put the arrow where the swipe has got to.
+    fn place_arrow(&mut self, window: &Window) {
+        let Some((from, side, progress)) = self.swipe.arrow() else {
+            if self.swipe.swiping() {
+                self.arrow = None;
+            }
+            return;
+        };
+        if self.arrow.as_ref().is_none_or(|a| a.side() != side) {
+            let Some((_, r)) = self.pane_rects(window).into_iter().find(|(id, _)| *id == from) else { return };
+            self.arrow = crate::swipe::Arrow::new(window, side, (r.x, r.y, r.w, r.h));
+            self.arrow_fades += 1;
+        }
+        if let Some(arrow) = &self.arrow {
+            arrow.set(progress);
+        }
+    }
+
+    fn fade_arrow(&mut self, cx: &mut Context<Self>) {
+        let Some(arrow) = &self.arrow else { return };
+        arrow.fade();
+        self.arrow_fades += 1;
+        let fade = self.arrow_fades;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(crate::swipe::FADE).await;
+            let _ = this.update(cx, |this, _| {
+                if this.arrow_fades == fade {
+                    this.arrow = None;
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Watches scroll events for swipes. Drawn first, so it hears each one
+    /// first on the way down and last on the way back up.
+    fn swipe_watcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let shell = cx.entity();
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |ev: &gpui::ScrollWheelEvent, phase, window, cx| {
+                    let after = phase == gpui::DispatchPhase::Bubble;
+                    if shell.update(cx, |this, cx| this.on_swipe(ev, after, window, cx)) {
+                        cx.stop_propagation();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
     }
 
     /// Switch to the picked card.
@@ -2212,7 +2345,9 @@ impl Render for Shell {
             self.layout.layout(area, &mut Vec::new(), &mut panes, &mut dividers);
         }
         let count = panes.len();
-        let mut root = div().size_full().relative().bg(rgba(0x00000012));
+        // Native web views would show through these, so they step aside.
+        let covered = self.switcher || self.cycler.is_some();
+        let mut root = div().size_full().relative().bg(rgba(0x00000012)).child(self.swipe_watcher(cx));
         for (id, r) in &panes {
             let Some(v) = self.view(*id) else { continue };
             let focused = *id == self.focused;
@@ -2226,6 +2361,7 @@ impl Render for Shell {
                 gx.pane_zoomed = zoomed;
                 gx.inbox_count = attention;
                 gx.inbox_shown = inbox_shown;
+                gx.covered = covered;
             });
             let id = *id;
             root = root.child(

@@ -1433,7 +1433,12 @@ impl Gx {
                         }),
                     )
                     .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, _, cx| {
-                        let delta = f32::from(ev.delta.pixel_delta(gpui::px(line_h)).y) / line_h;
+                        let moved = ev.delta.pixel_delta(gpui::px(line_h));
+                        // Sideways isn't the terminal's: it may be a swipe between workspaces.
+                        if moved.x.abs() > moved.y.abs() {
+                            return;
+                        }
+                        let delta = f32::from(moved.y) / line_h;
                         cx.stop_propagation();
                         if delta == 0. {
                             return;

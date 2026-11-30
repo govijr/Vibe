@@ -3477,7 +3477,8 @@ impl Gx {
             );
         }
         div().flex().flex_1().min_w_0().h_full().items_center().pl_1p5()
-            .child(agent_tab).child(strip).into_any_element()
+            .child(agent_tab).child(strip)
+            .child(crate::swipe::keep_for(b.file_tab_scroll.clone())).into_any_element()
     }
 
     pub fn render_conversation_file_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -3517,6 +3518,7 @@ impl Gx {
                 .child(div().w(px(side_width)).h_full().flex().items_center().px_3().border_r_1().border_color(rgba(0x0000000d)).child("OLD"))
                 .child(div().w(px(side_width)).h_full().flex().items_center().px_3().child("NEW")))
             .child(list)
+            .child(crate::swipe::keep_for_list(self.bench.diff_scroll.clone()))
             .into_any_element()
     }
 
@@ -3588,7 +3590,8 @@ impl Gx {
             .text_color(rgb(BODY))
             .child(element)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_code_mouse_down));
-        let mut col = div().relative().flex_1().min_h_0().min_w_0().flex().flex_col().child(scroller);
+        let mut col = div().relative().flex_1().min_h_0().min_w_0().flex().flex_col().child(scroller)
+            .child(crate::swipe::keep_for(b.file.code_scroll.clone()));
         if b.find_open {
             col = col.child(self.render_find_bar(matches.len(), current, cx));
         }

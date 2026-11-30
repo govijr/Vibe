@@ -16,10 +16,15 @@ import tempfile
 import time
 import zipfile
 
+from notices import write_notices
+
 ROOT = Path(__file__).resolve().parent.parent
 APP_ID = "dev.gx.app"
 # Velopack identifies the install by this id (e.g. %LocalAppData%\gx on Windows).
 PACK_ID = "gx"
+# The finished license agreement. Until it exists (EULA.draft.md is only a draft
+# to review), packages ship the third-party notices alone.
+EULA = ROOT / "packaging/EULA.txt"
 
 
 def run(*args):
@@ -29,6 +34,16 @@ def run(*args):
 def copy(source, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, destination)
+
+
+def legal_files(output):
+    """The notices, and the license agreement once there is one, for every package."""
+    files, _ = write_notices(output / "legal")
+    if EULA.is_file():
+        files.append(EULA)
+    else:
+        print(f"{EULA.relative_to(ROOT)} doesn't exist; packaging without a license agreement")
+    return files
 
 
 def velopack(system, arch, version, pack_dir, main_exe, output, icon=None, extra=()):
@@ -47,7 +62,7 @@ def velopack(system, arch, version, pack_dir, main_exe, output, icon=None, extra
     command = [
         vpk, "pack",
         "--packId", PACK_ID, "--packVersion", version, "--packTitle", "gx",
-        "--packAuthors", "gx contributors",
+        "--packAuthors", "gx",
         "--packDir", pack_dir, "--mainExe", main_exe,
         "--channel", channel, "--runtime", channel,
         "--outputDir", releases,
@@ -85,7 +100,7 @@ def environment_flags(pairs):
     return flags
 
 
-def macos(binary, output, version, arch, *, strip_symbols, with_updater=True):
+def macos(binary, output, version, arch, legal, *, strip_symbols, with_updater=True):
     app = output / "gx.app"
     if app.exists():
         shutil.rmtree(app)
@@ -96,6 +111,8 @@ def macos(binary, output, version, arch, *, strip_symbols, with_updater=True):
         run("xcrun", "strip", "-x", executable)
     resources = contents / "Resources"
     resources.mkdir(parents=True)
+    for path in legal:
+        copy(path, resources / path.name)
     icon = resources / "gx.icns"
     with tempfile.TemporaryDirectory(suffix=".iconset", dir=output) as temp:
         iconset = Path(temp)
@@ -189,13 +206,15 @@ def notarize_dmg(app, dmg):
     run("spctl", "--assess", "--type", "execute", "--verbose", app)
 
 
-def linux(binary, output, version, arch, *, with_updater=True):
+def linux(binary, output, version, arch, legal, *, with_updater=True):
     packages = []
     if with_updater:
         # The AppImage is the self-updating Linux build; the .deb and tarball are not.
         with tempfile.TemporaryDirectory(dir=output) as temp:
             stage = Path(temp)
             copy(binary, stage / "gx")
+            for path in legal:
+                copy(path, stage / path.name)
             _, created = velopack("Linux", arch, version, stage, "gx", output,
                                   ROOT / "packaging/icon-1024.png", ["--categories", "Development"])
             packages += created
@@ -204,6 +223,8 @@ def linux(binary, output, version, arch, *, with_updater=True):
         copy(binary, stage / "usr/bin/gx")
         copy(ROOT / "packaging/dev.gx.app.desktop", stage / "usr/share/applications/dev.gx.app.desktop")
         copy(ROOT / "packaging/icon-1024.png", stage / "usr/share/icons/hicolor/1024x1024/apps/dev.gx.app.png")
+        for path in legal:
+            copy(path, stage / "usr/share/doc/gx" / path.name)
         archive = output / f"gx-{version}-linux-{arch}.tar.gz"
         with tarfile.open(archive, "w:gz") as file:
             file.add(stage / "usr", arcname="usr")
@@ -215,7 +236,7 @@ def linux(binary, output, version, arch, *, with_updater=True):
             control.parent.mkdir()
             control.write_text(
                 f"Package: gx\nVersion: {version}\nArchitecture: {deb_arch}\n"
-                "Maintainer: gx contributors\nSection: devel\nPriority: optional\n"
+                "Maintainer: gx\nSection: devel\nPriority: optional\n"
                 "Depends: libc6 (>= 2.35), libgcc-s1, libstdc++6, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libwayland-client0, libvulkan1, fonts-dejavu-core\n"
                 "Recommends: git, xdg-utils, xdg-desktop-portal\n"
                 "Description: Native workspace for coding agents\n",
@@ -240,12 +261,13 @@ def linux(binary, output, version, arch, *, with_updater=True):
         return packages
 
 
-def windows(binary, output, version, arch, *, with_updater=True):
+def windows(binary, output, version, arch, legal, *, with_updater=True):
     if not with_updater:
         archive = output / f"gx-{version}-windows-{arch}.zip"
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as file:
             file.write(binary, "gx/gx.exe")
-            file.write(ROOT / "docs/platforms.md", "gx/platforms.md")
+            for path in legal:
+                file.write(path, f"gx/{path.name}")
         return [archive]
     # Velopack's Setup.exe installs per user into %LocalAppData%\gx with Start menu
     # and desktop shortcuts; its Portable.zip updates itself in place.
@@ -256,6 +278,8 @@ def windows(binary, output, version, arch, *, with_updater=True):
     with tempfile.TemporaryDirectory(dir=output) as temp:
         stage = Path(temp)
         copy(binary, stage / "gx.exe")
+        for path in legal:
+            copy(path, stage / path.name)
         _, created = velopack("Windows", arch, version, stage, "gx.exe", output,
                               extra=["--aumid", APP_ID, "--shortcuts", "StartMenuRoot", *signing])
     return created
@@ -292,7 +316,7 @@ def main():
     if not build:
         raise SystemExit(f"Unsupported operating system: {system}")
     options = {"strip_symbols": args.profile == "release"} if system == "Darwin" else {}
-    packages = build(binary, output, package["version"], arch, with_updater=with_updater, **options)
+    packages = build(binary, output, package["version"], arch, legal_files(output), with_updater=with_updater, **options)
     checksums = output / f"SHA256SUMS-{system.lower()}-{arch}.txt"
     checksums.write_text("".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in packages), encoding="utf-8")
     print("\n".join(str(path) for path in [*packages, checksums]))

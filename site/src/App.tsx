@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
-import Demo from './demo/Demo'
+// import Demo from './demo/Demo' // for the demo section commented out below
 import Waitlist from './Waitlist'
+import Invite from './Invite'
 
-const REPO = 'https://github.com/govijr/gx'
-const BUILD = 'git clone https://github.com/govijr/gx && cd gx && packaging/bundle.sh'
+// gx is closed source; only its extension catalog is public.
+const EXTENSIONS = 'https://github.com/govijr/gx-extensions'
 
 type Theme = 'light' | 'dark' | null
 
@@ -113,7 +114,7 @@ const BUILDING: { title: string; body: React.ReactNode }[] = [
     body: (
       <>
         Make gx your own, like you would VS Code. Install extensions from the catalog, write your own in a few lines, or ask the agent to{' '}
-        <a href={`${REPO}/blob/master/docs/extensions.md`}>build one for you</a>. Every extension works with every agent.
+        <a href={EXTENSIONS}>build one for you</a>. Every extension works with every agent.
       </>
     ),
   },
@@ -134,7 +135,6 @@ const BUILDING: { title: string; body: React.ReactNode }[] = [
 
 export default function App() {
   const [theme, setTheme] = useState<Theme>(readTheme)
-  const [copied, setCopied] = useState(false)
 
   useEffect(() => {
     const root = document.documentElement
@@ -152,12 +152,7 @@ export default function App() {
     setTheme(theme === 'light' ? 'dark' : 'light')
   }
 
-  function copy() {
-    navigator.clipboard?.writeText(BUILD).then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1600)
-    })
-  }
+  if (/^\/invite\/?$/.test(window.location.pathname)) return <Invite theme={theme} toggleTheme={toggleTheme} />
 
   const navLink = 'no-underline hover:text-ink'
 
@@ -172,9 +167,6 @@ export default function App() {
             <a className={navLink} href="#waitlist">
               Waitlist
             </a>
-            {/* <a className={`${navLink} max-sm:hidden`} href={REPO}>
-              GitHub
-            </a> */}
             <button className="cursor-pointer text-[15px] hover:text-ink" onClick={toggleTheme} aria-label="Switch appearance">
               ◐
             </button>
@@ -270,23 +262,7 @@ export default function App() {
       <div className={COL}>
         <Waitlist />
 
-        {/* <p className="mt-[72px] text-[15px] text-muted">
-          Can’t wait? Build it from source:
-          <span className="mt-2.5 flex items-stretch overflow-hidden rounded-[10px] border border-rule bg-well">
-            <code className="flex-1 overflow-x-auto rounded-none border-0 bg-transparent px-3.5 py-2.5 text-[12.5px] whitespace-nowrap text-ink [scrollbar-width:none] before:text-muted before:content-['$_']">
-              {BUILD}
-            </code>
-            <button className="min-w-[72px] cursor-pointer border-l border-rule px-3.5 text-[13px] text-muted hover:text-ink" onClick={copy}>
-              {copied ? 'Copied' : 'Copy'}
-            </button>
-          </span>
-        </p> */}
-
         <footer className="mt-[100px] flex items-center gap-[18px] pb-11 font-mono text-xs tracking-[0.03em] [&_a]:no-underline [&_a:hover]:text-accent">
-          {/* <a href={`${REPO}/releases`}>Releases</a>
-          <span className="h-px flex-1 bg-rule" aria-hidden="true" />
-          <a href={REPO}>Source</a>
-          <a href={`${REPO}/blob/master/docs/extensions.md`}>Docs</a> */}
         </footer>
       </div>
     </>
