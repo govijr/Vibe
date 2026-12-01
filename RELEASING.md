@@ -8,9 +8,15 @@ repository that holds only a README and releases. **Never push source there.**
 
 gx updates itself on macOS, Windows and Linux (AppImage) through
 [Velopack](https://velopack.io). Installed builds check the GitHub Releases of
-`govijr/gx-releases` at startup and every 6 hours, download the update in the
-background, and offer **Restart Now** or **Later**. A postponed update is applied
-the next time gx starts. **Check for Updates…** is in the gx menu.
+`govijr/gx-releases` when gx opens and every 6 hours. If a check fails, gx tries
+again 5 minutes later. A newer version shows a notice in the window's bottom right
+corner: **Update** downloads it, then **Restart** installs it. A downloaded update
+is otherwise applied the next time gx starts. Closing the notice hides that version
+until gx reopens. **Check for Updates…** in the macOS gx menu shows its result there.
+
+To see the notice in a development build, run gx with `GX_SHOW` set to
+`update-available`, `update-downloading`, `update-ready` or `update-failed`. These
+previews never check for updates, and their buttons don't download or install anything.
 
 - Velopack pack id: `gx`; bundle ID / Windows AUMID: `dev.gx.app`
 - Channels, one per OS and architecture: `osx-arm64`, `osx-x64`, `win-x64`,
@@ -132,11 +138,24 @@ link. Links last 60 days unless you pass `--days`.
 To block someone, run `npx wrangler secret put INVITE_BLOCKED` and enter their
 `id` from `invites.csv`. Each time, enter every blocked id, separated by commas.
 
+## App size
+
+gx is built for speed, not size: don't trade performance for a smaller app. Two
+things keep it smaller without changing how gx runs:
+
+- The license notices are zipped.
+- On macOS, `package.py` cuts vpk's universal `UpdateMac` down to the Mac being
+  built for, before `vpk pack` copies and signs it. Packaging stops if it can't
+  find it, or if a program in the finished app is for the wrong kind of Mac.
+
+macOS builds print the installed size and the biggest files. The download (the
+DMG) is compressed, so it's much smaller than the installed app.
+
 ## License files
 
 `packaging/notices.py` writes `THIRD-PARTY-NOTICES.txt` and
 `RUST-STANDARD-LIBRARY-NOTICES.html` for the platform being built, and
-`package.py` puts them in every package: in `gx.app/Contents/Resources` on macOS,
+`package.py` puts them, zipped as `THIRD-PARTY-NOTICES.zip`, in every package: in `gx.app/Contents/Resources` on macOS,
 next to the program on Windows and in the AppImage, and in `/usr/share/doc/gx` in
 the `.deb` and tarball. Packaging fails if a dependency's license isn't in
 `ALLOWED` or its text is missing. Review the license before adding it to `ALLOWED`.

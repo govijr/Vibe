@@ -1300,6 +1300,11 @@ impl Browser {
         }
     }
 
+    /// Where the page is, while it's on screen.
+    pub fn page_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.placed.filter(|_| self.visible && self.tab.web.is_some())
+    }
+
     /// Take the page off screen. Hidden web views are throttled by the OS,
     /// so a hidden panel costs next to nothing.
     pub fn hide(&mut self) {

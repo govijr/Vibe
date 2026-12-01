@@ -457,6 +457,11 @@ impl Panels {
         self.installed = installed();
     }
 
+    /// Where the panel's page is, while it's on screen.
+    pub fn page_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.current().and_then(|r| r.placed.filter(|_| r.visible && r.web.is_some()))
+    }
+
     fn current(&self) -> Option<&Running> {
         self.list.get(self.current)
     }

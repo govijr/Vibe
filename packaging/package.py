@@ -37,8 +37,20 @@ def copy(source, destination):
 
 
 def legal_files(output):
-    """The notices, and the license agreement once there is one, for every package."""
-    files, _ = write_notices(output / "legal")
+    """The notices, and the license agreement once there is one, for every package.
+
+    The notices are zipped: they're 2.4 MB of very repetitive text, and 0.1 MB zipped.
+    """
+    notices, _ = write_notices(output / "legal")
+    archive = output / "legal" / "THIRD-PARTY-NOTICES.zip"
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as file:
+        for path in notices:
+            # A fixed date, so unchanged notices give the same file in every release.
+            entry = zipfile.ZipInfo(path.name, (1980, 1, 1, 0, 0, 0))
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            entry.external_attr = 0o644 << 16
+            file.writestr(entry, path.read_bytes(), compresslevel=9)
+    files = [archive]
     if EULA.is_file():
         files.append(EULA)
     else:
@@ -100,6 +112,48 @@ def environment_flags(pairs):
     return flags
 
 
+def mac_architectures(path):
+    return subprocess.check_output(["lipo", "-archs", str(path)], text=True).split()
+
+
+def thin_updater(vpk, arch):
+    """Keep only this Mac's half of vpk's universal UpdateMac (about 5 MB less).
+
+    `vpk pack` copies UpdateMac from its own vendor folder into gx.app and signs it
+    there, so it has to be thinned in that folder first. There's no option for it.
+    """
+    store = Path(vpk).resolve().parent / ".store/vpk"
+    found = sorted(store.glob("*/vpk/*/vendor/UpdateMac"))
+    if not found:
+        raise SystemExit(f"UpdateMac was not found under {store}; has vpk moved it?")
+    want = {"arm64": "arm64", "x64": "x86_64"}[arch]
+    for updater in found:
+        architectures = mac_architectures(updater)
+        if architectures == [want]:
+            continue
+        if want not in architectures:
+            # Thinned earlier for the other kind of Mac.
+            raise SystemExit(f"{updater} has no {want} code; reinstall vpk")
+        thin = updater.with_name("UpdateMac.thin")
+        run("lipo", updater, "-thin", want, "-output", thin)
+        shutil.copymode(updater, thin)
+        thin.replace(updater)
+
+
+def report_size(app, arch):
+    """Print what's in the finished app, and check its programs are for one kind of Mac."""
+    want = {"arm64": "arm64", "x64": "x86_64"}[arch]
+    for name in ["gx", "UpdateMac"]:
+        program = app / "Contents/MacOS" / name
+        if program.exists() and mac_architectures(program) != [want]:
+            raise SystemExit(f"{name} should only contain {want}, not {mac_architectures(program)}")
+    files = [path for path in app.rglob("*") if path.is_file() and not path.is_symlink()]
+    files.sort(key=lambda path: path.stat().st_size, reverse=True)
+    print(f"gx.app is {sum(path.stat().st_size for path in files) / 1e6:.1f} MB installed:")
+    for path in files[:5]:
+        print(f"  {path.stat().st_size / 1e6:5.1f} MB  {path.relative_to(app)}")
+
+
 def macos(binary, output, version, arch, legal, *, strip_symbols, with_updater=True):
     app = output / "gx.app"
     if app.exists():
@@ -135,6 +189,9 @@ def macos(binary, output, version, arch, legal, *, strip_symbols, with_updater=T
     run("codesign", "--verify", "--deep", "--strict", app)
     packages = []
     if with_updater:
+        vpk = shutil.which("vpk")
+        if vpk:
+            thin_updater(vpk, arch)
         # vpk adds its updater to the bundle and signs it (and notarizes, when configured).
         signing = environment_flags([
             ("GX_MACOS_SIGN_APP_IDENTITY", "--signAppIdentity"),
@@ -166,6 +223,7 @@ def macos(binary, output, version, arch, legal, *, strip_symbols, with_updater=T
         with tarfile.open(archive, "w:gz") as file:
             file.add(app, arcname="gx.app")
         packages.append(archive)
+    report_size(app, arch)
     dmg = output / f"gx-{version}-macos-{arch}.dmg"
     with tempfile.TemporaryDirectory(dir=output) as temp:
         stage = Path(temp)

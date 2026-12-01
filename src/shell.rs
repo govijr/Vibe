@@ -281,6 +281,8 @@ pub struct Shell {
     /// a snapshot now would show them).
     overlay_drawn: bool,
     last_snapshot: Option<std::time::Instant>,
+    /// Where web pages were when last drawn, for the update notice to avoid.
+    pages: Vec<Rect>,
     /// Replaced snapshots, freed on the next draw.
     retired: Vec<std::sync::Arc<gpui::RenderImage>>,
     /// Two-finger swipes between workspaces.
@@ -336,8 +338,10 @@ impl Shell {
             arrow_fades: 0,
             overlay_drawn: false,
             last_snapshot: None,
+            pages: Vec::new(),
             retired: Vec::new(),
         };
+        cx.observe_global::<crate::updates::Updates>(|_, cx| cx.notify()).detach();
         // GX_FRESH=1 starts without the saved workspaces (and doesn't overwrite them).
         let fresh = std::env::var_os("GX_FRESH").is_some();
         let saved = if restore && !fresh { Saved::load() } else { None };
@@ -1581,6 +1585,22 @@ impl Shell {
         panes
     }
 
+    /// The web pages on screen. They're native views over everything gx draws.
+    fn page_rects(&self, window: &Window, cx: &gpui::App) -> Vec<Rect> {
+        let mut pages = Vec::new();
+        for (id, _) in self.pane_rects(window) {
+            let Some(v) = self.view(id) else { continue };
+            let gx = v.gx.read(cx);
+            pages.extend([gx.browser.page_bounds(), gx.ext_panels.page_bounds()].into_iter().flatten().map(|b| Rect {
+                x: f32::from(b.origin.x),
+                y: f32::from(b.origin.y),
+                w: f32::from(b.size.width),
+                h: f32::from(b.size.height),
+            }));
+        }
+        pages
+    }
+
     /// Photograph each pane on screen for its card (skipped while the
     /// switcher or cards cover them). Shrinking happens off the UI thread.
     fn snap_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2452,6 +2472,32 @@ impl Render for Shell {
                         }),
                     ),
             );
+        }
+        if !covered && crate::updates::showing(cx) {
+            // The panes place their pages as they paint, so look again after
+            // that, and move the notice if a page opened, moved or closed.
+            let shell = cx.entity();
+            root = root
+                .child(
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |_, _, window, cx| {
+                            let pages = shell.read(cx).page_rects(window, cx);
+                            if pages != shell.read(cx).pages {
+                                let shell = shell.clone();
+                                window.on_next_frame(move |_, cx| {
+                                    shell.update(cx, |this, cx| {
+                                        this.pages = pages;
+                                        cx.notify();
+                                    })
+                                });
+                            }
+                        },
+                    )
+                    .absolute()
+                    .size_0(),
+                )
+                .children(crate::updates::render_notice((area.w, area.h), &self.pages, cx));
         }
         if self.switcher {
             root = root.child(self.render_switcher(window, cx));
