@@ -2,7 +2,7 @@
 // (scripts/make_invites.py makes them), so no email addresses are stored here.
 //
 //   POST /api/invite/session { token }   checks an invite, sets a session cookie
-//   GET  /api/invite                     the current version (needs the cookie)
+//   GET  /api/invite                     the current version and file sizes (needs the cookie)
 //   GET  /api/invite/download/<platform> the installer itself (needs the cookie)
 //
 // Tokens and sessions look like "<id>.<expiry>.<signature>". The id is derived
@@ -88,6 +88,28 @@ async function latestVersion(): Promise<string> {
   return version
 }
 
+// Sizes are a nicety: leave out any that can't be read quickly, and try again
+// next time. The page works without them.
+let sizes: { version: string; bytes: Record<string, number> } | undefined
+
+async function fileSizes(version: string): Promise<Record<string, number>> {
+  if (sizes?.version === version) return sizes.bytes
+  const bytes: Record<string, number> = {}
+  await Promise.all(
+    Object.entries(FILES).map(async ([platform, name]) => {
+      try {
+        const res = await fetch(`${RELEASES}/download/v${version}/${name(version)}`, { method: 'HEAD', signal: AbortSignal.timeout(2500) })
+        const length = Number(res.headers.get('content-length'))
+        if (res.ok && length > 0) bytes[platform] = length
+      } catch (error) {
+        console.error(`[invite] no size for ${platform}`, error)
+      }
+    }),
+  )
+  if (Object.keys(bytes).length === Object.keys(FILES).length) sizes = { version, bytes }
+  return bytes
+}
+
 async function startSession(req: Request, secret: string, blocked: Set<string>): Promise<Response> {
   let token: unknown
   try {
@@ -153,7 +175,8 @@ export async function handleInvite(req: Request, config: InviteConfig): Promise<
   if (known) return session ? download(req, platform) : redirect('/invite')
   if (!session) return json(401, { error: 'invite needed' })
   try {
-    return json(200, { version: await latestVersion() })
+    const version = await latestVersion()
+    return json(200, { version, sizes: await fileSizes(version) })
   } catch (error) {
     console.error('[invite] version check failed', error)
     return json(502, { error: 'downloads unavailable' })

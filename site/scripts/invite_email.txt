@@ -1,0 +1,49 @@
+Subject: Your invite to try gx
+
+# One tiny, fast, cross-platform app for **everything you build.**
+
+{link}
+
+Hi,
+
+Thanks for joining the gx waitlist. You're in! gx brings your code editor, terminals, Git changes, browser and coding agents together in one quiet window.
+
+Your invite link is just for you, so please don't share it. It works until {expires}.
+
+## Heads up: Windows and Linux are in beta
+
+**I haven't tested gx on Windows or Linux yet**, so expect errors, and some things may not work at all. If you try it there, please reply with any problems you find and which system you're using.
+
+## Getting started
+
+- **Download gx** for macOS, or try the Windows or Linux beta. You don't need a gx account.
+- **Choose your agent.** gx works with Claude Code, Codex, OpenCode, fx and more. It doesn't include an AI model, so use the agent you already have.
+- **Open a project** and start a conversation.
+
+## Things to try
+
+- **Run several agents at once** in split panes. Give each task its own Git worktree to keep the changes separate.
+- **Let an agent use the browser** to open your app and click through it while you watch.
+- **Work over SSH** on another machine, right from gx.
+- **Make it yours** with themes and extensions.
+
+## What to expect
+
+gx is still early. Some things will change, and some may break. I'm inviting people in small groups so I can listen to your feedback and fix problems as they come up.
+
+## A note on app size
+
+In the demo, I said gx was 13 MB. To be clear, gx 0.2.4 is a **10.6 MB download** and takes up **20.7 MB once installed** on an Apple silicon Mac. Other versions vary.
+
+About 4.7 MB of the installed size comes from Velopack, which I added so gx can update itself on macOS, Windows and Linux. Rest assured, I'm planning to replace it with my own cross-platform updater, built as a Rust crate, to make gx smaller without slowing it down.
+
+## Tell me what you think
+
+What works well? What's confusing or missing? Just reply to this email. I'd love to hear from you, and I can help if you get stuck.
+
+Thanks for giving gx a try,
+Govvi
+
+---
+
+You're getting this one-time invite because you joined the gx waitlist. If you don't want any more emails from us, reply with "unsubscribe".
