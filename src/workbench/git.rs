@@ -189,7 +189,7 @@ pub(super) fn read_diff(dir: &Directory, change: &Change) -> Vec<DiffLine> {
     parse_diff(&text)
 }
 
-pub(super) fn parse_diff(text: &str) -> Vec<DiffLine> {
+pub(crate) fn parse_diff(text: &str) -> Vec<DiffLine> {
     let mut out = Vec::new();
     let (mut old, mut new) = (0usize, 0usize);
     let mut in_hunk = false;

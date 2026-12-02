@@ -15,6 +15,7 @@ mod panel;
 mod publish;
 mod tabs;
 mod tree;
+mod turn_diff;
 mod view;
 mod widgets;
 
@@ -48,12 +49,14 @@ use crate::{
 use diff::*;
 use fs::*;
 use git::*;
+pub(crate) use git::parse_diff;
+pub(crate) use turn_diff::counts as diff_counts;
 use tree::*;
 pub(crate) use tree::media_kind_for;
 use widgets::*;
 
-const ADD_FG: u32 = 0x2d6a3e;
-const DEL_FG: u32 = 0x9b2c2c;
+pub(crate) const ADD_FG: u32 = 0x2d6a3e;
+pub(crate) const DEL_FG: u32 = 0x9b2c2c;
 const MOD_FG: u32 = 0x895503;
 /// Files bigger than this open as a note instead of in the editor.
 const EDIT_MAX_BYTES: usize = 2_000_000;
@@ -286,6 +289,15 @@ pub enum CodeCmd {
 pub enum Doc {
     Diff { change: Change, lines: Vec<DiffLine> },
     File,
+    /// What one agent turn changed, from its checkpoints.
+    TurnDiff(TurnDiff),
+}
+
+/// The files one turn changed, and which of them is showing.
+pub struct TurnDiff {
+    pub turn: usize,
+    pub files: Vec<(Change, Vec<DiffLine>)>,
+    pub selected: usize,
 }
 
 #[derive(Default)]

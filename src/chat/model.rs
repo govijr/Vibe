@@ -87,11 +87,24 @@ pub(crate) struct Turn {
     /// have neither end).
     pub(crate) started: Instant,
     pub(crate) ended: Option<Instant>,
+    /// The files before and after it, so its changes can be shown and undone.
+    pub(crate) checkpoint: TurnCheckpoint,
+}
+
+/// A turn's checkpoints (see `crate::checkpoints`).
+#[derive(Clone, Default)]
+pub(crate) struct TurnCheckpoint {
+    pub(crate) before: Option<String>,
+    pub(crate) after: Option<String>,
+    /// What changed between the two, once worked out.
+    pub(crate) files: Option<Vec<crate::checkpoints::FileChange>>,
+    /// While its changes are undone: the files from just before the undo.
+    pub(crate) undone: Option<String>,
 }
 
 impl Turn {
     pub(crate) fn new(prompt: String, running: bool) -> Self {
-        Self { prompt, attachments: Vec::new(), items: Vec::new(), running, expanded: Vec::new(), media: Default::default(), stopped: None, started: Instant::now(), ended: None }
+        Self { prompt, attachments: Vec::new(), items: Vec::new(), running, expanded: Vec::new(), media: Default::default(), stopped: None, started: Instant::now(), ended: None, checkpoint: Default::default() }
     }
 
     pub(crate) fn push_replayed_prompt(&mut self, content: &Value) {

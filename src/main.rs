@@ -13,6 +13,7 @@ mod blank_workspace;
 mod browser;
 mod browser_mcp;
 mod chat;
+mod checkpoints;
 mod code_keys;
 mod code_search;
 mod compose;
