@@ -69,7 +69,9 @@ After an Undo or Redo, your next prompt starts with a short note telling the age
 
 ## How much the agent may do without asking
 
-Agents check with you before acting. The picker beside the mode picker, under the prompt box, sets how many of those checks gx answers for you:
+Agents check with you before acting. Claude Code, Codex and Gemini have permission modes of their own (Claude Code's Manual, Accept edits, Plan, Auto and Bypass permissions, for example): set them with the mode picker under the prompt box, and gx leaves those agents' questions to you.
+
+For other agents, a second picker beside the mode picker sets how many of those checks gx answers for you:
 
 - **Ask first** (the default): every check comes to you.
 - **Auto-accept edits**: reading, searching and changing files go ahead. Running commands, fetching from the web and anything else still ask.

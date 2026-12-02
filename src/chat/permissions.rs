@@ -40,10 +40,17 @@ impl Gx {
         self.show_flash(format!("New conversations here start with {}", self.access.label().to_lowercase()));
     }
 
+    /// Whether gx's access level applies: once the agent has started, and
+    /// not for agents whose own modes already set how much they may do (see
+    /// `access::agent_has_permission_modes`).
+    pub(crate) fn access_applies(&self) -> bool {
+        self.session_id.is_some() && !access::agent_has_permission_modes(self.modes.iter().map(|m| m.value.as_str()))
+    }
+
     /// Answer a permission request without asking, if the access level
     /// covers it. Returns the request back when it still needs you.
     pub(crate) fn auto_permission(&mut self, id: Value, title: &str, kind: &str, options: &[AskOption]) -> Option<Value> {
-        if !self.access.allows(kind) {
+        if !self.access_applies() || !self.access.allows(kind) {
             return Some(id);
         }
         let Some(choice) = access::auto_option(options.iter().map(|o| (o.id.as_str(), o.kind.as_str()))).map(str::to_string) else {
@@ -61,7 +68,11 @@ impl Gx {
         None
     }
 
-    pub(crate) fn render_access_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The access picker, for agents without permission modes of their own.
+    pub(crate) fn render_access_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.access_applies() {
+            return None;
+        }
         let level = self.access;
         let trigger = div()
             .id("access-trigger")
@@ -139,6 +150,6 @@ impl Gx {
             );
             col = col.child(div().absolute().bottom(px(30.)).right_0().child(fade_in(panel, "access-menu-in".into())));
         }
-        col.into_any_element()
+        Some(col.into_any_element())
     }
 }

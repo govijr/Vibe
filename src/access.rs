@@ -3,8 +3,10 @@
 //!
 //! Agents ask before acting through ACP's `session/request_permission`;
 //! gx answers those itself when the conversation's access allows the kind
-//! of action, so this works the same for every agent. gx's own questions
-//! (controlling other apps with computer use) always ask.
+//! of action. Agents that have permission modes of their own (Claude Code,
+//! Codex, Gemini) are set with their mode picker instead, and gx leaves
+//! their requests to you. gx's own questions (controlling other apps with
+//! computer use) always ask.
 //!
 //! Saved in ~/.gx/access.json:
 //! `{"projects": {"/path": "edits"}, "sessions": {"id": "full"}}`.
@@ -64,6 +66,19 @@ impl Access {
             Access::Full => true,
         }
     }
+}
+
+/// Mode ids agents use for their own permission settings: Claude Code
+/// (default, acceptEdits, plan, dontAsk, bypassPermissions, auto), Codex
+/// (read-only, auto, full-access) and Gemini (default, autoEdit, yolo).
+const PERMISSION_MODES: [&str; 9] =
+    ["default", "acceptEdits", "bypassPermissions", "dontAsk", "auto", "read-only", "full-access", "autoEdit", "yolo"];
+
+/// Whether an agent's modes already say how much it may do without
+/// asking. Then its mode picker is the one place to set that, and gx's
+/// access level stays out of the way.
+pub fn agent_has_permission_modes<'a>(mode_ids: impl IntoIterator<Item = &'a str>) -> bool {
+    mode_ids.into_iter().any(|id| PERMISSION_MODES.contains(&id))
 }
 
 /// Which of a permission request's options gx picks when it says yes
@@ -154,6 +169,16 @@ mod tests {
         assert_eq!(auto_option(opts.iter().map(|(a, b)| (*a, *b))), Some("o"));
         assert_eq!(auto_option([("a", "allow_always"), ("r", "reject_once")]), Some("a"));
         assert_eq!(auto_option([("r", "reject_once")]), None);
+    }
+
+    #[test]
+    fn agents_with_their_own_permission_modes() {
+        assert!(agent_has_permission_modes(["default", "acceptEdits", "plan", "auto", "bypassPermissions"]));
+        assert!(agent_has_permission_modes(["read-only", "auto", "full-access"]));
+        assert!(agent_has_permission_modes(["default", "autoEdit", "yolo"]));
+        // OpenCode's modes are about planning, not permissions.
+        assert!(!agent_has_permission_modes(["build", "plan"]));
+        assert!(!agent_has_permission_modes([]));
     }
 
     #[test]
