@@ -2,6 +2,14 @@
 
 gx drives coding agents over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). Pick one from the model menu, the command palette (**Switch to …**) or **Settings → Agent**. gx remembers your choice.
 
+## Start without a folder
+
+Choose **No folder** on the opening screen, in the workspace switcher, or in the command palette. You can also use **File → New Workspace (No Folder)**. Each one starts empty, next to any workspaces you already have open.
+
+Tell the agent what you want to build. gx creates a dedicated directory under `~/.gx/workspaces/` and uses it for the agent, Files, and the terminal. Files stay there when you close gx; you can reopen the workspace from the switcher.
+
+In these workspaces, agents that support MCP over stdio get two built-in tools: `workspace_info` finds the project root, and `workspace_setup` creates relative directories such as `src`, `public`, and `tests`. The agent uses its usual coding tools to write files and run the project.
+
 ## Built in
 
 | Agent | How gx starts it | Needs |

@@ -162,24 +162,48 @@ Browser access is on by default and can be turned off immediately in **Settings 
 
 | Tool | What it does |
 | --- | --- |
-| `browser_open` | Opens a URL (or `example.com`, `localhost:3000`) and waits for it to load |
+| `browser_open` | Opens a URL (or `example.com`, `localhost:3000`) and waits until it can be used. Images and the like may still be loading, and the answer says so |
 | `browser_read` | Returns the page's URL, title and visible text |
 | `browser_find` | Lists links, buttons, fields and other clickable things, each with a `[ref]` number, role, name and state. Covers shadow DOM and same-site frames, and groups controls inside an open dialog. `query` filters by name; `only_new` lists only what appeared since the last call (a menu that just opened) |
-| `browser_click` | Clicks an element by `ref` with a real mouse click, then waits for any page load it started. Fails if the element is disabled or covered, unless `force: true` |
+| `browser_click` | Clicks an element by `ref` with a real mouse click, then waits for its effect or the page it opens (see below). Fails if the element is disabled or covered, unless `force: true` |
 | `browser_type` | Types into a field or rich-text editor by `ref` with real key presses, or picks a `<select>` option by its text; `submit: true` presses Enter. Says so if the field ends up showing something else |
 | `browser_press` | Presses a key such as `Enter`, `Escape`, `ArrowDown` or `Shift+Tab`, optionally after focusing a `ref` |
 | `browser_navigate` | `back`, `forward` or `reload` |
+| `browser_wait` | Waits up to 45 seconds (10 by default) for visible `text`, an element matching a CSS `selector`, or part of the `url`; `gone: true` waits for them to go away. Covers open shadow DOM and same-site frames |
 | `browser_eval` | Runs a JavaScript expression in the page and returns the result |
+
+On macOS, clicks, key presses, submitted text and back/forward/reload answer once their effect is over: something on the page changed, then nothing happened for 150 ms, with no requests, short timers, animations, scripts or "Loading…" placeholders from the action still under way. If nothing visibly changes, or something keeps going, gx answers after about 700 ms, or once a page the action opened has loaded. An action that opens a page waits for it for up to 15 seconds, even if its server is slow to answer. Elsewhere, gx always waits at least 700 ms.
+
+A page can't tell when an `import()` is under way. If an action shows a placeholder gx doesn't recognise (say "Preparing view", with no spinner or `aria-busy`) while it imports code, the answer can come before the result. It recognises common English words, a trailing ellipsis, `aria-busy="true"`, `role="progressbar"` and class names containing `skeleton`, `spinner` or `loading`. Use `browser_wait` when you know what should appear.
 
 It's a good model for your own servers: a few small tools, short text results, and refs that let the agent point at things.
 
 A ref keeps naming the same element for as long as it stays on the page, so the agent doesn't need to list the page again before every action. Ref numbers are never reused, even after a navigation, so a ref from an old page fails with a clear error instead of hitting something else. If a framework replaces an element, its old ref fails and the agent must call `browser_find` again.
 
-The panel is the system web view (WKWebView on macOS, WebView2 on Windows, WebKitGTK on Linux). On macOS clicks and key presses are real AppKit events, so pages see trusted input; elsewhere gx sends script events. Browser calls execute in order so typing, clicking and navigation cannot race with another agent call. A fallback to script input is reported in the result. `browser_console` and `browser_network` come from a script gx adds to each page: they see console output, uncaught errors, `fetch`, `XMLHttpRequest` (with response bodies) and the resources the page loaded. They don't see requests made by workers or iframes, and they see nothing on `data:` pages.
+The panel is the system web view (WKWebView on macOS, WebView2 on Windows, WebKitGTK on Linux). On macOS clicks and key presses are real AppKit events, so pages see trusted input; elsewhere gx sends script events. Browser calls execute in order so typing, clicking and navigation cannot race with another agent call. A fallback to script input is reported in the result. `browser_console` and `browser_network` come from a script gx adds to each page: they see console output, uncaught errors, `fetch`, `XMLHttpRequest` (with response bodies) and the resources the page loaded. They don't see requests made by workers or iframes, and they see nothing on `data:` pages. Reports are limited so logging can't slow a page down: about 200 console lines and new requests a second, 2,000 characters a line, and the first 200,000 of a response body. Bodies of event streams, and of responses with no content type, aren't kept. A page can forge its own reports, so treat them as page content; the address bar never uses them, and messages from embedded frames are ignored on macOS.
 
-Pages a link opens in a new window open in a new tab of the panel; they don't keep a `window.opener` link to the page that opened them. JavaScript alerts, confirmations and prompts appear as native sheets for the user to answer (macOS); while one is open, browser calls report that the page is waiting.
+On macOS, a load that fails ends right away: the panel says why and offers **Try again**, and the agent gets the error. Camera, microphone and screen capture requests are turned down on every platform.
+
+Links and scripts that open a new window open a new tab in the panel. On macOS the two pages stay linked, as in other browsers: sign-in windows can report back through `window.opener`, named windows, forms posted to a new window and `noopener` work, and a page can close a tab that a page opened, which goes back to its opener. A new tab shows `about:blank` until its first page appears, since its opener could write into it before then. Pages can open a window only in response to a click or key press, up to about 20 tabs. On Windows and Linux, new tabs load the address without that link, so sign-ins that need it don't finish.
+
+When a page opens or closes the tab being shown, the agent call under way says so and any calls waiting behind it don't run. If the tab changed between calls, the next call (other than `browser_open`) does nothing and says which page is showing. Some providers, such as Google, may refuse to sign people in inside an embedded browser like this one, whether or not the window is linked.
+
+JavaScript alerts, confirmations and prompts appear as native sheets for the user to answer (macOS); while one is open, browser calls report that the page is waiting.
 
 Use **Browser: sign in** in the command palette to sign in directly while agent access is paused. Sign-ins are kept in the system web view's store for gx, like a normal browser's, so they last across conversations. Starting or loading another conversation closes the panel's tabs and rotates its MCP credential.
+
+### Importing cookies
+
+On macOS, **Browser: import cookies…** in the command palette (also on the browser's empty page) brings over sites you're signed in to in Chrome, Arc, Brave, Edge, Vivaldi, Chromium or Firefox. Safari isn't supported: reading its cookies needs Full Disk Access.
+
+- You pick the browser profile and each site; none is picked to begin with. Listing sites reads only their names and cookie counts. A site is a registered domain, so `alice.github.io` doesn't bring in `bob.github.io`.
+- Only you can start an import; none of gx's agent tools or page messages can. For every browser but Firefox, macOS asks whether gx may use that browser's key in the Keychain. Choose **Allow** rather than **Always Allow** to be asked each time. Closing the dialog before the cookies are read cancels the import.
+- Imported sign-ins are shared by the browser panels of **every gx workspace**, and agents there can act as you on those sites. Importing pauses browser access for the agent in this conversation until you choose **Resume agent**. It doesn't pause agents in other workspaces.
+- `HttpOnly`, `Secure`, `SameSite`, host-only and expiry rules are kept. `HttpOnly` cookies stay hidden from page scripts and `browser_eval`, but other cookies, and what's on a signed-in page, can be read by the agent.
+- Expired cookies, partitioned cookies and Firefox container cookies are skipped. Firefox doesn't keep session cookies in this database, so they aren't imported. Cookies without an expiry last until gx quits. Some sites tie a sign-in to one browser, or keep it outside cookies; sign in to those in gx.
+- **Remove all browser data…** in the same dialog clears every site's cookies and stored data from gx's browser. Your other browsers aren't changed.
+
+The other browser's database is copied to a private temporary folder, read with macOS's `sqlite3`, and the copy deleted when the read ends. If gx is force-quit or crashes mid-read, a `gx-cookies-…` folder can be left in the temporary folder.
 
 To try the tools by hand while working on gx, start it with `GX_PRINT_BROWSER_MCP=1`; it prints the server's address and token to the terminal.
 
