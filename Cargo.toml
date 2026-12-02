@@ -36,9 +36,15 @@ rustix = { version = "1", features = ["fs"] }
 objc2 = "0.6"
 block2 = "0.6"
 objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
-objc2-app-kit = { version = "0.3", features = ["NSEvent", "NSGraphicsContext", "NSResponder", "NSView", "NSWindow", "NSAppearance", "NSImage"] }
-objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSProcessInfo", "NSString", "NSDictionary", "NSData", "NSError", "NSValue", "NSArray"] }
-objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfiguration", "block2", "objc2-app-kit", "objc2-core-foundation"] }
+objc2-core-graphics = { version = "0.3", features = ["CGImage", "CGContext", "CGBitmapContext", "CGColorSpace"] }
+objc2-app-kit = { version = "0.3", features = ["NSEvent", "NSGraphicsContext", "NSResponder", "NSView", "NSWindow", "NSAppearance", "NSImage", "NSImageRep", "objc2-core-graphics"] }
+objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSProcessInfo", "NSString", "NSDictionary", "NSData", "NSError", "NSValue", "NSArray", "NSHTTPCookie", "NSDate", "NSURL"] }
+objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKSnapshotConfiguration", "WKUserContentController", "WKScriptMessage", "WKScriptMessageHandler", "WKFrameInfo", "WKHTTPCookieStore", "WKWebsiteDataStore", "block2", "objc2-app-kit", "objc2-core-foundation"] }
+
+# Importing cookies: the other browser's Keychain key, and which addresses
+# are one site (so picking one never brings in its neighbours).
+security-framework = "3"
+psl = "2"
 
 # Workspace snapshots and the pinch gesture (all already built for gpui).
 core-graphics = "0.24"
