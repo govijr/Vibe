@@ -4,11 +4,11 @@
 use gpui::{div, prelude::*, AnyElement, Context, ElementId, FontWeight, Keystroke};
 
 use crate::{
-    fade_in,
     keymap::{self, Command},
     panels,
     theme::{px, rgb, rgba},
-    Gx, ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED,
+    chat::Gx,
+    ui::{ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED, fade_in},
 };
 
 impl Gx {

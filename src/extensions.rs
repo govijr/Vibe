@@ -18,9 +18,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
-    fade_in, mcp,
+    mcp,
     theme::{px, rgb, rgba},
-    Gx, ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED,
+    chat::Gx,
+    ui::{ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED, fade_in},
 };
 
 /// Where the catalog and the files it names live. `GX_CATALOG` overrides

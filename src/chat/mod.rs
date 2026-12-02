@@ -1,0 +1,239 @@
+//! One conversation with a coding agent: its state (`Gx`), how it talks
+//! to the agent over ACP, and how it draws.
+
+mod agent;
+mod chrome;
+mod controls;
+pub(crate) mod format;
+mod incoming;
+mod input;
+mod keys;
+pub(crate) mod layout;
+pub(crate) mod model;
+mod panes;
+mod prompt;
+mod setup;
+mod transcript;
+mod view;
+pub(crate) mod widgets;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use gpui::{
+    div, linear_color_stop, linear_gradient, point, prelude::*, relative, size, svg, Animation,
+    AnimationExt as _, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
+    EntityInputHandler, ExternalPaths, FocusHandle, FontStyle, FontWeight, FutureExt as _,
+    HighlightStyle, InteractiveText, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, ScrollHandle, SharedString, StrikethroughStyle, StyledText, Task, UTF16Selection, Window,
+};
+use serde_json::{json, Value};
+
+use crate::{
+    acp::{Acp, Agent, AuthMethod, Incoming, AUTH_REQUIRED},
+    actions::*,
+    app_state::*,
+    blank_workspace, browser, browser_mcp,
+    compose::{self, Attachment, Completion, Kind, Trigger},
+    cookie_import, docks,
+    editor::{self, Editor, EditorHost, PromptElement, Unit},
+    ext_panel, extensions, file_icons, inbox, keymap, mcp, md, media, open_main_window, panels,
+    registry, remote, run, select, session, shell, swipe, terminal,
+    theme::{self, px, rgb, rgba, Appearance},
+    themes,
+    ui::*,
+    wake, workbench,
+};
+
+pub(crate) use format::*;
+pub(crate) use layout::*;
+pub(crate) use model::*;
+pub(crate) use widgets::*;
+
+pub(crate) struct Gx {
+    pub(crate) remote_host: Option<remote::Host>,
+    pub(crate) workspace: PathBuf,
+    /// What the title shows for this folder: "project" or "project › task".
+    pub(crate) place: String,
+    /// Whether this is the project or task in front; the others keep
+    /// working out of sight.
+    pub(crate) shown: bool,
+    /// Where this view's pane is in the window, in window pixels. Set by
+    /// the shell before each draw; empty means the whole window.
+    pub(crate) pane: Bounds<Pixels>,
+    /// Whether this pane has the keyboard, and whether there are others.
+    pub(crate) pane_focused: bool,
+    pub(crate) pane_multi: bool,
+    pub(crate) pane_zoomed: bool,
+    /// The window's size in window pixels, as of the last draw.
+    pub(crate) window_size: (f32, f32),
+    pub(crate) agent: Agent,
+    pub(crate) acp: Option<Acp>,
+    pub(crate) status: Status,
+    pub(crate) pending: HashMap<u64, Pending>,
+    pub(crate) session_id: Option<String>,
+    /// A conversation from the last launch to reopen once the agent starts.
+    pub(crate) restore_session: Option<String>,
+    /// The model and effort the conversation being opened was using, until
+    /// the agent is back on them.
+    pub(crate) wanted: Option<session::Choice>,
+    /// That conversation is loading; if it can't, a fresh one starts instead.
+    pub(crate) restoring: bool,
+    /// A message being left out (start-up chatter), so its later chunks are too.
+    pub(crate) muted_msg: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) turns: Vec<Turn>,
+    pub(crate) active: usize,
+    pub(crate) replaying: bool,
+    pub(crate) last_user_msg: Option<String>,
+
+    pub(crate) models: Vec<ModelOption>,
+    pub(crate) model: Option<String>,
+    pub(crate) model_menu: bool,
+    pub(crate) flash: Option<(String, Instant)>,
+    pub(crate) modes: Vec<ModeOption>,
+    pub(crate) mode: Option<String>,
+    /// The agent lists modes the older way (session/set_mode), not as a config option.
+    pub(crate) legacy_modes: bool,
+    /// The agent lists models in the older `models` field, set with `session/set_model`.
+    pub(crate) legacy_models: bool,
+    /// Reasoning effort, when the agent lets you choose it.
+    pub(crate) effort: Option<ConfigSelect>,
+    /// Ways to log in the agent offered, and the terminal tab running one.
+    pub(crate) auth_methods: Vec<AuthMethod>,
+    pub(crate) auth_tab: Option<u64>,
+    pub(crate) can_list_sessions: bool,
+    pub(crate) can_load_sessions: bool,
+    pub(crate) mode_menu: bool,
+    pub(crate) can_read_images: bool,
+    pub(crate) commands: Vec<compose::Command>,
+    pub(crate) files: Option<Vec<String>>,
+    /// Saved conversations for `@` mentions, read when the menu opens.
+    pub(crate) chats: Vec<compose::ChatRef>,
+    /// Skills on disk for the `/` menu, read when it opens.
+    pub(crate) skills: Vec<compose::Command>,
+    /// Files, folders and chats picked from the `@` menu, shown as chips in
+    /// the prompt. Each is a token in the text, like `@theme.rs`.
+    pub(crate) mentions: Vec<Mention>,
+    pub(crate) completion: Option<Completion>,
+    pub(crate) completion_scroll: ScrollHandle,
+    pub(crate) attachments: Vec<Attachment>,
+
+    pub(crate) appearance: Appearance,
+    /// The colours of the Custom theme, and its editor in Settings.
+    pub(crate) custom_theme: theme::Palette,
+    pub(crate) picker: themes::Picker,
+    pub(crate) zoom: f32,
+    pub(crate) notify: bool,
+    pub(crate) window_active: bool,
+    /// A turn ended (or the agent failed) since this conversation was last
+    /// on screen: the inbox lists it as finished until you look.
+    pub(crate) unread: bool,
+    /// How many conversations in the window want you, for the inbox button.
+    /// Set by the shell before each draw.
+    pub(crate) inbox_count: usize,
+    /// The inbox sidebar is open. Set by the shell before each draw.
+    pub(crate) inbox_shown: bool,
+    /// The window's workspace cards or project switcher are over this pane.
+    pub(crate) covered: bool,
+    /// The inbox state last reported to the workspace (split chats only).
+    pub(crate) inbox_key: Option<inbox::Key>,
+    /// Context window use from the agent: (tokens used, window size).
+    pub(crate) context: Option<(u64, u64)>,
+    pub(crate) palette: Option<panels::Palette>,
+    pub(crate) query: Editor,
+    pub(crate) settings: bool,
+    /// The Extensions panel, shown in the settings overlay's place.
+    pub(crate) exts: extensions::Panel,
+    pub(crate) ext_panels: ext_panel::Panels,
+    pub(crate) cookie_import: cookie_import::Dialog,
+    pub(crate) agent_reg: registry::Panel,
+    pub(crate) editor_settings: workbench::EditorSettings,
+    pub(crate) code_search: panels::CodeSearch,
+    /// The keyboard shortcuts window, and the command waiting for new keys.
+    pub(crate) shortcuts: bool,
+    pub(crate) recording: Option<&'static str>,
+    pub(crate) shortcut_note: Option<String>,
+    pub(crate) confirm_delete: Option<String>,
+    /// Conversation names you've changed, by session id; kept in ~/.gx/titles.
+    pub(crate) titles: HashMap<String, String>,
+    /// Conversations deleted here that the agent can't delete itself.
+    pub(crate) hidden: Vec<String>,
+    pub(crate) can_delete_sessions: bool,
+    pub(crate) mcp_servers: Vec<mcp::Server>,
+    pub(crate) mcp_errors: Vec<String>,
+    pub(crate) mcp_state: mcp::State,
+    /// Which remote MCP transports the agent accepts (stdio always works).
+    pub(crate) mcp_http: bool,
+    pub(crate) mcp_sse: bool,
+    /// Open "Allow the agent to use <app>?" questions: id → where the answer goes.
+    pub(crate) desktop_asks: HashMap<u64, std::sync::mpsc::Sender<Result<String, String>>>,
+    pub(crate) next_desktop_ask: u64,
+    pub(crate) _subscriptions: Vec<gpui::Subscription>,
+    /// A notification to post once this batch of messages is handled.
+    pub(crate) pending_notice: Option<(String, String)>,
+    pub(crate) browser: browser::Browser,
+    /// The changes / files side panel.
+    pub(crate) bench: workbench::Workbench,
+    /// Width of the side panel (browser or workbench) once dragged, in points.
+    /// Where the tools sit, and the docks' sizes.
+    pub(crate) docks: docks::Docks,
+    /// A chat pane from Split: only a conversation, inside its workspace's
+    /// window. Its workspace (`host`) has the tools.
+    pub(crate) chat_only: bool,
+    /// Whether a split-off chat's pane runs up under its host's top bar.
+    pub(crate) under_bar: bool,
+    pub(crate) host: Option<gpui::WeakEntity<Gx>>,
+    /// The chat area, split between this conversation (0) and `split_chats`.
+    pub(crate) split_chats: Vec<(u64, gpui::Entity<Gx>)>,
+    pub(crate) chat_tree: shell::Node,
+    pub(crate) chat_focus: u64,
+    pub(crate) next_chat: u64,
+    /// Whether this view holds the keyboard, read each frame.
+    pub(crate) has_focus: bool,
+    /// A chat divider being dragged: which split, its axis, and its area in window points.
+    pub(crate) chat_drag: Option<(Vec<bool>, shell::Axis, shell::Rect)>,
+    pub(crate) term: terminal::Terminal,
+    pub(crate) remote: panels::RemotePicker,
+    pub(crate) run: run::Runner,
+    /// The built-in MCP server that lets the agent use the browser.
+    pub(crate) browser_mcp: Option<browser_mcp::Server>,
+
+    pub(crate) sidebar: bool,
+    pub(crate) all_history_folders: bool,
+    pub(crate) sessions: Vec<SessionRow>,
+    pub(crate) sessions_loading: bool,
+
+    pub(crate) quote: Option<Quote>,
+    /// Media in the Markdown file being previewed, with that file's path.
+    pub(crate) doc_media: std::cell::RefCell<(String, media::Cache)>,
+    /// Text selected in the turn on screen.
+    pub(crate) selection: select::Selection,
+    pub(crate) minimap_hovered: bool,
+    /// Which turn's dash the pointer is on in the left rail.
+    pub(crate) minimap_hover: Option<usize>,
+    pub(crate) minimap_card_hovered: bool,
+    pub(crate) editor: Editor,
+    pub(crate) caret_on: bool,
+    pub(crate) caret_since: Instant,
+    /// Sent prompts, oldest first, kept across launches in ~/.gx/history.
+    pub(crate) history: Vec<String>,
+    /// While browsing history with ↑/↓: how far back, and the draft to return to.
+    pub(crate) history_pos: Option<usize>,
+    pub(crate) history_stash: String,
+    pub(crate) copied: Option<(String, Instant)>,
+    pub(crate) follow: bool,
+    pub(crate) scroll: ScrollHandle,
+    pub(crate) focus: FocusHandle,
+    pub(crate) _ticker: Task<()>,
+    /// The working dot's opacity, stepped by `tick`.
+    pub(crate) pulse: f32,
+    pub(crate) pulse_since: Instant,
+}

@@ -11,9 +11,10 @@ use gpui::{
 
 use crate::{
     editor::{Editor, PromptElement},
-    save_state,
     theme::{self, from_hsv, px, rgb, rgba, to_hsv, Appearance, Palette},
-    Gx, ACCENT, BODY, HOVER_BG, INK, MUTED,
+    app_state::save_state,
+    chat::Gx,
+    ui::{ACCENT, BODY, HOVER_BG, INK, MUTED},
 };
 
 const SLOTS: [&str; 3] = ["Background", "Text", "Accent"];
@@ -108,7 +109,7 @@ impl Gx {
 
     fn choose_look(&mut self, a: Appearance, cx: &mut Context<Self>) {
         // The first visit to Custom starts from whatever is on screen now.
-        if a == Appearance::Custom && crate::load_state("theme_custom").is_none() {
+        if a == Appearance::Custom && crate::app_state::load_state("theme_custom").is_none() {
             if let Some(p) = theme::palette() {
                 self.custom_theme = p;
             }
@@ -423,7 +424,7 @@ impl Gx {
                     })),
             );
         }
-        crate::swing_in(
+        crate::ui::swing_in(
             div()
                 .flex()
                 .flex_col()

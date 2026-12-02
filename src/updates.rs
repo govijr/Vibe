@@ -15,10 +15,9 @@ use gpui::{div, prelude::*, AnyElement, App, FontWeight, Global, MouseButton, Sh
 use velopack::{sources::GithubSource, UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 use crate::{
-    line_icon,
     shell::Rect,
     theme::{px, rgb, rgba},
-    ACCENT, DANGER, HOVER_BG, INK, MUTED,
+    ui::{ACCENT, DANGER, HOVER_BG, INK, MUTED, line_icon},
 };
 
 /// The public, downloads-only repository whose GitHub Releases carry the Velopack

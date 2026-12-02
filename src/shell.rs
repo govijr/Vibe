@@ -34,10 +34,12 @@ use gpui::{
 };
 
 use crate::{
-    line_icon, load_state, menu_row, save_state, save_workspace,
     session::{Saved, SavedNode, SavedView},
     theme::{px, rgb, rgba},
-    inbox, Gx, Status, ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED,
+    inbox,
+    app_state::{load_state, save_state, save_workspace},
+    chat::{Gx, Status},
+    ui::{ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED, line_icon, menu_row},
 };
 
 /// What a `Gx` asks of the window around it.
@@ -872,7 +874,7 @@ impl Shell {
         // The top bar's left buttons again, in the same spot, so they stay
         // put while this is open; the inbox button closes it.
         let tools = self.view(self.focused).map(|v| v.gx.clone()).map(|gx| gx.update(cx, |g, cx| g.render_chat_tools(false, true, cx)));
-        let header = div().relative().flex_none().h(gpx(crate::LIGHTS_Y * 2.)).children(tools);
+        let header = div().relative().flex_none().h(gpx(crate::ui::LIGHTS_Y * 2.)).children(tools);
 
         let finished: Vec<_> = all.iter().filter(|e| e.state.group() == inbox::Group::Finished).map(|e| e.gx.clone()).collect();
         let title = div()
@@ -1028,10 +1030,10 @@ impl Shell {
                 this.inbox_key(ev, window, cx);
                 cx.stop_propagation();
             }))
-            .on_action(cx.listener(|this, _: &crate::ToggleInbox, window, cx| this.close_inbox(window, cx)))
-            .on_action(cx.listener(|this, _: &crate::ToggleHistory, window, cx| {
+            .on_action(cx.listener(|this, _: &crate::actions::ToggleInbox, window, cx| this.close_inbox(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::ToggleHistory, window, cx| {
                 this.close_inbox(window, cx);
-                window.dispatch_action(Box::new(crate::ToggleHistory), cx);
+                window.dispatch_action(Box::new(crate::actions::ToggleHistory), cx);
             }))
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 this.inbox = None;
@@ -1048,7 +1050,7 @@ impl Shell {
             .child(tabs)
             .child(list)
             .child(footer)
-            .with_animation("inbox-in", gpui::Animation::new(std::time::Duration::from_millis(crate::SWING_MS)), |el, t| {
+            .with_animation("inbox-in", gpui::Animation::new(std::time::Duration::from_millis(crate::ui::SWING_MS)), |el, t| {
                 el.opacity((t * 2.2).min(1.)).ml(px(-28. * (1. - crate::theme::swing(t))))
             });
         // Over anything a pane draws above itself.
@@ -1822,8 +1824,8 @@ impl Shell {
             // A frosted veil over the window, light or dark with the theme.
             .bg(rgba(0xffffffc4))
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &crate::NextWorkspace, window, cx| this.cycle(false, window, cx)))
-            .on_action(cx.listener(|this, _: &crate::PreviousWorkspace, window, cx| this.cycle(true, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::NextWorkspace, window, cx| this.cycle(false, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::PreviousWorkspace, window, cx| this.cycle(true, window, cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 match ev.keystroke.key.as_str() {
                     "escape" => this.cancel_cycler(window, cx),
@@ -2233,7 +2235,7 @@ impl Shell {
         let folder = path.to_path_buf();
         let actions_path = folder.clone();
         let machine = self.machine.clone();
-        let icon = crate::line_icon("icons/files.svg", if current { INK } else { MUTED });
+        let icon = crate::ui::line_icon("icons/files.svg", if current { INK } else { MUTED });
         let row = menu_row(ElementId::NamedInteger("folder".into(), index as u64), current)
             .flex()
             .items_center()
@@ -2321,7 +2323,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap_2p5()
-            .child(crate::line_icon("icons/branch.svg", if busy { ACCENT } else { MUTED }))
+            .child(crate::ui::line_icon("icons/branch.svg", if busy { ACCENT } else { MUTED }))
             .child(
                 div()
                     .flex_1()
@@ -2537,8 +2539,8 @@ impl Render for Shell {
             root = root.child(self.render_inbox(window, cx));
         }
         // ⌃Tab from the project switcher, which holds the keyboard itself.
-        root.on_action(cx.listener(|this, _: &crate::NextWorkspace, window, cx| this.cycle(false, window, cx)))
-            .on_action(cx.listener(|this, _: &crate::PreviousWorkspace, window, cx| this.cycle(true, window, cx)))
+        root.on_action(cx.listener(|this, _: &crate::actions::NextWorkspace, window, cx| this.cycle(false, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::PreviousWorkspace, window, cx| this.cycle(true, window, cx)))
     }
 }
 
@@ -2929,10 +2931,10 @@ fn card_preview(g: &Gx) -> AnyElement {
         );
     }
     let reply = turn.items.iter().rev().find_map(|i| match i {
-        crate::Item::Text { text, .. } if !text.trim().is_empty() => Some(text.clone()),
+        crate::chat::Item::Text { text, .. } if !text.trim().is_empty() => Some(text.clone()),
         _ => None,
     });
-    let steps = turn.items.iter().filter(|i| matches!(i, crate::Item::Tool(_))).count();
+    let steps = turn.items.iter().filter(|i| matches!(i, crate::chat::Item::Tool(_))).count();
     if let Some(reply) = reply {
         page = page.child(div().text_size(px(8.)).line_height(px(11.)).text_color(rgb(BODY)).overflow_hidden().child(clip(&reply, 260)));
     } else if steps > 0 {

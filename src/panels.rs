@@ -9,11 +9,14 @@ use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}
 
 use crate::{
     acp::Agent,
-    compose, mcp,
+    compose,
+    mcp,
     editor::PromptElement,
-    fade_in, menu_row, remote, save_state,
+    remote,
     theme::{self, px, rgb, rgba, Appearance},
-    Gx, Item, Pending, Status, ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED,
+    chat::{Gx, Item, Pending, Status},
+    app_state::save_state,
+    ui::{ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED, fade_in, menu_row},
 };
 
 pub struct Palette {
@@ -517,7 +520,7 @@ impl Gx {
         }
         for s in &self.sessions {
             let folder = s.cwd.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
-            let when = s.updated.as_deref().map(crate::relative_time).unwrap_or_default();
+            let when = s.updated.as_deref().map(crate::chat::relative_time).unwrap_or_default();
             out.push(Entry {
                 group: "Conversations",
                 label: s.title.clone(),
@@ -1378,9 +1381,9 @@ impl Gx {
     }
 
     fn set_builtin_browser(&mut self, on: bool) {
-        self.mcp_state.disabled.retain(|d| d != crate::BUILTIN_BROWSER);
+        self.mcp_state.disabled.retain(|d| d != crate::chat::BUILTIN_BROWSER);
         if !on {
-            self.mcp_state.disabled.push(crate::BUILTIN_BROWSER.to_string());
+            self.mcp_state.disabled.push(crate::chat::BUILTIN_BROWSER.to_string());
         }
         self.mcp_state.save();
         if let Some(server) = &self.browser_mcp { server.set_browser_enabled(on); }
@@ -1679,7 +1682,7 @@ pub fn post_notification(title: &str, body: &str) {
 }
 
 pub fn menus() -> Vec<Menu> {
-    use crate::*;
+    use crate::actions::*;
     vec![
         Menu {
             name: "gx".into(),

@@ -39,7 +39,8 @@ use crate::{
     browser_mcp::Call,
     compose::Attachment,
     theme::{self, px, rgb, rgba},
-    Gx, ACCENT, FAINT, HOVER_BG, INK, MUTED,
+    chat::Gx,
+    ui::{ACCENT, FAINT, HOVER_BG, INK, MUTED},
 };
 
 const FONT: &str = crate::platform::MONO_FONT;

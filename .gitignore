@@ -3,3 +3,4 @@
 /site/waitlist*.csv
 /site/invites*.csv
 __pycache__/
+.DS_Store

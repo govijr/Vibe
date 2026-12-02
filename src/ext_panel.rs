@@ -31,7 +31,8 @@ use crate::{
     browser::rect_of,
     docks::Tool,
     theme::{px, rgb, rgba},
-    Gx, ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED,
+    chat::Gx,
+    ui::{ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED},
 };
 
 // ---------- theme ----------

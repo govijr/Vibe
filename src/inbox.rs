@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use gpui::{App, Entity};
 
-use crate::{clip, Gx, Item, Status};
+use crate::chat::{clip, Gx, Item, Status};
 
 /// Where an agent stands, from your side of it.
 #[derive(Clone, Debug, PartialEq)]

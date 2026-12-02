@@ -33,7 +33,8 @@ use crate::{
     browser_mcp::{self, Call},
     editor::{Editor, PromptElement},
     theme::{px, rgb, rgba},
-    Gx, ACCENT, BODY, FAINT, HOVER_BG, INK, MUTED,
+    chat::Gx,
+    ui::{ACCENT, BODY, FAINT, HOVER_BG, INK, MUTED},
 };
 
 /// What a web view reports. Its callbacks run on the main thread but

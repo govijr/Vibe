@@ -13,9 +13,10 @@ use gpui::{div, prelude::*, AnyElement, Context, CursorStyle, MouseButton, Rende
 use serde_json::{json, Value};
 
 use crate::{
-    load_state, save_state,
     theme::{px, rgb, rgba},
-    Gx, ACCENT, FAINT, INK, MUTED,
+    app_state::{load_state, save_state},
+    chat::Gx,
+    ui::{ACCENT, FAINT, INK, MUTED},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
