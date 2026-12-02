@@ -13,9 +13,9 @@ use crate::{
     cookies::{self, Profile, Site},
     editor::{Editor, PromptElement},
     extensions::pill,
-    fade_in,
     theme::{px, rgb, rgba},
-    Gx, ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED,
+    chat::Gx,
+    ui::{ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED, fade_in},
 };
 
 /// The most sites listed at once; the filter finds the rest.

@@ -1,0 +1,404 @@
+//! Drawing the settings card: general, editor and MCP settings, and the context meter.
+
+use super::*;
+
+impl Gx {
+    pub fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.cookie_import.open {
+            return self.render_cookie_import(cx);
+        }
+        if self.exts.open {
+            return self.render_extensions(cx);
+        }
+        if self.agent_reg.open {
+            return self.render_agent_registry(cx);
+        }
+        let width = 620_f32.min((self.window_size.0 / self.zoom - 40.).max(0.));
+        let padding = if width < 420. { 16. } else { 24. };
+        let content_width = (width - 2. * padding - 2.).max(0.);
+
+        let size = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(segment("zoom-out".into(), "A−", false).on_click(cx.listener(|this, _, _, cx| {
+                this.set_zoom(theme::step_zoom(false), cx)
+            })))
+            .child(div().w(px(52.)).text_center().text_color(rgb(BODY)).child(format!("{}%", (self.zoom * 100.).round())))
+            .child(segment("zoom-in".into(), "A+", false).on_click(cx.listener(|this, _, _, cx| {
+                this.set_zoom(theme::step_zoom(true), cx)
+            })));
+        let notify = div()
+            .flex()
+            .gap_1()
+            .child(segment("notify-on".into(), "On", self.notify).on_click(cx.listener(|this, _, _, cx| {
+                this.set_notify(true);
+                cx.notify();
+            })))
+            .child(segment("notify-off".into(), "Off", !self.notify).on_click(cx.listener(|this, _, _, cx| {
+                this.set_notify(false);
+                cx.notify();
+            })));
+        let mut agents = div().flex().flex_wrap().gap_1();
+        for a in Agent::all() {
+            let selected = a.id() == self.agent.id();
+            agents = agents.child(segment(ElementId::Name(format!("agent-{}", a.id()).into()), a.label(), selected).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.set_agent(a.clone());
+                    cx.notify();
+                }),
+            ));
+        }
+        let folder = div()
+            .id("settings-folder")
+            .text_color(rgb(BODY))
+            .hover(|s| s.text_color(rgb(INK)))
+            .cursor_pointer()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(format!("{}  ·  Change {}", self.workspace.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(), crate::keymap::hint("OpenFolder")))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settings = false;
+                this.choose_folder(cx);
+                cx.notify();
+            }));
+        let context = match self.context {
+            Some((used, size)) => format!("{} of {} tokens", short_count(used), short_count(size)),
+            None => "Shows after the first reply".into(),
+        };
+
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .px(px(padding))
+            .h(px(46.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(INK))
+                    .child("Settings"),
+            )
+            .child(
+                self.topbar_icon("settings-close", "icons/close.svg", false, false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings = false;
+                        cx.notify();
+                    })),
+            );
+        let body = div()
+            .id("settings-body")
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(padding))
+            .pt(px(4.))
+            .pb(px(20.))
+            .child(settings_heading("Appearance").mb_2())
+            .child(self.render_theme_settings(content_width, cx))
+            .child(settings_row("Text size").mt_2().child(size))
+            .child(settings_section().child(settings_heading("General"))
+                .child(settings_row("Notify when done").child(notify))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(MUTED))
+                        .child("Notifications appear when a reply finishes or needs your OK while gx is in the background."),
+                )
+                .child(settings_row("Agent").child(agents))
+                .child(settings_row("Folder").child(folder))
+                .child(
+                    settings_row("Keyboard shortcuts").child(
+                        div()
+                            .id("settings-shortcuts")
+                            .text_color(rgb(ACCENT))
+                            .hover(|s| s.text_color(rgb(INK)))
+                            .cursor_pointer()
+                            .child("Customize…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_shortcuts();
+                                cx.notify();
+                            })),
+                    ),
+                )
+                .child(settings_row("Context used").child(div().text_color(rgb(BODY)).child(context))))
+            .child(self.render_editor_settings(cx))
+            .child(self.render_mcp_settings(cx));
+
+        let card = div()
+            .id("settings")
+            .w(px(width))
+            .max_h(gpui::px((self.window_size.1 - 48.).max(0.)))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .rounded_xl()
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(rgba(0x00000013))
+            .shadow_lg()
+            .occlude()
+            .text_size(px(11.5))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.settings = false;
+                cx.notify();
+            }))
+            .child(header)
+            .child(body);
+        self.overlay(fade_in(card, "settings-in".into()).into_any_element(), None)
+    }
+
+    pub(super) fn render_editor_settings(&self, cx: &mut Context<Self>) -> gpui::Div {
+        use crate::workbench::{AutoSave, Indentation};
+
+        let settings = self.editor_settings;
+        settings_section()
+            .child(settings_heading("Editor"))
+            .child(editor_setting_row("auto-save", "Auto Save", settings.auto_save, &[
+                ("When leaving file", AutoSave::OnNavigation),
+                ("After 1 second", AutoSave::AfterDelay),
+            ], cx, |s, value| s.auto_save = value))
+            .child(editor_setting_row("indentation", "Indentation", settings.indentation, &[
+                ("Detect", Indentation::Detect),
+                ("2 spaces", Indentation::TwoSpaces),
+                ("4 spaces", Indentation::FourSpaces),
+                ("Tabs", Indentation::Tabs),
+            ], cx, |s, value| s.indentation = value))
+            .child(editor_setting_row("line-numbers", "Line numbers", settings.line_numbers, &[
+                ("On", true), ("Off", false),
+            ], cx, |s, value| s.line_numbers = value))
+            .child(editor_setting_row("word-wrap", "Word wrap", settings.word_wrap, &[
+                ("On", true), ("Off", false),
+            ], cx, |s, value| s.word_wrap = value))
+            .child(editor_setting_row("auto-pairs", "Auto-close pairs", settings.auto_pairs, &[
+                ("On", true), ("Off", false),
+            ], cx, |s, value| s.auto_pairs = value))
+    }
+}
+
+impl Gx {
+    pub(crate) fn render_mcp_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut col = settings_section();
+        col = col.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(settings_heading("Tools (MCP servers)"))
+                .child(
+                    div()
+                        .id("edit-mcp")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_color(rgb(MUTED))
+                        .hover(|s| s.text_color(rgb(INK)).bg(rgb(HOVER_BG)))
+                        .cursor_pointer()
+                        .child("Edit servers…")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.edit_mcp(cx);
+                            cx.notify();
+                        })),
+                ),
+        );
+        // gx's own browser tools come first.
+        let on = self.builtin_browser_on();
+        let detail = if matches!(self.status, Status::Ready) && !self.mcp_http {
+            format!("{} can't connect to it", self.agent.label())
+        } else {
+            "Lets the agent open, read, click and type in the browser panel".to_string()
+        };
+        col = col.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .min_h(px(38.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(div().text_color(rgb(BODY)).child("Browser"))
+                                .child(div().px_1().rounded_sm().bg(rgb(HOVER_BG)).text_size(px(10.)).text_color(rgb(MUTED)).child("built in")),
+                        )
+                        .child(div().text_size(px(11.)).text_color(rgb(FAINT)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(detail)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(segment("builtin-browser-on".into(), "On", on).on_click(cx.listener(|this, _, _, cx| {
+                            this.set_builtin_browser(true);
+                            cx.notify();
+                        })))
+                        .child(segment("builtin-browser-off".into(), "Off", !on).on_click(cx.listener(|this, _, _, cx| {
+                            this.set_builtin_browser(false);
+                            cx.notify();
+                        }))),
+                ),
+        );
+        // Computer use: off until turned on, and asks before touching each app.
+        let desktop_on = self.desktop_on();
+        let installed = crate::desktop::find_bin().is_some();
+        let detail = if !installed {
+            format!("Needs agent-desktop: {}", crate::desktop::INSTALL_HINT)
+        } else if matches!(self.status, Status::Ready) && !self.mcp_http {
+            format!("{} can't connect to it", self.agent.label())
+        } else {
+            "Lets the agent see and use other apps. It asks you before touching each one".to_string()
+        };
+        col = col.child(builtin_row("desktop", "Computer use", detail, desktop_on, cx, |this, on| {
+            save_state("desktop", if on { "on" } else { "off" });
+            this.apply_desktop_setting();
+        }));
+        if desktop_on {
+            col = col.child(builtin_row(
+                "desktop-headed",
+                "Real mouse and keyboard",
+                "Off: the agent works through accessibility only, without moving your pointer".into(),
+                self.desktop_headed(),
+                cx,
+                |this, on| {
+                    save_state("desktop_headed", if on { "on" } else { "off" });
+                    this.apply_desktop_setting();
+                },
+            ));
+        }
+        if self.mcp_servers.is_empty() && self.mcp_errors.is_empty() {
+            col = col.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(relative(1.5))
+                    .text_color(rgb(FAINT))
+                    .child("Add your own with Edit servers… Every agent gets the same tools."),
+            );
+        }
+        for (i, server) in self.mcp_servers.iter().enumerate() {
+            let allowed = self.mcp_state.is_allowed(server, &self.workspace);
+            let on = self.mcp_state.is_on(server, &self.workspace);
+            let unsupported = match &server.spec {
+                mcp::Spec::Stdio { .. } => false,
+                mcp::Spec::Http { sse, .. } => matches!(self.status, Status::Ready) && !(if *sse { self.mcp_sse } else { self.mcp_http }),
+            };
+            let mut name = div().flex().items_center().gap_1p5().child(div().text_color(rgb(BODY)).child(server.name.clone()));
+            if server.source == mcp::Source::Project {
+                name = name.child(
+                    div().px_1().rounded_sm().bg(rgb(HOVER_BG)).text_size(px(10.)).text_color(rgb(MUTED)).child("this project"),
+                );
+            }
+            let detail = if unsupported {
+                format!("{} can't connect to this kind of server", self.agent.label())
+            } else {
+                server.summary()
+            };
+            let ix = i;
+            let control = if allowed {
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(segment(ElementId::NamedInteger("mcp-on".into(), i as u64), "On", on).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.toggle_mcp(ix, true);
+                            cx.notify();
+                        },
+                    )))
+                    .child(segment(ElementId::NamedInteger("mcp-off".into(), i as u64), "Off", !on).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.toggle_mcp(ix, false);
+                            cx.notify();
+                        },
+                    )))
+                    .into_any_element()
+            } else {
+                segment(ElementId::NamedInteger("mcp-allow".into(), i as u64), "Allow", false)
+                    .text_color(rgb(ACCENT))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_mcp(ix, true);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            };
+            let open = (server.source == mcp::Source::Global && self.ext_panels.installed.contains_key(&server.name)).then(|| {
+                let id = server.name.clone();
+                segment(ElementId::NamedInteger("mcp-open".into(), i as u64), "Open", false)
+                    .text_color(rgb(ACCENT))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_ext_from_card(&id);
+                        cx.notify();
+                    }))
+            });
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .min_h(px(38.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(name)
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(if unsupported { DANGER } else { FAINT }))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(detail),
+                            ),
+                    )
+                    .children(open)
+                    .child(control),
+            );
+        }
+        for e in &self.mcp_errors {
+            col = col.child(div().text_size(px(11.)).text_color(rgb(DANGER)).child(e.clone()));
+        }
+        {
+            col = col.child(
+                div()
+                    .pt_1()
+                    .text_size(px(11.))
+                    .text_color(rgb(FAINT))
+                    .child("Browser access turns off immediately. Other connection changes apply to your next conversation. Project servers stay off until you allow them."),
+            );
+        }
+        col.into_any_element()
+    }
+}
+
+impl Gx {
+    /// "62% context" near the model picker once the window is half full.
+    pub fn render_context_meter(&self) -> Option<AnyElement> {
+        let (used, size) = self.context?;
+        if size == 0 {
+            return None;
+        }
+        let ratio = used as f64 / size as f64;
+        if ratio < 0.5 {
+            return None;
+        }
+        let color = if ratio >= 0.85 { DANGER } else { 0xa5a5aa };
+        Some(
+            div()
+                .px_2()
+                .py_1()
+                .text_size(px(11.5))
+                .text_color(rgb(color))
+                .child(format!("{}% context", (ratio * 100.).round()))
+                .into_any_element(),
+        )
+    }
+}

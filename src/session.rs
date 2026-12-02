@@ -145,16 +145,16 @@ impl Choice {
 
     /// What `session` was using, if it was with this agent.
     pub fn load(session: &str, agent: &str) -> Option<Choice> {
-        let choice: Choice = serde_json::from_str(&crate::load_state(&Self::file(session))?).ok()?;
+        let choice: Choice = serde_json::from_str(&crate::app_state::load_state(&Self::file(session))?).ok()?;
         (choice.agent == agent).then_some(choice)
     }
 
     pub fn save(&self, session: &str) {
-        crate::save_state(&Self::file(session), &serde_json::to_string(self).unwrap_or_default());
+        crate::app_state::save_state(&Self::file(session), &serde_json::to_string(self).unwrap_or_default());
     }
 
     pub fn forget(session: &str) {
-        if let Some(file) = crate::state_file(&Self::file(session)) {
+        if let Some(file) = crate::app_state::state_file(&Self::file(session)) {
             let _ = std::fs::remove_file(file);
         }
     }
@@ -183,7 +183,7 @@ pub enum Step {
 
 impl Saved {
     pub fn load() -> Option<Saved> {
-        let text = crate::load_state(FILE)?;
+        let text = crate::app_state::load_state(FILE)?;
         serde_json::from_str::<Saved>(&text).ok().filter(|s| !s.views.is_empty())
     }
 
@@ -192,13 +192,13 @@ impl Saved {
     }
 
     pub fn write(json: &str) {
-        crate::save_state(FILE, json);
+        crate::app_state::save_state(FILE, json);
     }
 }
 
 // ---------- what a workspace saves and how it comes back ----------
 
-impl crate::Gx {
+impl crate::chat::Gx {
     pub(crate) fn saved_chat(&self) -> SavedChat {
         SavedChat {
             agent: Some(self.agent.id().to_string()),

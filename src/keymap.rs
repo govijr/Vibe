@@ -8,7 +8,8 @@ use std::collections::HashMap;
 
 use gpui::{KeyBinding, Keystroke};
 
-use crate::*;
+use crate::actions::*;
+use crate::app_state::{load_state, save_state};
 
 /// Where a shortcut works.
 #[derive(Clone, Copy, PartialEq, Eq)]

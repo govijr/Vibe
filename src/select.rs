@@ -10,7 +10,10 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use gpui::{canvas, div, point, prelude::*, size, AnyElement, AvailableSpace, Context, Pixels, Point, StyledText, TextLayout};
 
-use crate::{theme::px, Gx};
+use crate::{
+    theme::px,
+    chat::Gx,
+};
 
 /// Item in the turn (0 is the prompt), block in the item, line or cell in the block.
 pub type Key = (usize, usize, usize);
@@ -192,7 +195,7 @@ impl Gx {
 }
 
 fn floor(text: &str, ix: usize) -> usize {
-    crate::floor_boundary(text, ix.min(text.len()))
+    crate::chat::floor_boundary(text, ix.min(text.len()))
 }
 
 /// The part of the block at `key` that `span` covers.

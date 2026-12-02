@@ -1,0 +1,604 @@
+//! Opening and closing the panel, the file tree's edits, and polling git.
+
+use super::*;
+
+impl Gx {
+    pub fn toggle_workbench(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.bench.open && self.bench.tab() == tab {
+            self.close_workbench();
+        } else {
+            self.open_workbench(tab, cx);
+        }
+    }
+
+    pub fn reset_code_horizontal_scroll(&mut self) {
+        let offset = self.bench.file.code_scroll.offset();
+        self.bench.file.code_scroll.set_offset(gpui::point(px(0.), offset.y));
+        self.bench.file.code.reveal = self.bench.editing_code;
+    }
+
+    pub fn open_workbench(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.bench.file_menu = None;
+        self.make_room(crate::docks::Tool::Workbench);
+        self.bench.open = true;
+        self.bench.tab = Some(tab);
+        if tab == Tab::Files {
+            if self.bench.tree.is_none() {
+                self.load_tree(cx);
+            } else if self.remote_host.is_none() {
+                self.read_file_tree(self.bench.tree_dirs.clone(), cx);
+            }
+        }
+        if tab != Tab::Files {
+            self.bench.editing_code = false;
+        }
+        self.poll_git(cx);
+    }
+
+    pub fn close_workbench(&mut self) {
+        self.bench.file_menu = None;
+        self.save_file();
+        self.bench.open = false;
+        self.bench.editing_message = false;
+        self.bench.editing_code = false;
+        self.bench.confirm = None;
+        self.bench.commit_menu = false;
+    }
+
+    /// Forget everything about the old folder when the workspace changes.
+    pub fn reset_workbench(&mut self) {
+        self.dismiss_palette_file_search();
+        let open = self.bench.open;
+        let tab = self.bench.tab;
+        self.bench = Workbench {
+            open,
+            tab,
+            file_epoch: self.bench.file_epoch + 1,
+            tree_revision: self.bench.tree_revision + 1,
+            ..Default::default()
+        };
+    }
+
+    pub(super) fn load_tree(&mut self, cx: &mut Context<Self>) {
+        self.read_file_tree(None, cx);
+    }
+
+    pub(super) fn read_file_tree(&mut self, previous: Option<Arc<TreeDirectories>>, cx: &mut Context<Self>) {
+        if self.bench.loading_tree {
+            return;
+        }
+        self.bench.tree_requested = true;
+        self.bench.loading_tree = true;
+        let dir = Directory::from_view(self);
+        let revision = self.bench.tree_revision;
+        cx.spawn(async move |this, cx| {
+            let source = dir.clone();
+            let result = cx.background_executor().spawn(async move {
+                let (listing, dirs) = if dir.host.is_some() {
+                    (dir.remote_listing("", compose::LIST_LIMIT)?, None)
+                } else if let Some((paths, dirs)) = scan_local_tree(&dir.path, previous.as_deref()) {
+                    // Local folders aren't listed in parts; just say the list is incomplete.
+                    let partial = if paths.len() >= compose::LIST_LIMIT { HashSet::from([String::new()]) } else { HashSet::new() };
+                    (Listing { paths, partial }, Some(Arc::new(dirs)))
+                } else {
+                    return Ok(None);
+                };
+                let refs: Vec<&str> = listing.paths.iter().map(String::as_str).collect();
+                Ok::<_, String>(Some((build_tree(&refs), listing, dirs)))
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.bench.tree_revision != revision || Directory::from_view(this) != source {
+                    return;
+                }
+                this.bench.loading_tree = false;
+                this.bench.last_tree_check = Some(Instant::now());
+                if source.host.is_none() {
+                    crate::wake::poke();
+                }
+                match result {
+                    Ok(Some((tree, listing, dirs))) => {
+                        this.bench.tree = Some(tree);
+                        this.bench.tree_partial = listing.partial;
+                        this.bench.tree_paths = if source.host.is_some() { listing.paths } else { Vec::new() };
+                        this.bench.tree_dirs = dirs;
+                        this.load_open_partial_dirs(cx);
+                    }
+                    Ok(None) => return,
+                    Err(error) => this.set_notice(error),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    /// Lists open folders the remote tree has only in part, each on its own.
+    pub(super) fn load_open_partial_dirs(&mut self, cx: &mut Context<Self>) {
+        let b = &self.bench;
+        let mut open: Vec<String> = b.tree_partial.iter()
+            .filter(|dir| !dir.is_empty() && b.dirs_open.contains(*dir) && !b.tree_loading_dirs.contains(*dir))
+            .cloned().collect();
+        // A folder's own listing covers its subfolders; they get theirs after.
+        open.sort();
+        open.dedup_by(|later, earlier| later.starts_with(&format!("{earlier}/")));
+        for dir in open {
+            self.load_tree_dir(dir, cx);
+        }
+    }
+
+    /// Lists one folder of the remote tree on its own, filling in what the
+    /// workspace listing left out.
+    pub(super) fn load_tree_dir(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.remote_host.is_none() || !self.bench.tree_loading_dirs.insert(path.clone()) {
+            return;
+        }
+        let dir = Directory::from_view(self);
+        let revision = self.bench.tree_revision;
+        cx.spawn(async move |this, cx| {
+            let source = dir.clone();
+            let sub = path.clone();
+            let result = cx.background_executor().spawn(async move { dir.remote_listing(&sub, compose::LIST_LIMIT) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.bench.tree_revision != revision || Directory::from_view(this) != source {
+                    return;
+                }
+                this.bench.tree_loading_dirs.remove(&path);
+                match result {
+                    Ok(listing) => {
+                        merge_listing(&mut this.bench.tree_paths, &mut this.bench.tree_partial, &path, listing);
+                        let refs: Vec<&str> = this.bench.tree_paths.iter().map(String::as_str).collect();
+                        this.bench.tree = Some(build_tree(&refs));
+                        this.load_open_partial_dirs(cx);
+                    }
+                    Err(error) => {
+                        // Don't try again on every open; Refresh lists everything anew.
+                        this.bench.tree_partial.remove(&path);
+                        this.set_notice(error);
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(super) fn refresh_file_tree(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_file_tree();
+        self.bench.last_poll = None;
+        self.load_tree(cx);
+    }
+
+    pub(super) fn invalidate_file_tree(&mut self) {
+        self.bench.tree_revision += 1;
+        self.bench.loading_tree = false;
+        self.bench.tree_requested = false;
+        self.bench.tree_dirs = None;
+        self.bench.last_tree_check = None;
+        self.bench.tree_loading_dirs.clear();
+    }
+
+    pub(super) fn next_file_tree_check(&self) -> Option<Instant> {
+        (self.remote_host.is_none() && self.shown && self.bench.open
+            && self.bench.tab() == Tab::Files && self.bench.tree.is_some() && !self.bench.loading_tree)
+            .then(|| self.bench.last_tree_check.map_or_else(Instant::now, |t| t + FILE_TREE_CHECK_INTERVAL))
+    }
+
+    pub fn dismiss_file_menu(&mut self) -> bool {
+        self.bench.file_menu.take().is_some()
+    }
+
+    pub(super) fn begin_file_name(&mut self, edit: FileNameEdit) {
+        if self.bench.file_busy {
+            return;
+        }
+        let name = match &edit {
+            FileNameEdit::Rename(path) => file_name(path).to_string(),
+            _ => String::new(),
+        };
+        self.bench.file_error = None;
+        self.open_palette(crate::panels::PaletteMode::FileName(edit), &name);
+    }
+
+    pub fn submit_file_name(&mut self, edit: FileNameEdit, cx: &mut Context<Self>) {
+        if self.bench.file_busy {
+            return;
+        }
+        if edit == FileNameEdit::NewBranch {
+            self.create_branch(self.query.text.trim().to_string(), cx);
+            return;
+        }
+        let name = &self.query.text;
+        let change = match &edit {
+            FileNameEdit::NewBranch => return,
+            FileNameEdit::NewFile(parent) => named_child(parent, name).map(|path| FileChange::Create { path, directory: false }),
+            FileNameEdit::NewFolder(parent) => named_child(parent, name).map(|path| FileChange::Create { path, directory: true }),
+            FileNameEdit::Rename(path) if file_name(path) == name => {
+                self.palette = None;
+                return;
+            }
+            FileNameEdit::Rename(path) => named_child(parent_path(path), name).map(|to| FileChange::Rename { from: path.clone(), to }),
+        };
+        match change {
+            Ok(change) => self.apply_file_change(change, Some(edit), cx),
+            Err(error) => self.bench.file_error = Some(error),
+        }
+    }
+
+    pub(super) fn delete_tree_item(&mut self, path: String, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if self.bench.file_busy {
+            return;
+        }
+        let dir = Directory::from_view(self);
+        let remote = dir.host.is_some();
+        let title = if remote { "Permanently delete" } else { "Move to Trash" };
+        let action = if remote { "Delete" } else { "Move to Trash" };
+        let answer = window.prompt(gpui::PromptLevel::Warning, &format!("{title} “{}”?", file_name(&path)),
+            Some(&path), &["Cancel", action], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await.ok() == Some(1) {
+                let _ = this.update(cx, |this, cx| {
+                    if Directory::from_view(this) == dir {
+                        this.apply_file_change(FileChange::Delete(path), None, cx);
+                    }
+                });
+            }
+        }).detach();
+    }
+
+    pub(super) fn apply_file_change(&mut self, change: FileChange, edit: Option<FileNameEdit>, cx: &mut Context<Self>) {
+        if self.bench.file_busy {
+            return;
+        }
+        let old_path = match &change {
+            FileChange::Rename { from, .. } | FileChange::Delete(from) => Some(from.as_str()),
+            _ => None,
+        };
+        let affects_editor = matches!(self.bench.doc, Some(Doc::File))
+            && old_path.is_some_and(|from| self.bench.file.viewing.as_ref().is_some_and(|v| path_within(&v.path, from)));
+        if old_path.is_some_and(|path| !self.save_tabs_before_change(Some(path))) {
+            if edit.is_some() {
+                self.bench.file_error = Some("Save the open file before renaming it.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let was_editing = self.bench.editing_code && affects_editor;
+        if affects_editor {
+            self.bench.blur();
+        }
+        self.bench.file_busy = true;
+        if old_path.is_some() {
+            self.bench.file_epoch += 1;
+        }
+        self.bench.file_error = None;
+        self.bench.file_request += 1;
+        let dir = Directory::from_view(self);
+        cx.spawn(async move |this, cx| {
+            let source = dir.clone();
+            let (change, result) = cx.background_executor().spawn(async move {
+                let result = dir.change_file(&change);
+                (change, result)
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                if Directory::from_view(this) != source {
+                    return;
+                }
+                this.bench.file_busy = false;
+                if was_editing && matches!(this.bench.doc, Some(Doc::File)) {
+                    this.bench.editing_code = true;
+                }
+                let prompt_open = matches!(this.palette.as_ref().map(|p| &p.mode),
+                    Some(crate::panels::PaletteMode::FileName(current)) if Some(current) == edit.as_ref());
+                match result {
+                    Ok(()) => {
+                        if prompt_open {
+                            this.palette = None;
+                        }
+                        this.finish_file_change(change, cx);
+                    }
+                    Err(error) if prompt_open => this.bench.file_error = Some(error),
+                    Err(error) => this.set_notice(error),
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    pub(super) fn finish_file_change(&mut self, change: FileChange, cx: &mut Context<Self>) {
+        match change {
+            FileChange::Create { path, directory } => {
+                let mut parent = if directory { &path[..] } else { parent_path(&path) };
+                while !parent.is_empty() {
+                    self.bench.dirs_open.insert(parent.to_string());
+                    parent = parent_path(parent);
+                }
+                if !directory {
+                    self.view_file(&path, cx);
+                }
+            }
+            FileChange::Rename { from, to } => {
+                let remap = |path: &str| format!("{to}{}", &path[from.len()..]);
+                self.bench.dirs_open = self.bench.dirs_open.drain().map(|path| {
+                    if path_within(&path, &from) { remap(&path) } else { path }
+                }).collect();
+                for file in self.bench.files_mut() {
+                    if let Some(v) = file.viewing.as_mut().filter(|v| path_within(&v.path, &from)) {
+                        v.path = remap(&v.path);
+                        v.lang = lang_for(&v.path);
+                    }
+                }
+                if matches!(&self.bench.doc, Some(Doc::Diff { change, .. }) if path_within(&change.path, &from)) {
+                    self.close_doc();
+                }
+            }
+            FileChange::Delete(path) => {
+                self.bench.dirs_open.retain(|open| !path_within(open, &path));
+                self.bench.file_tabs.retain(|_, file| !file.path().is_some_and(|file| path_within(file, &path)));
+                if self.bench.file.path().is_some_and(|file| path_within(file, &path)) {
+                    self.remove_file_tab(self.bench.file.id);
+                }
+                if matches!(&self.bench.doc, Some(Doc::Diff { change, .. }) if path_within(&change.path, &path)) {
+                    self.close_doc();
+                }
+            }
+        }
+        self.refresh_file_tree(cx);
+    }
+
+    pub(super) fn set_notice(&mut self, text: impl Into<String>) {
+        self.bench.notice = Some((text.into(), Instant::now()));
+    }
+
+    /// Called every frame: polls git, follows the open file on disk, and
+    /// clears old notices.
+    pub fn tick_workbench(&mut self, cx: &mut Context<Self>) {
+        let remote = self.remote_host.is_some();
+        self.tick_file_tabs(cx);
+        let every = if self.bench.open && !remote { Duration::from_millis(2000) } else { Duration::from_millis(8000) };
+        // Nobody sees git status in a background window; activating it pokes the tick.
+        if self.window_active && (!remote || (self.shown && self.bench.open)) && self.bench.last_poll.is_none_or(|t| t.elapsed() >= every) {
+            self.poll_git(cx);
+        }
+        if self.bench.notice.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(5)) {
+            self.bench.notice = None;
+            cx.notify();
+        }
+        // Files showing with no list (the folder changed under it, or a
+        // conversation reopened at launch): read it.
+        if self.bench.open && self.bench.tab == Some(Tab::Files) && self.bench.tree.is_none() && !self.bench.tree_requested {
+            self.load_tree(cx);
+            cx.notify();
+        }
+        if self.next_file_tree_check().is_some_and(|due| due <= Instant::now()) {
+            self.read_file_tree(self.bench.tree_dirs.clone(), cx);
+        }
+        if remote {
+            return;
+        }
+        // Pick up edits made on disk (by the agent, say) while there are none here.
+        let due = self.bench.last_disk_check.is_none_or(|t| t.elapsed() > Duration::from_millis(1500));
+        if let (true, true, Some(v)) = (due, self.window_active, &self.bench.file.viewing) {
+            self.bench.last_disk_check = Some(Instant::now());
+            let path = self.workspace.join(&v.path);
+            let now = mtime(&path);
+            if now != self.bench.file.mtime && v.note.is_none() && !self.bench.file.dirty() {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    let mut at = self.bench.file.code.cursor().min(text.len());
+                    while !text.is_char_boundary(at) {
+                        at -= 1;
+                    }
+                    self.bench.file.code.set_text(&text);
+                    self.bench.file.code.move_to(at);
+                    self.bench.file.saved = text;
+                    self.bench.file.save_conflict = false;
+                    self.bench.file.mtime = now;
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// How soon `tick_workbench` has something to do (a git poll, an
+    /// auto-save, a notice to clear), so the tick can sleep until then.
+    pub fn workbench_next_poll(&self) -> Duration {
+        let mut next = Duration::MAX;
+        let mut at = |due: Option<Instant>| {
+            if let Some(due) = due {
+                next = next.min(due.saturating_duration_since(Instant::now()));
+            }
+        };
+        for file in self.bench.files() {
+            if file.remote_save.is_some() {
+                at(Some(Instant::now() + Duration::from_millis(100)));
+            }
+            at(file.save_due);
+        }
+        at(self.bench.notice.as_ref().map(|(_, t)| *t + Duration::from_secs(5)));
+        let remote = self.remote_host.is_some();
+        if self.window_active && (!remote || (self.shown && self.bench.open)) && !self.bench.polling {
+            let every = if self.bench.open && !remote { Duration::from_millis(2000) } else { Duration::from_millis(8000) };
+            at(Some(self.bench.last_poll.map_or_else(Instant::now, |t| t + every)));
+        }
+        if !remote && self.window_active && self.bench.file.viewing.is_some() {
+            at(Some(self.bench.last_disk_check.map_or_else(Instant::now, |t| t + Duration::from_millis(1500))));
+        }
+        at(self.next_file_tree_check());
+        next
+    }
+
+    pub(super) fn poll_git(&mut self, cx: &mut Context<Self>) {
+        if self.bench.polling {
+            return;
+        }
+        self.bench.polling = true;
+        self.bench.last_poll = Some(Instant::now());
+        let dir = Directory::from_view(self);
+        let mut expanded: HashSet<String> = self.bench.expanded.clone();
+        if let Some(Doc::Diff { change, .. }) = &self.bench.doc {
+            expanded.insert(change.key());
+        }
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let status = read_status(&dir)?;
+                    let diffs: HashMap<String, Vec<DiffLine>> = status
+                        .changes
+                        .iter()
+                        .filter(|c| expanded.contains(&c.key()))
+                        .map(|c| (c.key(), read_diff(&dir, c)))
+                        .collect();
+                    Ok::<_, String>((status, diffs))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let b = &mut this.bench;
+                b.polling = false;
+                b.last_poll = Some(Instant::now());
+                let (status, diffs) = match result {
+                    Ok(data) => data,
+                    Err(error) => {
+                        this.set_notice(error);
+                        cx.notify();
+                        return;
+                    }
+                };
+                let tree_changed = this.remote_host.is_some() && b.status.changes.iter().map(|c| &c.path)
+                    .ne(status.changes.iter().map(|c| &c.path));
+                b.repo = Some(status.repo);
+                b.status = status;
+                let live: HashSet<String> = b.status.changes.iter().map(Change::key).collect();
+                b.expanded.retain(|k| live.contains(k));
+                // Keep diffs opened while this poll ran; refresh the rest.
+                b.diffs.retain(|k, _| live.contains(k));
+                if let Some(Doc::Diff { change, lines }) = &mut b.doc {
+                    if let Some(fresh) = diffs.get(&change.key()) {
+                        *lines = fresh.clone();
+                    }
+                    if let Some(c) = b.status.changes.iter().find(|c| c.key() == change.key()) {
+                        *change = c.clone();
+                    }
+                }
+                b.diffs.extend(diffs);
+                if tree_changed {
+                    if b.open && b.tab() == Tab::Files {
+                        this.load_tree(cx);
+                    } else {
+                        b.tree = None;
+                        this.invalidate_file_tree();
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Run a git action off the main thread, then refresh.
+    pub(super) fn git_action(&mut self, cx: &mut Context<Self>, work: impl FnOnce(&Directory) -> Result<String, String> + Send + 'static) {
+        if self.bench.busy {
+            return;
+        }
+        self.bench.busy = true;
+        self.bench.confirm = None;
+        self.bench.commit_menu = false;
+        let dir = Directory::from_view(self);
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { work(&dir) }).await;
+            this.update(cx, |this, cx| {
+                this.bench.busy = false;
+                match result {
+                    Ok(msg) if !msg.is_empty() => this.set_notice(msg),
+                    Ok(_) => {}
+                    Err(e) => {
+                        let last = e.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or(&e).to_string();
+                        this.set_notice(last)
+                    }
+                }
+                this.bench.last_poll = None;
+                this.bench.tree = None;
+                this.invalidate_file_tree();
+                if this.bench.tab() == Tab::Files {
+                    this.load_tree(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Commit what's staged, or everything when nothing is; optionally push.
+    /// With nothing to commit, the button pushes instead.
+    pub fn commit_changes(&mut self, and_push: bool, cx: &mut Context<Self>) {
+        let s = &self.bench.status;
+        if s.changes.is_empty() && !s.has_remote && s.has_commits {
+            self.open_publish();
+            return;
+        }
+        if s.changes.is_empty() {
+            if and_push || s.ahead > 0 || (!s.upstream && s.has_remote && s.has_commits) {
+                self.git_action(cx, push);
+            }
+            return;
+        }
+        let staged: Vec<&Change> = s.changes.iter().filter(|c| c.staged).collect();
+        let all = staged.is_empty();
+        let included: Vec<&Change> = if all { s.changes.iter().collect() } else { staged };
+        let typed = self.bench.message.text.trim().to_string();
+        let message = if typed.is_empty() { auto_message(&included) } else { typed };
+        self.bench.message.set_text("");
+        self.bench.editing_message = false;
+        self.git_action(cx, move |dir| {
+            let sha = commit(dir, &message, all)?;
+            if and_push {
+                push(dir).map(|p| format!("Committed {sha} · {p}"))
+            } else {
+                Ok(format!("Committed {sha}"))
+            }
+        });
+    }
+
+    /// Show a change's diff in the main pane.
+    pub(super) fn open_diff(&mut self, c: &Change, cx: &mut Context<Self>) {
+        if self.bench.file_busy {
+            return;
+        }
+        self.save_on_tab_switch();
+        self.bench.file_request += 1;
+        let lines = if self.remote_host.is_some() {
+            self.bench.diffs.get(&c.key()).cloned().unwrap_or_default()
+        } else {
+            read_diff(&Directory::from_view(self), c)
+        };
+        self.bench.blur();
+        self.bench.find_open = false;
+        self.bench.diff_scroll = Default::default();
+        self.bench.doc = Some(Doc::Diff { change: c.clone(), lines });
+        if self.remote_host.is_some() {
+            self.bench.last_poll = None;
+            self.poll_git(cx);
+        }
+    }
+
+    /// Close the diff or active file.
+    pub fn close_doc(&mut self) {
+        if self.bench.file_busy {
+            return;
+        }
+        if matches!(self.bench.doc, Some(Doc::File)) {
+            self.close_file_tab(self.bench.file.id);
+            return;
+        }
+        self.bench.file_request += 1;
+        self.bench.doc = None;
+        self.bench.blur();
+        self.bench.find_open = false;
+        let id = self.bench.files().next().map(|file| file.id);
+        if self.bench.file.viewing.is_some() {
+            self.focus_file_tab(self.bench.file.id);
+        } else if let Some(id) = id {
+            self.focus_file_tab(id);
+        }
+    }
+}

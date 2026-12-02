@@ -31,9 +31,9 @@ mod detect;
 
 use crate::{
     browser_mcp::Call,
-    menu_panel, menu_row,
     theme::{px, rgb, rgba},
-    Gx, Status, DANGER, FAINT, HOVER_BG, INK, MUTED,
+    chat::{Gx, Status},
+    ui::{DANGER, FAINT, HOVER_BG, INK, MUTED, menu_panel, menu_row},
 };
 
 /// One thing in the project that can be run.

@@ -1,0 +1,633 @@
+//! Drawing what opens in the main pane: diffs, files, media, markdown and the find bar.
+
+use super::*;
+
+impl Gx {
+    /// The diff or file open in the main pane, in place of the conversation.
+    pub fn render_doc(&self, width: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let b = &self.bench;
+        let (path, staged_note) = match b.doc.as_ref()? {
+            Doc::Diff { change, .. } => (change.path.clone(), Some(change.staged)),
+            Doc::File => (b.file.viewing.as_ref()?.path.clone(), None),
+        };
+        let close = icon_button("doc-close", "✕").on_click(cx.listener(|this, _, _, cx| {
+            this.close_doc();
+            cx.notify();
+        }));
+        let mut header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(rgba(0x0000000d));
+        if let Some(staged) = staged_note {
+            header = header.h(px(40.)).px_4().child(file_icons::icon(file_name(&path))).child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_baseline()
+                    .gap_2()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(rgb(INK)).child(file_name(&path).to_string()))
+                    .child(div().min_w_0().text_ellipsis().text_size(px(11.5)).text_color(rgb(FAINT)).child(path.clone()))
+                    .child(div().flex_none().text_size(px(11.)).text_color(rgb(MUTED)).child(if staged { "Staged" } else { "Working tree" })),
+            );
+        } else {
+            header = header.h(px(36.)).pr_2().child(self.render_file_tabs(true, cx));
+        }
+        let body = match b.doc.as_ref()? {
+            Doc::Diff { change, lines } => {
+                let deleted = change.status == 'D';
+                let open_path = path.clone();
+                header = header
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap_1()
+                            .font_family(crate::platform::MONO_FONT)
+                            .text_size(px(11.))
+                            .when(change.added > 0, |d| d.child(div().text_color(rgb(ADD_FG)).child(format!("+{}", change.added))))
+                            .when(change.removed > 0, |d| d.child(div().text_color(rgb(DEL_FG)).child(format!("−{}", change.removed)))),
+                    )
+                    .when(!deleted, |d| {
+                        d.child(text_button("doc-open-file", "Edit file").on_click(cx.listener(move |this, _, _, cx| {
+                            this.view_file(&open_path, cx);
+                            cx.notify();
+                        })))
+                    })
+                    .child({
+                        let c = change.clone();
+                        text_button("doc-stage", if change.staged { "Unstage" } else { "Stage" }).on_click(cx.listener(move |this, _, _, cx| {
+                            let p = vec![c.path.clone()];
+                            if c.staged {
+                                this.git_action(cx, move |dir| unstage(dir, &p));
+                            } else {
+                                this.git_action(cx, move |dir| stage(dir, &p));
+                            }
+                            this.close_doc();
+                            cx.notify();
+                        }))
+                    });
+                self.render_diff_view(lines, &lang_for(&path), width, cx)
+            }
+            Doc::File => {
+                let v = b.file.viewing.as_ref()?;
+                if b.dirty() {
+                    header = header.child(
+                        text_button("save-file", format!("Save  {}", crate::keymap::hint("SaveFile"))).on_click(cx.listener(|this, _, _, cx| {
+                            this.save_file();
+                            cx.notify();
+                        })),
+                    );
+                }
+                if b.file.save_conflict && b.dirty() && b.file.remote_save.is_none() {
+                    let rel = v.path.clone();
+                    header = header.child(text_button("reload-edits", "Copy edits & reload").on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(this.bench.file.code.text.clone()));
+                        this.bench.file.code.set_text(&this.bench.file.saved);
+                        let id = this.bench.file.id;
+                        this.load_file_tab(rel.clone(), id, true, None, cx);
+                        cx.notify();
+                    })));
+                }
+                if v.note.is_none() && is_markdown_file(&v.path) {
+                    let label = if b.file.markdown_preview { "Edit" } else { "Preview" };
+                    header = header.child(text_button("markdown-preview-toggle", label).on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_markdown_preview(cx);
+                    })));
+                }
+                if v.note.is_none() && !b.file.markdown_preview {
+                    header = header.child(icon_button("doc-find", "⌕").on_click(cx.listener(|this, _, _, cx| {
+                        if this.bench.find_open {
+                            this.close_find();
+                        } else {
+                            this.open_find(false);
+                        }
+                        cx.notify();
+                    })));
+                }
+                self.render_file_body(v, width, cx)
+            }
+        };
+        if staged_note.is_some() {
+            header = header.child(close);
+        }
+        let mut col = div().size_full().flex().flex_col().pt(px(38.)).bg(rgb(0xffffff))
+            .when(staged_note.is_some() && b.files().next().is_some(), |d| d.child(
+                div().h(px(36.)).flex().flex_none().border_b_1().border_color(rgba(0x0000000d))
+                    .child(self.render_file_tabs(false, cx)),
+            ))
+            .child(header).child(body);
+        if let Some((n, _)) = &b.notice {
+            col = col.child(
+                div()
+                    .flex_none()
+                    .px_4()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(rgba(0x0000000d))
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .child(n.clone()),
+            );
+        }
+        Some(col.into_any_element())
+    }
+
+    pub(super) fn render_file_tabs(&self, showing_file: bool, cx: &mut Context<Self>) -> AnyElement {
+        let b = &self.bench;
+        let mut names = HashMap::new();
+        for path in b.files().filter_map(FileBuffer::path) {
+            *names.entry(file_name(path)).or_insert(0) += 1;
+        }
+        let tab_close = |id: ElementId| div().id(id)
+            .flex_none().flex().items_center().justify_center().size(px(17.))
+            .rounded_sm().text_size(px(10.)).text_color(rgb(MUTED))
+            .hover(|s| s.bg(rgb(0xebebed)).text_color(rgb(INK)))
+            .child("×");
+        let agent_active = b.doc.is_none();
+        let agent_tab = div().id("editor-agent-tab")
+            .flex().flex_none().items_center().gap_1p5().h(px(27.)).pl_2().pr_1()
+            .rounded_md().cursor_pointer()
+            .when(agent_active, |d| d.bg(rgb(0xf0f0f2)))
+            .hover(|s| s.bg(rgb(HOVER_BG)))
+            .child(div().text_size(px(11.5)).text_color(rgb(if agent_active { INK } else { MUTED }))
+                .child(if b.agent_tab_closed { "Open Agent" } else { "Agent" }))
+            .when(!b.agent_tab_closed, |d| d.child(
+                tab_close("editor-agent-tab-close".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_agent_tab();
+                        cx.notify();
+                    })),
+            ))
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.focus);
+                this.browser.release_focus();
+                this.term.focused = false;
+                this.show_conversation_with_tabs();
+                this.touch_caret();
+                cx.notify();
+            }));
+        let mut strip = div().id("editor-tabs").flex().flex_1().min_w_0().h_full()
+            .items_center().gap_1().px_1p5().overflow_x_scroll().track_scroll(&b.file_tab_scroll);
+        for file in b.files() {
+            let Some(path) = file.path() else { continue };
+            let id = file.id;
+            let active = showing_file && id == b.file.id;
+            let name = file_name(path);
+            let close = tab_close(ElementId::NamedInteger("editor-tab-close".into(), id))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_file_tab(id);
+                    cx.notify();
+                }));
+            strip = strip.child(
+                div().id(ElementId::NamedInteger("editor-tab".into(), id))
+                    .flex().flex_none().items_center().gap_1p5().max_w(px(230.)).h(px(27.))
+                    .pl_2().pr_1().rounded_md().cursor_pointer()
+                    .when(active, |d| d.bg(rgb(0xf0f0f2)))
+                    .hover(|s| s.bg(rgb(HOVER_BG)))
+                    .child(div().flex_none().child(file_icons::icon(name)))
+                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .text_size(px(11.5)).text_color(rgb(if active { INK } else { MUTED }))
+                        .child(name.to_string()))
+                    .when(names.get(name).copied().unwrap_or(0) > 1, |d| d.child(
+                        div().min_w_0().max_w(px(82.)).overflow_hidden().whitespace_nowrap()
+                            .text_ellipsis().text_size(px(10.)).text_color(rgb(FAINT))
+                            .child(if parent_path(path).is_empty() { ".".into() } else { parent_path(path).to_string() }),
+                    ))
+                    .when(file.dirty(), |d| d.child(div().flex_none().size(px(4.)).rounded_full().bg(rgb(ACCENT))))
+                    .child(close)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus);
+                        this.activate_file_tab(id);
+                        cx.notify();
+                    })),
+            );
+        }
+        div().flex().flex_1().min_w_0().h_full().items_center().pl_1p5()
+            .child(agent_tab).child(strip)
+            .child(crate::swipe::keep_for(b.file_tab_scroll.clone())).into_any_element()
+    }
+
+    pub fn render_conversation_file_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        (self.bench.doc.is_none() && self.bench.files().next().is_some()).then(|| {
+            div().absolute().top(px(38.)).left_0().right_0().h(px(36.))
+                .flex().pr(px(66.)).border_b_1().border_color(rgba(0x0000000d)).bg(rgb(0xffffff))
+                .child(self.render_file_tabs(false, cx)).into_any_element()
+        })
+    }
+
+    pub(super) fn render_diff_view(&self, lines: &[DiffLine], lang: &str, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        if lines.is_empty() {
+            return empty_state("No differences to show.", None);
+        }
+        let lang = lang.to_string();
+        let rows = align_diff(lines);
+        let count = rows.len();
+        let list = gpui::uniform_list(
+            "doc-diff",
+            count,
+            cx.processor(move |_: &mut Gx, range: std::ops::Range<usize>, _, _| {
+                range.filter_map(|i| rows.get(i)).map(|row| diff_row(row, &lang, width)).collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(self.bench.diff_scroll.clone())
+        .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
+        .flex_1()
+        .min_h_0()
+        .py_2()
+        .font_family(crate::platform::MONO_FONT)
+        .text_size(px(11.5));
+        let side_width = (width / 2.).max(1.);
+        div().flex_1().min_h_0().flex().flex_col()
+            .child(div().w(px(side_width * 2.)).h(px(26.)).flex().flex_none().items_center()
+                .bg(rgb(0xf7f7f8)).border_b_1().border_color(rgba(0x0000000d))
+                .font_family(crate::platform::MONO_FONT).text_size(px(10.)).text_color(rgb(FAINT))
+                .child(div().w(px(side_width)).h_full().flex().items_center().px_3().border_r_1().border_color(rgba(0x0000000d)).child("OLD"))
+                .child(div().w(px(side_width)).h_full().flex().items_center().px_3().child("NEW")))
+            .child(list)
+            .child(crate::swipe::keep_for_list(self.bench.diff_scroll.clone()))
+            .into_any_element()
+    }
+
+    pub(super) fn render_file_body(&self, v: &Viewed, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let b = &self.bench;
+        if let Some(media) = &b.file.media_preview {
+            return self.render_media_preview(media, &v.path, width, cx);
+        }
+        if let Some(n) = &v.note {
+            return div().px_5().pt_4().text_size(px(12.)).text_color(rgb(FAINT)).child(n.clone()).into_any_element();
+        }
+        if b.file.markdown_preview && is_markdown_file(&v.path) {
+            return self.render_markdown_preview(&v.path, width, cx);
+        }
+        // Syntax colours for the whole file, as byte ranges.
+        let mut colors: Vec<(std::ops::Range<usize>, Hsla)> = Vec::new();
+        let mut at = 0;
+        for line in b.file.code.text.split('\n') {
+            for (r, t) in md::highlight(line, &v.lang) {
+                if let Some(c) = token_style(t).color {
+                    colors.push((at + r.start..at + r.end, c));
+                }
+            }
+            at += line.len() + 1;
+        }
+        let matches = b.matches();
+        let (sel_a, sel_b) = b.file.code.selection_range();
+        let current = matches.iter().position(|r| r.start == sel_a && r.end == sel_b);
+        let marks: Vec<(std::ops::Range<usize>, Hsla)> =
+            matches.iter().map(|r| (r.clone(), rgba(0xf5c54266).into())).collect();
+        let lines = b.file.code.text.matches('\n').count() + 1;
+        let gutter = if self.editor_settings.line_numbers { 30. + lines.to_string().len() as f32 * 7.5 } else { 16. };
+        let element = CodeElement {
+            view: cx.entity(),
+            pick: |g: &Gx| &g.bench.file.code,
+            pick_mut: |g: &mut Gx| &mut g.bench.file.code,
+            takes_input: b.editing_code && self.palette.is_none(),
+            caret_on: self.caret_on,
+            caret: rgb(ACCENT).into(),
+            selection: rgba(0x4a6cf733).into(),
+            line_bg: rgba(0x00000008).into(),
+            number: rgb(0xc7c7cc).into(),
+            number_active: rgb(MUTED).into(),
+            line_numbers: self.editor_settings.line_numbers,
+            colors,
+            marks,
+            gutter: px(gutter),
+            viewport_width: px(width),
+            word_wrap: self.editor_settings.word_wrap,
+            scroll: b.file.code_scroll.clone(),
+        };
+        let scroller = div()
+            .id("code-scroll")
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .flex()
+            .items_start()
+            .pt_2()
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .when(!self.editor_settings.word_wrap, |d| d.overflow_scroll())
+            .track_scroll(&b.file.code_scroll)
+            .cursor(gpui::CursorStyle::IBeam)
+            .font_family(crate::platform::MONO_FONT)
+            .text_size(px(12.))
+            .line_height(px(20.))
+            .text_color(rgb(BODY))
+            .child(element)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_code_mouse_down));
+        let mut col = div().relative().flex_1().min_h_0().min_w_0().flex().flex_col().child(scroller)
+            .child(crate::swipe::keep_for(b.file.code_scroll.clone()));
+        if b.find_open {
+            col = col.child(self.render_find_bar(matches.len(), current, cx));
+        }
+        col.into_any_element()
+    }
+
+    pub(super) fn render_media_preview(&self, media: &MediaPreview, path: &str, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let play_in_browser = matches!(media, MediaPreview::External { kind: MediaKind::Audio | MediaKind::Video });
+        let open_button = || {
+            let path = path.to_string();
+            let label = if play_in_browser { "Play in gx Browser" } else { "Open in system viewer" };
+            text_button("media-open-external", label).on_click(cx.listener(move |this, _, _, cx| {
+                if this.remote_host.is_some() {
+                    this.set_notice("Open this media file on its remote host.");
+                } else if let Ok(url) = url::Url::from_file_path(this.workspace.join(&path)) {
+                    if play_in_browser {
+                        this.open_browser(Some(url.as_str()));
+                    } else {
+                        cx.open_url(url.as_str());
+                    }
+                }
+            }))
+        };
+        let content = match media {
+            MediaPreview::Image { image, bytes } => {
+                let format = path.rsplit('.').next().unwrap_or("image").to_ascii_uppercase();
+                div().flex().flex_col().items_center().gap_3().py_5().px_5()
+                    .child(gpui::img(image.clone())
+                        .max_w(px((width - 48.).max(220.)))
+                        .max_h(px(760.))
+                        .object_fit(gpui::ObjectFit::Contain))
+                    .child(div().text_size(px(11.5)).text_color(rgb(FAINT))
+                        .child(format!("{format} · {}", byte_size(*bytes))))
+                    .when(self.remote_host.is_none(), |d| d.child(open_button()))
+            }
+            MediaPreview::External { kind } => {
+                let (label, glyph) = match kind {
+                    MediaKind::Audio => ("Audio file", "♫"),
+                    MediaKind::Video => ("Video file", "▶"),
+                    MediaKind::Image(_) => ("Image file", "▧"),
+                };
+                div().flex().flex_col().items_center().justify_center().flex_1().gap_3().px_6()
+                    .child(div().size(px(56.)).rounded_full().bg(rgb(0xf1f1f3)).flex().items_center().justify_center()
+                        .text_size(px(22.)).text_color(rgb(MUTED)).child(glyph))
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(rgb(INK)).child(file_name(path).to_string()))
+                    .child(div().text_size(px(11.5)).text_color(rgb(FAINT)).child(label))
+                    .when(self.remote_host.is_none(), |d| d.child(open_button()))
+                    .when(self.remote_host.is_some(), |d| d.child(
+                        div().text_size(px(11.5)).text_color(rgb(FAINT)).child("Open this file on its remote host to play it."),
+                    ))
+            }
+        };
+        div().id("media-preview-scroll").flex_1().min_h_0().w_full().overflow_y_scroll().child(content).into_any_element()
+    }
+
+    /// Reads a file of this workspace, wherever it is, off the main thread.
+    pub(crate) fn file_reader(&self, rel: String) -> impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static {
+        let dir = Directory::from_view(self);
+        move || dir.read_file_preview(&rel)
+    }
+
+    pub(super) fn render_markdown_preview(&self, path: &str, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let source = &self.bench.file.code.text;
+        let mut content = div().mx_auto().w_full().max_w(px(width.min(900.))).flex().flex_col().gap_3().px_6().py_5();
+        for (index, block) in md::parse(source).into_iter().enumerate().take(5000) {
+            match block {
+                md::MdBlock::Para { text, spans, kind, links } => {
+                    let styled = StyledText::new(SharedString::from(text.clone())).with_highlights(markdown_span_styles(&spans));
+                    let ranges: Vec<_> = links.iter().map(|(range, _)| range.clone()).collect();
+                    let targets: Vec<_> = links.into_iter().map(|(_, target)| target).collect();
+                    let view = cx.entity().downgrade();
+                    let current_path = path.to_string();
+                    let paragraph = InteractiveText::new(
+                        ElementId::Name(format!("markdown-{index}").into()),
+                        styled,
+                    ).on_click(ranges, move |which, _, app| {
+                        let Some(target) = targets.get(which).cloned() else { return };
+                        let _ = view.update(app, |this, cx| {
+                            if target.starts_with("https://") || target.starts_with("http://") {
+                                this.open_browser(Some(&target));
+                                return;
+                            }
+                            if target.starts_with('#') || target.is_empty() {
+                                return;
+                            }
+                            let workspace = match this.workspace.canonicalize() {
+                                Ok(path) => path,
+                                Err(_) => return,
+                            };
+                            let linked = workspace.join(parent_path(&current_path)).join(&target);
+                            let linked = match linked.canonicalize() {
+                                Ok(path) if path.starts_with(&workspace) => path,
+                                _ => return,
+                            };
+                            let Ok(relative) = linked.strip_prefix(&workspace) else { return };
+                            this.view_file(&relative.to_string_lossy().replace('\\', "/"), cx);
+                            cx.notify();
+                        });
+                    });
+                    let mut row = div().text_color(rgb(BODY)).child(paragraph);
+                    match kind {
+                        md::ParaKind::Heading => {
+                            row = row.text_size(px(19.)).line_height(relative(1.35)).font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(INK)).mt_2().mb_1();
+                        }
+                        md::ParaKind::Quote => {
+                            row = row.pl_3().border_l_2().border_color(rgb(0xd7d7dc)).text_color(rgb(0x68686e))
+                                .text_size(px(13.)).line_height(relative(1.55));
+                        }
+                        md::ParaKind::Body => {
+                            row = row.text_size(px(13.)).line_height(relative(1.6));
+                        }
+                    }
+                    content = content.child(row);
+                }
+                md::MdBlock::Code { text, lang } => {
+                    let mut lines = div().flex().flex_col().gap_0p5().px_3().py_2();
+                    for line in text.lines().take(4000) {
+                        let shown = if line.is_empty() { " ".to_string() } else { line.to_string() };
+                        let highlights: Vec<_> = md::highlight(&shown, &lang).into_iter()
+                            .map(|(range, token)| (range, token_style(token))).collect();
+                        lines = lines.child(div().whitespace_nowrap().font_family(crate::platform::MONO_FONT)
+                            .text_size(px(11.5)).line_height(px(19.)).text_color(rgb(BODY))
+                            .child(StyledText::new(SharedString::from(shown)).with_highlights(highlights)));
+                    }
+                    content = content.child(div().rounded_md().border_1().border_color(rgb(0xe8e8eb)).bg(rgb(0xf7f7f8))
+                        .when(!lang.is_empty(), |d| d.child(div().px_3().pt_2().text_size(px(10.)).text_color(rgb(FAINT)).child(lang)))
+                        .child(lines));
+                }
+                md::MdBlock::Table { rows, header } => {
+                    let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+                    let mut table = div().flex().flex_col().text_size(px(12.5)).line_height(relative(1.5));
+                    for (row_index, cells) in rows.into_iter().enumerate() {
+                        let is_header = header && row_index == 0;
+                        let mut row = div().flex().gap_3().py_1p5().border_b_1()
+                            .border_color(rgb(if is_header { 0xdedee2 } else { 0xf0f0f2 }))
+                            .when(is_header, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)));
+                        let mut cells = cells.into_iter();
+                        for _ in 0..columns {
+                            let (text, spans) = cells.next().unwrap_or_default();
+                            let styled = StyledText::new(SharedString::from(text)).with_highlights(markdown_span_styles(&spans));
+                            row = row.child(div().flex_1().flex_basis(px(0.)).min_w_0().child(styled));
+                        }
+                        table = table.child(row);
+                    }
+                    content = content.child(table);
+                }
+                md::MdBlock::Media { alt, src } => {
+                    let base = self.workspace.join(parent_path(path));
+                    let mut seen = self.doc_media.borrow_mut();
+                    if seen.0 != path {
+                        *seen = (path.to_string(), Default::default());
+                    }
+                    let media = crate::media::Media::cached(&seen.1, 0, &alt, &src);
+                    let media = self.render_media(format!("markdown-media-{index}"), &media, &base, width.min(900.) - 48., cx);
+                    content = content.child(div().flex().child(media));
+                }
+                md::MdBlock::Rule => {
+                    content = content.child(div().my_1().h(px(1.)).bg(rgb(0xe8e8eb)));
+                }
+            }
+        }
+        div().id("markdown-preview-scroll").flex_1().min_h_0().min_w_0().overflow_y_scroll().track_scroll(&self.bench.file.code_scroll)
+            .child(content).into_any_element()
+    }
+
+    /// The floating find (and replace) box at the editor's top right.
+    pub(super) fn render_find_bar(&self, total: usize, current: Option<usize>, cx: &mut Context<Self>) -> AnyElement {
+        let b = &self.bench;
+        let field = |id: &'static str, placeholder: &'static str, which: u8, editing: bool| {
+            let input = PromptElement {
+                view: cx.entity(),
+                placeholder: placeholder.into(),
+                width: px(190.),
+                caret_on: self.caret_on && editing,
+                caret: rgb(ACCENT).into(),
+                selection: rgba(0x4a6cf733).into(),
+                placeholder_color: rgb(0xb0b0b5).into(),
+                chips: Vec::new(),
+                pick: if which == 0 { |g: &Gx| &g.bench.find } else { |g: &Gx| &g.bench.replace },
+                pick_mut: if which == 0 { |g: &mut Gx| &mut g.bench.find } else { |g: &mut Gx| &mut g.bench.replace },
+                takes_input: editing && self.palette.is_none(),
+            };
+            div()
+                .id(id)
+                .w(px(206.))
+                .px_2()
+                .py(px(4.))
+                .rounded_md()
+                .bg(rgb(0xf5f5f7))
+                .border_1()
+                .border_color(rgb(if editing { 0xcfcfd4 } else { 0xf5f5f7 }))
+                .cursor(gpui::CursorStyle::IBeam)
+                .text_size(px(12.))
+                .line_height(relative(1.4))
+                .text_color(rgb(INK))
+                .overflow_hidden()
+                .child(input)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus);
+                        this.bench.blur();
+                        if which == 0 {
+                            this.bench.editing_find = true;
+                        } else {
+                            this.bench.editing_replace = true;
+                        }
+                        this.touch_caret();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+        };
+        let count = if b.find.text.is_empty() {
+            String::new()
+        } else if total == 0 {
+            "No results".into()
+        } else {
+            match current {
+                Some(i) => format!("{} of {total}", i + 1),
+                None => format!("{total} found"),
+            }
+        };
+        let small = |id: &'static str, label: &'static str| icon_button(id, label).text_size(px(12.));
+        let find_row = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                small("find-toggle-replace", if b.replace_open { "⌄" } else { "›" }).on_click(cx.listener(|this, _, _, cx| {
+                    this.bench.replace_open = !this.bench.replace_open;
+                    cx.notify();
+                })),
+            )
+            .child(field("find-field", "Find", 0, b.editing_find))
+            .child(
+                div()
+                    .id("find-case")
+                    .h(px(22.))
+                    .px_1()
+                    .flex()
+                    .items_center()
+                    .rounded_md()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if b.find_case { ACCENT } else { MUTED }))
+                    .when(b.find_case, |d| d.bg(rgba(0x4a6cf71a)))
+                    .hover(|s| s.bg(rgb(HOVER_BG)))
+                    .cursor_pointer()
+                    .child("Aa")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.bench.find_case = !this.bench.find_case;
+                        cx.notify();
+                    })),
+            )
+            .child(div().w(px(64.)).text_size(px(11.)).text_color(rgb(if total == 0 && !b.find.text.is_empty() { DEL_FG } else { MUTED })).child(count))
+            .child(small("find-prev", "↑").on_click(cx.listener(|this, _, _, cx| {
+                this.find_step(false);
+                cx.notify();
+            })))
+            .child(small("find-next", "↓").on_click(cx.listener(|this, _, _, cx| {
+                this.find_step(true);
+                cx.notify();
+            })))
+            .child(small("find-close", "✕").on_click(cx.listener(|this, _, _, cx| {
+                this.close_find();
+                cx.notify();
+            })));
+        let mut bar = div()
+            .absolute()
+            .top(px(8.))
+            .right(px(18.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1p5()
+            .rounded_lg()
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(rgba(0x00000014))
+            .shadow_md()
+            .child(find_row);
+        if b.replace_open {
+            let btn = |id: &'static str, label: &'static str| text_button(id, label).py_0p5();
+            bar = bar.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pl(px(26.))
+                    .child(field("replace-field", "Replace", 1, b.editing_replace))
+                    .child(btn("replace-one", "Replace").on_click(cx.listener(|this, _, _, cx| {
+                        this.replace_one();
+                        cx.notify();
+                    })))
+                    .child(btn("replace-all", "All").on_click(cx.listener(|this, _, _, cx| {
+                        this.replace_all();
+                        cx.notify();
+                    }))),
+            );
+        }
+        bar.into_any_element()
+    }
+}

@@ -1,0 +1,320 @@
+//! Projects and parallel tasks.
+//!
+//! The window's root view. It holds a `Gx` per open conversation, each with
+//! its own agent, folder, terminals and Run targets; those in a pane are
+//! drawn, and the rest keep working out of sight.
+//!
+//! A task is a git worktree of a project on its own `gx/…` branch, under
+//! ~/.gx/worktrees, so several agents can change the same project at once
+//! without stepping on each other. When a task is done, Merge brings its
+//! branch into the project's checkout; Remove deletes the worktree.
+//!
+//! ⌃Tab shows the open workspaces as cards, most recently used first, the
+//! way a browser shows its tabs. They stay up once the keys are let go:
+//! Tab, ⇧Tab or the arrows move along, Enter or a click switches, Escape
+//! stays put.
+//!
+//! The window's workspaces are saved as you work (see `session`) and the
+//! first window reopens them, panes and all, on the next launch.
+//!
+//! The switcher opens from the title at the top of the window. Panes split
+//! the window (side by side or stacked, any number deep) so several
+//! conversations, each with its own terminals and browser, show at once;
+//! the switcher fills whichever pane has the keyboard.
+
+mod agent_inbox;
+mod cycler;
+mod git;
+mod helpers;
+mod persist;
+mod projects;
+mod switcher_view;
+mod view;
+mod workspaces;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use gpui::{
+    div, prelude::*, px as gpx, AnimationExt as _, AnyElement, Context, CursorStyle, ElementId, Entity, EventEmitter, FocusHandle, FontWeight,
+    KeyDownEvent, MouseButton, MouseMoveEvent, SharedString, Subscription, Task, Window,
+};
+
+use crate::{
+    session::{Saved, SavedNode, SavedView},
+    theme::{px, rgb, rgba},
+    inbox,
+    app_state::{load_state, save_state, save_workspace},
+    chat::{Gx, Status},
+    ui::{ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED, line_icon, menu_row},
+};
+
+use git::*;
+use helpers::*;
+pub(crate) use helpers::workspace_label;
+
+/// What a `Gx` asks of the window around it.
+pub enum ShellEvent {
+    ToggleSwitcher,
+    /// The agent inbox: every conversation's state, the ones that want you first.
+    ToggleInbox,
+    /// Something else is opening in the inbox's place.
+    CloseInbox,
+    /// ⌃Tab / ⌃⇧Tab: step through the open workspaces.
+    CycleWorkspace { back: bool },
+    /// The workspace cards, with the current one picked (the button).
+    OpenCards,
+    OpenProject(PathBuf),
+    NewBlankWorkspace,
+    SelectMachine(crate::remote::Host),
+    OpenRemoteFolder(crate::remote::Host, PathBuf),
+    /// Split this pane, opening a new conversation in the same folder.
+    Split(Axis),
+    /// Fill the window with this pane, or put the layout back.
+    ToggleZoom,
+    ClosePane,
+    /// A new chat in a new worktree that branches from this pane's branch.
+    NewWorktreeChat,
+}
+
+impl EventEmitter<ShellEvent> for Gx {}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Axis {
+    /// Side by side.
+    Row,
+    /// One above the other.
+    Column,
+}
+
+struct View {
+    id: u64,
+    path: PathBuf,
+    machine: Option<crate::remote::Host>,
+    gx: Entity<Gx>,
+    _subs: Vec<Subscription>,
+    /// What it last looked like on screen, for its ⌃Tab card.
+    snapshot: Option<std::sync::Arc<gpui::RenderImage>>,
+}
+
+/// A worktree of a project: a checkout of its own, on its own `gx/…` branch.
+#[derive(Clone, Default)]
+struct Worktree {
+    path: PathBuf,
+    branch: String,
+    /// The branch it was made from, which Apply merges it into.
+    base: Option<String>,
+    /// Files changed in the worktree but not committed.
+    uncommitted: usize,
+    /// Commits on its branch that `base` doesn't have yet.
+    unapplied: usize,
+}
+
+impl Worktree {
+    fn has_work(&self) -> bool {
+        self.uncommitted > 0 || self.unapplied > 0
+    }
+}
+
+/// The window's panes: a binary tree of splits whose leaves are views.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Node {
+    Leaf(u64),
+    Split { axis: Axis, ratio: f32, a: Box<Node>, b: Box<Node> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub(crate) struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// A divider between two panes, for drawing and dragging.
+pub(crate) struct Divider {
+    /// Which split: the turns from the root (false = first child).
+    pub path: Vec<bool>,
+    pub axis: Axis,
+    /// The area the split divides.
+    pub area: Rect,
+    /// Where the divider line sits.
+    pub line: Rect,
+}
+
+impl Node {
+    pub(crate) fn leaves(&self, out: &mut Vec<u64>) {
+        match self {
+            Node::Leaf(id) => out.push(*id),
+            Node::Split { a, b, .. } => {
+                a.leaves(out);
+                b.leaves(out);
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, id: u64) -> bool {
+        let mut l = Vec::new();
+        self.leaves(&mut l);
+        l.contains(&id)
+    }
+
+    pub(crate) fn replace(&mut self, old: u64, new: u64) {
+        match self {
+            Node::Leaf(id) if *id == old => *id = new,
+            Node::Leaf(_) => {}
+            Node::Split { a, b, .. } => {
+                a.replace(old, new);
+                b.replace(old, new);
+            }
+        }
+    }
+
+    pub(crate) fn split(&mut self, at: u64, axis: Axis, new: u64) {
+        match self {
+            Node::Leaf(id) if *id == at => {
+                *self = Node::Split { axis, ratio: 0.5, a: Box::new(Node::Leaf(at)), b: Box::new(Node::Leaf(new)) };
+            }
+            Node::Leaf(_) => {}
+            Node::Split { a, b, .. } => {
+                a.split(at, axis, new);
+                b.split(at, axis, new);
+            }
+        }
+    }
+
+    /// The tree without leaf `id`; its sibling takes the split's place.
+    pub(crate) fn remove(self, id: u64) -> Option<Node> {
+        match self {
+            Node::Leaf(x) if x == id => None,
+            Node::Leaf(_) => Some(self),
+            Node::Split { axis, ratio, a, b } => match (a.remove(id), b.remove(id)) {
+                (Some(a), Some(b)) => Some(Node::Split { axis, ratio, a: Box::new(a), b: Box::new(b) }),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            },
+        }
+    }
+
+    pub(crate) fn set_ratio(&mut self, path: &[bool], r: f32) {
+        if let Node::Split { ratio, a, b, .. } = self {
+            match path.split_first() {
+                None => *ratio = r.clamp(0.15, 0.85),
+                Some((false, rest)) => a.set_ratio(rest, r),
+                Some((true, rest)) => b.set_ratio(rest, r),
+            }
+        }
+    }
+
+    pub(crate) fn layout(&self, area: Rect, path: &mut Vec<bool>, panes: &mut Vec<(u64, Rect)>, dividers: &mut Vec<Divider>) {
+        match self {
+            Node::Leaf(id) => panes.push((*id, area)),
+            Node::Split { axis, ratio, a, b } => {
+                let (ra, rb, line) = match axis {
+                    Axis::Row => {
+                        let wa = (area.w * ratio).round();
+                        (
+                            Rect { w: wa, ..area },
+                            Rect { x: area.x + wa + GAP, w: area.w - wa - GAP, ..area },
+                            Rect { x: area.x + wa, w: GAP, ..area },
+                        )
+                    }
+                    Axis::Column => {
+                        let ha = (area.h * ratio).round();
+                        (
+                            Rect { h: ha, ..area },
+                            Rect { y: area.y + ha + GAP, h: area.h - ha - GAP, ..area },
+                            Rect { y: area.y + ha, h: GAP, ..area },
+                        )
+                    }
+                };
+                dividers.push(Divider { path: path.clone(), axis: *axis, area, line });
+                path.push(false);
+                a.layout(ra, path, panes, dividers);
+                path.pop();
+                path.push(true);
+                b.layout(rb, path, panes, dividers);
+                path.pop();
+            }
+        }
+    }
+}
+
+/// Width of the line between panes.
+const GAP: f32 = 1.;
+
+pub struct Shell {
+    views: Vec<View>,
+    next_id: u64,
+    layout: Node,
+    /// The pane the keyboard and the switcher act on.
+    focused: u64,
+    /// The focused pane fills the window.
+    zoomed: bool,
+    /// A divider being dragged.
+    dragging: Option<(Vec<bool>, Axis, Rect)>,
+    switcher: bool,
+    /// The agent inbox's sidebar, while it's open.
+    inbox: Option<inbox::Inbox>,
+    /// How many conversations want you, as of the last change seen.
+    attention: usize,
+    machine: Option<crate::remote::Host>,
+    machine_menu: bool,
+    folder_actions: Option<PathBuf>,
+    saved_hosts: Vec<crate::remote::Host>,
+    remote_projects: HashMap<String, Vec<PathBuf>>,
+    /// Projects opened before, most recent first; kept in ~/.gx/projects.
+    projects: Vec<PathBuf>,
+    /// Each git project's task worktrees, read when the switcher opens.
+    tasks: HashMap<PathBuf, Vec<Worktree>>,
+    /// Each git project's current branch.
+    branches: HashMap<PathBuf, String>,
+    /// A task whose Remove was clicked once and waits for the second click.
+    confirm_remove: Option<PathBuf>,
+    /// A git operation in progress, shown in the switcher.
+    working: Option<String>,
+    error: Option<String>,
+    /// The result of the last git operation, when it went well.
+    notice: Option<String>,
+    /// Holds the keyboard while the switcher is open, so Escape closes it
+    /// rather than reaching the conversation behind (where it would stop
+    /// the agent).
+    focus: FocusHandle,
+    /// Views by when they last had the keyboard, most recent first.
+    recent: Vec<u64>,
+    /// The ⌃Tab cards: the views in the order shown, and the one picked.
+    cycler: Option<(Vec<u64>, usize)>,
+    /// This window saves its workspaces for the next launch.
+    persist: bool,
+    last_saved: String,
+    _saver: Vec<Subscription>,
+    _save_loop: Option<Task<()>>,
+    /// Picks up pinches and refreshes the panes' snapshots.
+    _watch_loop: Option<Task<()>>,
+    /// Whether the last frame had the switcher or cards over the panes (so
+    /// a snapshot now would show them).
+    overlay_drawn: bool,
+    last_snapshot: Option<std::time::Instant>,
+    /// Where web pages were when last drawn, for the update notice to avoid.
+    pages: Vec<Rect>,
+    /// Replaced snapshots, freed on the next draw.
+    retired: Vec<std::sync::Arc<gpui::RenderImage>>,
+    /// Two-finger swipes between workspaces.
+    swipe: crate::swipe::Tracker,
+    /// The swipe's arrow, kept a moment after it to fade.
+    arrow: Option<crate::swipe::Arrow>,
+    /// Counts arrows put away, so a fade's end doesn't take a newer one.
+    arrow_fades: u64,
+}
+
+const MAX_PROJECTS: usize = 12;
+/// Inbox states: waiting on you, and finished.
+const AMBER: u32 = 0xd99a1e;
+const GREEN: u32 = 0x2f9e5a;
+const LOCAL_MACHINE: &str = if cfg!(target_os = "macos") { "This Mac" } else { "This computer" };

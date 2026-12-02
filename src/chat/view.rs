@@ -1,0 +1,348 @@
+//! The conversation view's `Render`.
+
+use super::*;
+
+impl Render for Gx {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let system_dark = matches!(window.appearance(), gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark);
+        theme::set_palette(None);
+        match self.appearance {
+            Appearance::Light => theme::set_dark(false),
+            Appearance::Dark => theme::set_dark(true),
+            Appearance::System => theme::set_dark(system_dark),
+            Appearance::Preset(i) => theme::set_palette(Some(theme::PRESETS[i.min(theme::PRESETS.len() - 1)].palette)),
+            Appearance::Custom => theme::set_palette(Some(self.live_custom_theme())),
+        }
+        theme::set_zoom(self.zoom);
+        let vp = window.viewport_size();
+        self.window_size = (f32::from(vp.width), f32::from(vp.height));
+        // Drawn in a window in front: whatever finished here has been seen.
+        if self.unread && window.is_window_active() && !self.busy() {
+            self.unread = false;
+            cx.defer_in(window, |this, _, cx| {
+                cx.notify();
+                this.on_host(cx, |_, _| {});
+            });
+        }
+        // Split-off chats sit inside this view, so "contains" would count
+        // their focus as ours: the workspace's own chat needs the exact handle.
+        self.has_focus = if self.chat_only { self.focus.contains_focused(window, cx) } else { self.focus.is_focused(window) };
+        // The chat pane with the keyboard is the one the top bar acts on.
+        if !self.chat_only {
+            if let Some(id) = self.split_chats.iter().find(|(_, g)| g.read(cx).focus.contains_focused(window, cx)).map(|(id, _)| *id) {
+                self.chat_focus = id;
+            } else if self.has_focus {
+                self.chat_focus = 0;
+            }
+        }
+        let (pane_x, pane_y, pane_w, pane_h) = self.pane_rect(window);
+        let z = self.zoom;
+
+        // The docks around the chat area (a split-off chat has none).
+        let host = !self.chat_only;
+        let at = |side| if host { self.tool_at(side) } else { None };
+        let (left, right, bottom) = (at(docks::Side::Left), at(docks::Side::Right), at(docks::Side::Bottom));
+        let side_max = (pane_w / z - 380.).max(240.);
+        let default_w = browser::panel_width(pane_w) / z;
+        let left_w = left.map(|_| self.docks.left_w.unwrap_or(default_w).clamp(240., side_max));
+        let right_w = right.map(|_| self.docks.right_w.unwrap_or(default_w).clamp(240., side_max));
+        let bottom_h = bottom.map(|_| self.docks.bottom_h.unwrap_or(260.).clamp(120., (pane_h / z - 160.).max(120.)));
+        let chat_x = left_w.unwrap_or(0.) * z;
+        let chat_w = pane_w - (left_w.unwrap_or(0.) + right_w.unwrap_or(0.)) * z;
+        let chat_h = pane_h - bottom_h.unwrap_or(0.) * z;
+
+        // The chat area's panes: this conversation is pane 0.
+        let mut leaves = Vec::new();
+        let mut dividers = Vec::new();
+        if host && !self.split_chats.is_empty() {
+            self.chat_tree.layout(shell::Rect { x: 0., y: 0., w: chat_w, h: chat_h }, &mut Vec::new(), &mut leaves, &mut dividers);
+        } else {
+            leaves.push((0, shell::Rect { x: 0., y: 0., w: chat_w, h: chat_h }));
+        }
+        let own_w = leaves.iter().find(|l| l.0 == 0).map(|l| l.1.w).unwrap_or(chat_w);
+        // A narrow pane narrows the column, and drops the notes margin once
+        // it can't hang beside the column.
+        let pane = own_w / z;
+        let (content, margin, rail_fits) = chat_columns(pane);
+        theme::set_columns(content, margin);
+        // Where this pane's split and close buttons end (see `pane_controls`).
+        let under_bar = if host { leaves.iter().find(|l| l.0 == 0).is_none_or(|l| l.1.y < 1.) } else { self.under_bar };
+        let controls_end = controls_top(under_bar) + 24.;
+
+        self.selection.begin_frame();
+        let page = if self.turns.is_empty() || self.replaying {
+            if self.replaying {
+                row(div().text_size(px(13.)).text_color(rgb(FAINT)).child("Opening conversation…"), None)
+            } else {
+                self.render_empty(cx)
+            }
+        } else {
+            self.render_turn(self.active.min(self.turns.len() - 1), cx)
+        };
+        let top_pad = if self.turns.is_empty() { 180. } else { 96. };
+
+        let main = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(match self.render_doc(own_w / z, cx) {
+                Some(doc) => doc,
+                None => div()
+                    .id("page")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .on_scroll_wheel(cx.listener(|this, _, _, _| this.follow = false))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_page_mouse_down))
+                    // Moving between turns swings the new one in.
+                    .child(div().flex().justify_center().pt(px(top_pad)).pb(px(140.)).child(swing_in(
+                        div().child(page),
+                        format!("turn-in-{}", if self.turns.is_empty() { usize::MAX } else { self.active }),
+                        12.,
+                    )))
+                    .into_any_element(),
+            })
+            // Text scrolling up fades out before it reaches the pane's buttons.
+            .when(self.bench.doc.is_none(), |d| {
+                d.child(div().absolute().top_0().left_0().right_0().h(px(controls_end + 4.)).bg(rgb(0xffffff)))
+                    .child(div().absolute().top(px(controls_end + 4.)).left_0().right_0().h(px(16.)).bg(page_fade(180., 0.)))
+            })
+            .children(self.render_conversation_file_tabs(cx))
+            .when(rail_fits && self.turns.len() > 1 && self.bench.doc.is_none(), |d| {
+                d.child(div().absolute().left(px(RAIL_X)).top(relative(0.36)).child(self.render_minimap(cx)))
+            })
+            // Same at the bottom, under the model and mode pickers.
+            .when(self.bench.doc.is_none(), |d| d.child(div().absolute().bottom_0().left_0().right_0().h(px(64.)).bg(linear_gradient(
+                180.,
+                linear_color_stop(page_alpha(0.), 0.),
+                linear_color_stop(page_alpha(1.), 0.62),
+            ))))
+            .when(self.bench.doc.is_none(), |d| d.children(self.render_selection_bar(cx)))
+            // Run lives bottom left, opposite the pickers.
+            .when(host, |d| d.child(div().absolute().left(px(14.)).bottom(px(12.)).child(self.render_run_controls(cx))))
+            .child(
+                div()
+                    .absolute()
+                    .right(px(14.))
+                    .bottom(px(12.))
+                    .flex()
+                    .items_end()
+                    .gap_1()
+                    .children(self.render_context_meter())
+                    .children(self.render_mode_picker(cx))
+                    .child(self.render_model_picker(cx)),
+            );
+        let main = div().size_full().flex().flex_col().child(main).into_any_element();
+
+        // The chat area: one pane, or the split panes with dividers.
+        let chat_area = if leaves.len() < 2 {
+            div().relative().flex_1().min_h_0().w_full().flex().flex_col().child(main)
+        } else {
+            let mut area = div().relative().flex_1().min_h_0().w_full();
+            let mut main = Some(main);
+            for (id, r) in &leaves {
+                let id = *id;
+                let el = if id == 0 {
+                    main.take().unwrap_or_else(|| div().into_any_element())
+                } else if let Some((_, g)) = self.split_chats.iter().find(|(c, _)| *c == id) {
+                    let bounds = Bounds::new(point(gpui::px(pane_x + chat_x + r.x), gpui::px(pane_y + r.y)), size(gpui::px(r.w), gpui::px(r.h)));
+                    g.update(cx, |g, _| {
+                        g.pane = bounds;
+                        g.shown = true;
+                        g.under_bar = r.y < 1.;
+                        wake::poke();
+                        g.zoom = z;
+                        g.appearance = self.appearance;
+                        g.inbox_count = self.inbox_count;
+                        g.inbox_shown = self.inbox_shown;
+                    });
+                    g.clone().into_any_element()
+                } else {
+                    continue;
+                };
+                area = area.child(
+                    div()
+                        .absolute()
+                        .left(gpui::px(r.x))
+                        .top(gpui::px(r.y))
+                        .w(gpui::px(r.w))
+                        .h(gpui::px(r.h))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        // A click in a pane gives it the keyboard; only it shows a caret.
+                        .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                            this.chat_focus = id;
+                            match this.split_chats.iter().find(|(c, _)| *c == id) {
+                                Some((_, g)) => {
+                                    let f = g.read(cx).focus.clone();
+                                    window.focus(&f);
+                                }
+                                None => window.focus(&this.focus),
+                            }
+                            cx.notify();
+                        }))
+                        .child(el),
+                );
+            }
+            for (i, d) in dividers.iter().enumerate() {
+                let (path, axis) = (d.path.clone(), d.axis);
+                let win_area = shell::Rect { x: pane_x + chat_x + d.area.x, y: pane_y + d.area.y, ..d.area };
+                let grab = match axis {
+                    shell::Axis::Row => shell::Rect { x: d.line.x - 3., w: d.line.w + 6., ..d.line },
+                    shell::Axis::Column => shell::Rect { y: d.line.y - 3., h: d.line.h + 6., ..d.line },
+                };
+                area = area.child(div().absolute().left(gpui::px(d.line.x)).top(gpui::px(d.line.y)).w(gpui::px(d.line.w)).h(gpui::px(d.line.h)).bg(rgba(0x00000014))).child(
+                    div()
+                        .id(ElementId::NamedInteger("chat-divider".into(), i as u64))
+                        .absolute()
+                        .left(gpui::px(grab.x))
+                        .top(gpui::px(grab.y))
+                        .w(gpui::px(grab.w))
+                        .h(gpui::px(grab.h))
+                        .cursor(match axis {
+                            shell::Axis::Row => CursorStyle::ResizeLeftRight,
+                            shell::Axis::Column => CursorStyle::ResizeUpDown,
+                        })
+                        .hover(|s| s.bg(rgba(0x4a6cf722)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.chat_drag = Some((path.clone(), axis, win_area));
+                                cx.stop_propagation();
+                            }),
+                        ),
+                );
+            }
+            area
+        };
+
+        let dock = |this: &mut Self, side: docks::Side, t: docks::Tool, w: f32, h: f32, window: &mut Window, cx: &mut Context<Self>| -> AnyElement {
+            let tool = this.render_tool(t, side, w, h, window, cx);
+            let edge = this.render_dock_edge(side, cx);
+            let el = div().relative().flex_none().bg(rgb(0xffffff)).border_color(rgba(0x00000012));
+            match side {
+                docks::Side::Left => el.w(px(w)).h_full().border_r_1().child(swing_x(div().size_full().child(tool), "dock-left-in".into(), -36.)),
+                docks::Side::Right => el.w(px(w)).h_full().border_l_1().child(swing_x(div().size_full().child(tool), "dock-right-in".into(), 36.)),
+                docks::Side::Bottom => el.w_full().h(px(h)).border_t_1().child(swing_in(div().size_full().child(tool), "dock-bottom-in".into(), 24.)),
+            }
+            .child(edge)
+            .into_any_element()
+        };
+        let full_h = pane_h / z;
+        let left_el = match (left, left_w) {
+            (Some(t), Some(w)) => Some(dock(self, docks::Side::Left, t, w, full_h, window, cx)),
+            _ => None,
+        };
+        let right_el = match (right, right_w) {
+            (Some(t), Some(w)) => Some(dock(self, docks::Side::Right, t, w, full_h, window, cx)),
+            _ => None,
+        };
+        let bottom_el = match (bottom, bottom_h) {
+            (Some(t), Some(h)) => Some(dock(self, docks::Side::Bottom, t, chat_w / z, h, window, cx)),
+            _ => None,
+        };
+        // The browser's page only streams while it's showing.
+        if self.browser.open && !(left == Some(docks::Tool::Browser) || right == Some(docks::Tool::Browser) || bottom == Some(docks::Tool::Browser)) {
+            self.browser.hide();
+        }
+        if !(left == Some(docks::Tool::Extension) || right == Some(docks::Tool::Extension) || bottom == Some(docks::Tool::Extension)) {
+            self.ext_panels.hide();
+        }
+        let center = div().flex_1().min_w_0().h_full().flex().flex_col().child(chat_area).children(bottom_el);
+
+        // Each chat pane's own controls, in its top-right corner: split it,
+        // and close it if it was split off.
+        let mut pane_controls = Vec::new();
+        if host {
+            for (id, r) in &leaves {
+                let id = *id;
+                // An open file or diff has its own buttons there.
+                if id == 0 && self.bench.doc.is_some() {
+                    continue;
+                }
+                let top = r.y.max(0.) + controls_top(r.y < 1.) * z;
+                let right = pane_w - (chat_x + r.x + r.w) + 10. * z;
+                let split = |this: &Self, key: &'static str, icon: &'static str, axis: shell::Axis| {
+                    this.topbar_icon(key, icon, false, false).on_click(cx.listener(move |this, _, window, cx| {
+                        this.chat_focus = id;
+                        this.split_chat(axis, window, cx);
+                    }))
+                };
+                let mut el = div()
+                    .id(ElementId::NamedInteger("pane-controls".into(), id))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .absolute()
+                    .top(gpui::px(top))
+                    .right(gpui::px(right))
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .child(split(self, "pane-split-right", "icons/split-right.svg", shell::Axis::Row))
+                    .child(split(self, "pane-split-down", "icons/split-down.svg", shell::Axis::Column));
+                if id != 0 {
+                    el = el.child(self.topbar_icon("pane-close", "icons/close.svg", false, false).on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_chat(id);
+                        cx.notify();
+                    })));
+                }
+                pane_controls.push(el.into_any_element());
+            }
+        }
+
+        let root = self.with_actions(div(), cx);
+        root
+            .size_full()
+            .relative()
+            .flex()
+            .bg(rgb(0xffffff))
+            .font_family(".SystemUIFont")
+            // While a web page has focus, gx's editing keys step aside so
+            // typing, Backspace and ⌘C reach the page. App shortcuts stay.
+            .key_context(if self.browser_has_focus() || self.ext_has_focus() {
+                "GxPage"
+            } else if self.term.open && self.term.focused {
+                // Keys go to the shell; only app shortcuts stay.
+                "GxTerm"
+            } else if self.bench.editing_code && self.bench.field_ref().is_none() && self.palette.is_none() && !self.settings {
+                // The file editor: VS Code's keys on top of the usual ones.
+                "Gx Code"
+            } else {
+                "Gx"
+            })
+            .on_key_down(cx.listener(Self::terminal_key_down))
+            .on_key_down(cx.listener(Self::browser_key_down))
+            .on_key_down(cx.listener(Self::ext_key_down))
+            .track_focus(&self.focus)
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.add_attachments(paths.paths());
+                cx.notify();
+            }))
+            // A click anywhere in gx takes keyboard focus back from the page.
+            .capture_any_mouse_down(cx.listener(|this, _, window, _| {
+                // The terminal takes focus back in its own mouse-down.
+                this.term.focused = false;
+                if this.ext_panels.focused {
+                    this.ext_panels.release_focus();
+                }
+                if this.browser.open {
+                    this.browser.release_focus();
+                    window.focus(&this.focus);
+                }
+            }))
+            .children(left_el)
+            .child(center)
+            .children(right_el)
+            .when(host, |d| d.child(self.render_topbar((chat_x, chat_w), cx)))
+            .children(pane_controls)
+            .when(host && cx.has_active_drag(), |d| d.child(self.render_drop_zones(38., cx)))
+            .when(self.sidebar, |d| d.child(self.render_sidebar(cx)))
+            .when(self.palette.is_some(), |d| d.child(self.render_palette(cx)))
+            .when(self.settings, |d| d.child(self.render_settings(cx)))
+            .when(self.shortcuts, |d| d.child(self.render_shortcuts(cx)))
+    }
+}

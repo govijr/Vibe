@@ -26,7 +26,8 @@ use crate::{
     platform,
     theme::{self, px, rgb, rgba},
     workbench::{media_kind_for, MediaKind},
-    Gx, BODY, FAINT, INK, MUTED,
+    chat::Gx,
+    ui::{BODY, FAINT, INK, MUTED},
 };
 
 /// Bigger images aren't shown; `MAX_SIDE` is how far others are scaled down.
