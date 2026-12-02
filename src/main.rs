@@ -23,6 +23,7 @@ mod cookies;
 mod desktop;
 mod docks;
 mod editor;
+mod engine;
 mod ext_panel;
 mod extensions;
 mod file_icons;

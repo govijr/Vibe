@@ -12,16 +12,16 @@ impl Gx {
             self.show_flash(self.wait_message());
             return;
         }
-        if !matches!(self.status, Status::Ready) || self.session_id.is_none() {
+        if !matches!(self.conv.status, Status::Ready) || self.conv.session_id.is_none() {
             return;
         }
         let (text, extra) = self.expand_mentions(&text);
         let prompt = match self.quote.take() {
-            Some(q) => quoted_prompt(&q.text, q.turn + 1 == self.turns.len() && q.span.0.key.0 > 0, &text),
+            Some(q) => quoted_prompt(&q.text, q.turn + 1 == self.conv.turns.len() && q.span.0.key.0 > 0, &text),
             None => text.clone(),
         };
-        if !self.can_read_images && self.attachments.iter().any(|a| matches!(a, Attachment::Image { .. })) {
-            self.show_flash(format!("{} can't read images", self.agent.label()));
+        if !self.conv.can_read_images && self.attachments.iter().any(|a| matches!(a, Attachment::Image { .. })) {
+            self.show_flash(format!("{} can't read images", self.conv.agent.label()));
             return;
         }
         self.editor.clear();
@@ -45,31 +45,31 @@ impl Gx {
             self.show_flash(self.wait_message());
             return;
         }
-        let Some(text) = self.turns.get(t).filter(|t| !t.prompt.is_empty() || !t.attachments.is_empty()).map(|t| t.prompt.clone()) else {
+        let Some(text) = self.conv.turns.get(t).filter(|t| !t.prompt.is_empty() || !t.attachments.is_empty()).map(|t| t.prompt.clone()) else {
             return;
         };
-        if matches!(self.status, Status::Ready) {
-            let attachments = self.turns[t].attachments.clone();
+        if matches!(self.conv.status, Status::Ready) {
+            let attachments = self.conv.turns[t].attachments.clone();
             self.send(text.clone(), text, attachments);
         }
     }
 
     /// Put an earlier prompt back in the box to change and send again.
     pub(crate) fn edit_prompt(&mut self, t: usize) {
-        let Some(text) = self.turns.get(t).map(|t| t.prompt.clone()) else { return };
-        self.attachments = self.turns[t].attachments.clone();
+        let Some(text) = self.conv.turns.get(t).map(|t| t.prompt.clone()) else { return };
+        self.attachments = self.conv.turns[t].attachments.clone();
         self.editor.set_text(&text);
         self.editor.select_all();
         self.quote = None;
         self.selection.clear();
-        self.active = self.turns.len().saturating_sub(1);
+        self.active = self.conv.turns.len().saturating_sub(1);
         self.follow = true;
         self.scroll.scroll_to_bottom();
         self.touch_caret();
     }
 
     pub(crate) fn send(&mut self, text: String, prompt: String, attachments: Vec<Attachment>) {
-        let Some(session) = self.session_id.clone() else { return };
+        let Some(session) = self.conv.session_id.clone() else { return };
         let mut blocks = Vec::new();
         if let Some(note) = self.take_checkpoint_note() {
             blocks.push(json!({"type": "text", "text": note}));
@@ -86,8 +86,8 @@ impl Gx {
         }
         let mut turn = Turn::new(text, true);
         turn.attachments = attachments;
-        self.turns.push(turn);
-        self.active = self.turns.len() - 1;
+        self.conv.turns.push(turn);
+        self.active = self.conv.turns.len() - 1;
         self.selection.clear();
         self.follow = true;
         self.remember_choice();
@@ -96,10 +96,10 @@ impl Gx {
 
     /// Pick up where a stopped reply left off.
     pub(crate) fn resume(&mut self) {
-        if self.busy() || !matches!(self.status, Status::Ready) {
+        if self.busy() || !matches!(self.conv.status, Status::Ready) {
             return;
         }
-        if let Some(t) = self.turns.last_mut() {
+        if let Some(t) = self.conv.turns.last_mut() {
             t.stopped = None;
         }
         self.send("Continue".into(), "Continue where you left off.".into(), Vec::new());
@@ -111,10 +111,9 @@ impl Gx {
         if self.drop_held_prompt() {
             return;
         }
-        if let (Some(acp), Some(session)) = (self.acp.as_mut(), self.session_id.clone()) {
-            if self.turns.last().is_some_and(|t| t.running) {
-                acp.notify("session/cancel", json!({"sessionId": session}));
-            }
+        let running = self.conv.running();
+        if let (Some(acp), Some(session), true) = (self.conv.acp.as_mut(), self.conv.session_id.clone(), running) {
+            acp.notify("session/cancel", json!({"sessionId": session}));
         }
     }
 
@@ -124,10 +123,10 @@ impl Gx {
             self.show_flash(self.wait_message());
             return;
         }
-        let Some(session) = self.session_id.clone() else { return };
+        let Some(session) = self.conv.session_id.clone() else { return };
         self.wanted = None;
         let before = self.choice_before();
-        self.model = Some(value.clone());
+        self.conv.model = Some(value.clone());
         self.request_model(&session, &value, before);
     }
 
@@ -138,31 +137,31 @@ impl Gx {
             return;
         }
         let before = self.choice_before();
-        let (Some(session), Some(effort)) = (self.session_id.clone(), self.effort.as_mut()) else { return };
+        let (Some(session), Some(effort)) = (self.conv.session_id.clone(), self.conv.effort.as_mut()) else { return };
         self.wanted = None;
         effort.current = Some(value.clone());
         let id = effort.id.clone();
-        self.request("session/set_config_option", json!({"sessionId": session, "configId": id, "value": value}), before);
+        self.conv.request("session/set_config_option", json!({"sessionId": session, "configId": id, "value": value}), before);
     }
 
     pub(crate) fn choice_before(&self) -> Pending {
-        Pending::SetModel { model: self.model.clone(), effort: self.effort.as_ref().and_then(|e| e.current.clone()) }
+        Pending::SetModel { model: self.conv.model.clone(), effort: self.conv.effort.as_ref().and_then(|e| e.current.clone()) }
     }
 
     pub(crate) fn request_model(&mut self, session: &str, value: &str, kind: Pending) {
-        if self.legacy_models {
-            self.request("session/set_model", json!({"sessionId": session, "modelId": value}), kind);
+        if self.conv.legacy_models {
+            self.conv.request("session/set_model", json!({"sessionId": session, "modelId": value}), kind);
         } else {
-            self.request("session/set_config_option", json!({"sessionId": session, "configId": "model", "value": value}), kind);
+            self.conv.request("session/set_config_option", json!({"sessionId": session, "configId": "model", "value": value}), kind);
         }
     }
 
     /// Note which model and effort this conversation uses, for when it's reopened.
     pub(crate) fn remember_choice(&self) {
-        let Some(session) = &self.session_id else { return };
-        let effort = self.effort.as_ref().and_then(|e| e.current.clone());
-        if self.model.is_some() || effort.is_some() {
-            session::Choice { agent: self.agent.id().to_string(), model: self.model.clone(), effort }.save(session);
+        let Some(session) = &self.conv.session_id else { return };
+        let effort = self.conv.effort.as_ref().and_then(|e| e.current.clone());
+        if self.conv.model.is_some() || effort.is_some() {
+            session::Choice { agent: self.conv.agent.id().to_string(), model: self.conv.model.clone(), effort }.save(session);
         }
     }
 
@@ -171,23 +170,23 @@ impl Gx {
     /// be sent, so a prompt never goes to the wrong model.
     pub(crate) fn restore_choice(&mut self) {
         let step = self.wanted.as_mut().and_then(|wanted| {
-            let models: Vec<&str> = self.models.iter().map(|m| m.value.as_str()).collect();
-            let efforts: Vec<&str> = self.effort.iter().flat_map(|e| &e.options).map(|(v, _)| v.as_str()).collect();
-            let effort = self.effort.as_ref().and_then(|e| e.current.as_deref());
-            wanted.next_step(self.model.as_deref(), &models, effort, &efforts)
+            let models: Vec<&str> = self.conv.models.iter().map(|m| m.value.as_str()).collect();
+            let efforts: Vec<&str> = self.conv.effort.iter().flat_map(|e| &e.options).map(|(v, _)| v.as_str()).collect();
+            let effort = self.conv.effort.as_ref().and_then(|e| e.current.as_deref());
+            wanted.next_step(self.conv.model.as_deref(), &models, effort, &efforts)
         });
-        let (Some(session), Some(step)) = (self.session_id.clone(), step) else {
+        let (Some(session), Some(step)) = (self.conv.session_id.clone(), step) else {
             self.wanted = None;
-            self.status = Status::Ready;
+            self.conv.status = Status::Ready;
             return;
         };
-        self.status = Status::Starting;
+        self.conv.status = Status::Starting;
         let kind = Pending::RestoreChoice { session: session.clone(), step: step.clone() };
         match step {
             session::Step::Model(value) => self.request_model(&session, &value, kind),
             session::Step::Effort(value) => {
-                let id = self.effort.as_ref().map(|e| e.id.clone()).unwrap_or_default();
-                self.request("session/set_config_option", json!({"sessionId": session, "configId": id, "value": value}), kind);
+                let id = self.conv.effort.as_ref().map(|e| e.id.clone()).unwrap_or_default();
+                self.conv.request("session/set_config_option", json!({"sessionId": session, "configId": id, "value": value}), kind);
             }
         }
     }
@@ -199,12 +198,12 @@ impl Gx {
             self.show_flash(self.wait_message());
             return;
         }
-        let Some(session) = self.session_id.clone() else { return };
-        self.mode = Some(value.clone());
-        if self.legacy_modes {
-            self.request("session/set_mode", json!({"sessionId": session, "modeId": value}), Pending::SetMode);
+        let Some(session) = self.conv.session_id.clone() else { return };
+        self.conv.mode = Some(value.clone());
+        if self.conv.legacy_modes {
+            self.conv.request("session/set_mode", json!({"sessionId": session, "modeId": value}), Pending::SetMode);
         } else {
-            self.request(
+            self.conv.request(
                 "session/set_config_option",
                 json!({"sessionId": session, "configId": "mode", "value": value}),
                 Pending::SetMode,
@@ -213,21 +212,21 @@ impl Gx {
     }
 
     pub(crate) fn cycle_mode(&mut self) {
-        if self.modes.len() < 2 {
+        if self.conv.modes.len() < 2 {
             return;
         }
-        let ix = self.modes.iter().position(|m| Some(&m.value) == self.mode.as_ref()).map_or(0, |i| (i + 1) % self.modes.len());
-        let next = self.modes[ix].value.clone();
+        let ix = self.conv.modes.iter().position(|m| Some(&m.value) == self.conv.mode.as_ref()).map_or(0, |i| (i + 1) % self.conv.modes.len());
+        let next = self.conv.modes[ix].value.clone();
         self.set_mode(next);
     }
 
     pub(crate) fn mode_name(&self) -> Option<String> {
-        let m = self.mode.as_ref()?;
-        Some(self.modes.iter().find(|o| &o.value == m).map(|o| o.name.clone()).unwrap_or_else(|| m.clone()))
+        let m = self.conv.mode.as_ref()?;
+        Some(self.conv.modes.iter().find(|o| &o.value == m).map(|o| o.name.clone()).unwrap_or_else(|| m.clone()))
     }
 
     pub(crate) fn answer_permission(&mut self, turn: usize, item: usize, option: String) {
-        let Some(Item::Ask { request_id, chosen, .. }) = self.turns.get_mut(turn).and_then(|t| t.items.get_mut(item)) else {
+        let Some(Item::Ask { request_id, chosen, .. }) = self.conv.turns.get_mut(turn).and_then(|t| t.items.get_mut(item)) else {
             return;
         };
         if chosen.is_some() {
@@ -241,7 +240,7 @@ impl Gx {
             }
             return;
         }
-        if let Some(acp) = self.acp.as_mut() {
+        if let Some(acp) = self.conv.acp.as_mut() {
             acp.respond(id, json!({"outcome": {"outcome": "selected", "optionId": option}}));
         }
     }

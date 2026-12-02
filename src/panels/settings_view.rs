@@ -41,7 +41,7 @@ impl Gx {
             })));
         let mut agents = div().flex().flex_wrap().gap_1();
         for a in Agent::all() {
-            let selected = a.id() == self.agent.id();
+            let selected = a.id() == self.conv.agent.id();
             agents = agents.child(segment(ElementId::Name(format!("agent-{}", a.id()).into()), a.label(), selected).on_click(
                 cx.listener(move |this, _, _, cx| {
                     this.set_agent(a.clone());
@@ -63,7 +63,7 @@ impl Gx {
                 this.choose_folder(cx);
                 cx.notify();
             }));
-        let context = match self.context {
+        let context = match self.conv.context {
             Some((used, size)) => format!("{} of {} tokens", short_count(used), short_count(size)),
             None => "Shows after the first reply".into(),
         };
@@ -205,8 +205,8 @@ impl Gx {
         );
         // gx's own browser tools come first.
         let on = self.builtin_browser_on();
-        let detail = if matches!(self.status, Status::Ready) && !self.mcp_http {
-            format!("{} can't connect to it", self.agent.label())
+        let detail = if matches!(self.conv.status, Status::Ready) && !self.mcp_http {
+            format!("{} can't connect to it", self.conv.agent.label())
         } else {
             "Lets the agent open, read, click and type in the browser panel".to_string()
         };
@@ -251,8 +251,8 @@ impl Gx {
         let installed = crate::desktop::find_bin().is_some();
         let detail = if !installed {
             format!("Needs agent-desktop: {}", crate::desktop::INSTALL_HINT)
-        } else if matches!(self.status, Status::Ready) && !self.mcp_http {
-            format!("{} can't connect to it", self.agent.label())
+        } else if matches!(self.conv.status, Status::Ready) && !self.mcp_http {
+            format!("{} can't connect to it", self.conv.agent.label())
         } else {
             "Lets the agent see and use other apps. It asks you before touching each one".to_string()
         };
@@ -287,7 +287,7 @@ impl Gx {
             let on = self.mcp_state.is_on(server, &self.workspace);
             let unsupported = match &server.spec {
                 mcp::Spec::Stdio { .. } => false,
-                mcp::Spec::Http { sse, .. } => matches!(self.status, Status::Ready) && !(if *sse { self.mcp_sse } else { self.mcp_http }),
+                mcp::Spec::Http { sse, .. } => matches!(self.conv.status, Status::Ready) && !(if *sse { self.mcp_sse } else { self.mcp_http }),
             };
             let mut name = div().flex().items_center().gap_1p5().child(div().text_color(rgb(BODY)).child(server.name.clone()));
             if server.source == mcp::Source::Project {
@@ -296,7 +296,7 @@ impl Gx {
                 );
             }
             let detail = if unsupported {
-                format!("{} can't connect to this kind of server", self.agent.label())
+                format!("{} can't connect to this kind of server", self.conv.agent.label())
             } else {
                 server.summary()
             };
@@ -382,7 +382,7 @@ impl Gx {
 impl Gx {
     /// "62% context" near the model picker once the window is half full.
     pub fn render_context_meter(&self) -> Option<AnyElement> {
-        let (used, size) = self.context?;
+        let (used, size) = self.conv.context?;
         if size == 0 {
             return None;
         }

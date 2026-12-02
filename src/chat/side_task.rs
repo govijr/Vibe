@@ -35,12 +35,12 @@ impl Gx {
         if self.side_task.is_some() {
             return Err("Still working on the last one".into());
         }
-        if !matches!(self.status, Status::Ready) || self.acp.is_none() {
-            return Err(format!("{} isn't connected yet", self.agent.label()));
+        if !matches!(self.conv.status, Status::Ready) || self.conv.acp.is_none() {
+            return Err(format!("{} isn't connected yet", self.conv.agent.label()));
         }
         self.side_task = Some(SideTask { kind, prompt: format!("{SIDE_MARK} {prompt}"), session: None, text: String::new() });
         // No MCP servers: the answer has to come from the prompt alone.
-        self.request("session/new", json!({"cwd": self.workspace.to_string_lossy(), "mcpServers": []}), Pending::SideNew);
+        self.conv.request("session/new", json!({"cwd": self.workspace.to_string_lossy(), "mcpServers": []}), Pending::SideNew);
         Ok(())
     }
 
@@ -61,7 +61,7 @@ impl Gx {
             (None, Some(id)) => {
                 task.session = Some(id.clone());
                 let prompt = task.prompt.clone();
-                self.request("session/prompt", json!({"sessionId": id, "prompt": [{"type": "text", "text": prompt}]}), Pending::SidePrompt);
+                self.conv.request("session/prompt", json!({"sessionId": id, "prompt": [{"type": "text", "text": prompt}]}), Pending::SidePrompt);
             }
             (error, _) => self.finish_side_task(Err(error.unwrap_or_else(|| "The agent didn't start a session".into()))),
         }
@@ -92,7 +92,7 @@ impl Gx {
 
     /// A permission request from the side session: always no.
     pub(crate) fn refuse_side_permission(&mut self, id: Value) {
-        if let Some(acp) = self.acp.as_mut() {
+        if let Some(acp) = self.conv.acp.as_mut() {
             acp.respond(id, json!({"outcome": {"outcome": "cancelled"}}));
         }
     }
@@ -117,8 +117,8 @@ impl Gx {
 
     /// Delete the side session, or hide it where the agent can't delete.
     fn discard_side_session(&mut self, id: String) {
-        if self.can_delete_sessions {
-            self.request("session/delete", json!({"sessionId": id}), Pending::SideDelete);
+        if self.conv.can_delete_sessions {
+            self.conv.request("session/delete", json!({"sessionId": id}), Pending::SideDelete);
         } else {
             self.hidden.push(id);
             save_state("hidden", &serde_json::to_string(&self.hidden).unwrap_or_default());

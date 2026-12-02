@@ -18,13 +18,13 @@ impl Gx {
     /// A conversation started or reopened: use what it was set to, or else
     /// its project's default.
     pub(crate) fn adopt_access(&mut self) {
-        let saved = self.session_id.as_deref().and_then(access::for_session);
-        self.access = saved.unwrap_or_else(|| access::for_project(&self.access_project()));
+        let saved = self.conv.session_id.as_deref().and_then(access::for_session);
+        self.conv.access = saved.unwrap_or_else(|| access::for_project(&self.access_project()));
     }
 
     pub(crate) fn set_access(&mut self, level: Access) {
-        self.access = level;
-        if let Some(id) = &self.session_id {
+        self.conv.access = level;
+        if let Some(id) = &self.conv.session_id {
             access::set_session(id, level);
         }
         self.show_flash(format!("{} for this conversation", level.label()));
@@ -36,29 +36,29 @@ impl Gx {
 
     /// Make this conversation's level the default for new ones in its project.
     pub(crate) fn set_project_access(&mut self) {
-        access::set_project(&self.access_project(), self.access);
-        self.show_flash(format!("New conversations here start with {}", self.access.label().to_lowercase()));
+        access::set_project(&self.access_project(), self.conv.access);
+        self.show_flash(format!("New conversations here start with {}", self.conv.access.label().to_lowercase()));
     }
 
     /// Whether gx's access level applies: once the agent has started, and
     /// not for agents whose own modes already set how much they may do (see
     /// `access::agent_has_permission_modes`).
     pub(crate) fn access_applies(&self) -> bool {
-        self.session_id.is_some() && !access::agent_has_permission_modes(self.modes.iter().map(|m| m.value.as_str()))
+        self.conv.session_id.is_some() && !access::agent_has_permission_modes(self.conv.modes.iter().map(|m| m.value.as_str()))
     }
 
     /// Answer a permission request without asking, if the access level
     /// covers it. Returns the request back when it still needs you.
     pub(crate) fn auto_permission(&mut self, id: Value, title: &str, kind: &str, options: &[AskOption]) -> Option<Value> {
-        if !self.access_applies() || !self.access.allows(kind) {
+        if !self.access_applies() || !self.conv.access.allows(kind) {
             return Some(id);
         }
         let Some(choice) = access::auto_option(options.iter().map(|o| (o.id.as_str(), o.kind.as_str()))).map(str::to_string) else {
             return Some(id);
         };
-        let Some(acp) = self.acp.as_mut() else { return Some(id) };
+        let Some(acp) = self.conv.acp.as_mut() else { return Some(id) };
         acp.respond(id.clone(), json!({"outcome": {"outcome": "selected", "optionId": choice}}));
-        self.current_turn().items.push(Item::Ask {
+        self.conv.current_turn().items.push(Item::Ask {
             request_id: id,
             title: title.to_string(),
             options: options.to_vec(),
@@ -73,7 +73,7 @@ impl Gx {
         if !self.access_applies() {
             return None;
         }
-        let level = self.access;
+        let level = self.conv.access;
         let trigger = div()
             .id("access-trigger")
             .px_2()

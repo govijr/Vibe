@@ -7,45 +7,45 @@ impl Gx {
 
     pub(crate) fn connect(&mut self) {
         self.reset_browser_session();
-        self.acp = None;
-        self.pending.clear();
+        self.conv.acp = None;
+        self.conv.pending.clear();
         self.sessions_loading = false;
-        self.context = None;
+        self.conv.context = None;
         self.flash = None;
         if self.remote_host.is_none() && (!self.workspace.is_dir() || self.workspace == PathBuf::from("/")) {
-            self.status = Status::NeedsFolder;
+            self.conv.status = Status::NeedsFolder;
             return;
         }
-        self.status = Status::Starting;
+        self.conv.status = Status::Starting;
         self.wanted = None;
-        self.models.clear();
-        self.model = None;
-        self.modes.clear();
-        self.mode = None;
-        self.legacy_modes = false;
-        self.legacy_models = false;
-        self.effort = None;
-        self.auth_methods.clear();
+        self.conv.models.clear();
+        self.conv.model = None;
+        self.conv.modes.clear();
+        self.conv.mode = None;
+        self.conv.legacy_modes = false;
+        self.conv.legacy_models = false;
+        self.conv.effort = None;
+        self.conv.auth_methods.clear();
         self.auth_tab = None;
-        self.can_list_sessions = false;
-        self.can_load_sessions = false;
-        self.commands.clear();
+        self.conv.can_list_sessions = false;
+        self.conv.can_load_sessions = false;
+        self.conv.commands.clear();
         self.files = None;
         self.completion = None;
-        let agent = self.agent.clone();
+        let agent = self.conv.agent.clone();
         let connection = if let Some(host) = &self.remote_host {
             Acp::spawn_remote(host, &agent, &self.workspace)
         } else {
             let Some((bin, args)) = agent.find() else {
-                self.status = Status::Failed(format!("{} isn't installed. {}", agent.label(), agent.install_hint()));
+                self.conv.status = Status::Failed(format!("{} isn't installed. {}", agent.label(), agent.install_hint()));
                 return;
             };
             Acp::spawn(&bin, &args, &agent.env(), &self.workspace).map_err(|error| error.to_string())
         };
         match connection {
             Ok(acp) => {
-                self.acp = Some(acp);
-                self.request(
+                self.conv.acp = Some(acp);
+                self.conv.request(
                     "initialize",
                     json!({
                         "protocolVersion": 1,
@@ -60,13 +60,13 @@ impl Gx {
                     Pending::Init,
                 );
             }
-            Err(e) => self.status = Status::Failed(format!("Couldn't start {}: {e}", agent.label())),
+            Err(e) => self.conv.status = Status::Failed(format!("Couldn't start {}: {e}", agent.label())),
         }
     }
 
     pub(crate) fn set_agent(&mut self, agent: Agent) {
         self.model_menu = false;
-        if agent.id() == self.agent.id() {
+        if agent.id() == self.conv.agent.id() {
             return;
         }
         if self.busy() {
@@ -74,12 +74,12 @@ impl Gx {
             return;
         }
         save_state("agent", agent.id());
-        self.agent = agent;
-        self.turns.clear();
+        self.conv.agent = agent;
+        self.conv.turns.clear();
         self.selection.clear();
         self.active = 0;
-        self.title = None;
-        self.session_id = None;
+        self.conv.title = None;
+        self.conv.session_id = None;
         self.quote = None;
         self.sessions.clear();
         self.checkpoints = Default::default();
@@ -88,7 +88,7 @@ impl Gx {
 
     /// An error message, with the agent's last stderr lines when it wrote any.
     pub(crate) fn with_stderr(&self, msg: String) -> String {
-        let tail = self.acp.as_ref().and_then(|a| a.stderr_tail(12)).unwrap_or_default();
+        let tail = self.conv.acp.as_ref().and_then(|a| a.stderr_tail(12)).unwrap_or_default();
         // Adapters log progress as "[phase] …" lines; keep the ones that explain.
         let lines: Vec<&str> = tail.lines().filter(|l| !l.trim_start().starts_with('[') && !msg.contains(l.trim())).collect();
         let mut out = msg;
@@ -105,22 +105,22 @@ impl Gx {
     pub(crate) fn start_auth(&mut self, method: AuthMethod) {
         match &method.terminal_args {
             Some(args) => {
-                let command = if self.remote_host.is_some() { Some(self.agent.remote_command(args)) } else { self.agent.shell_command(args) };
+                let command = if self.remote_host.is_some() { Some(self.conv.agent.remote_command(args)) } else { self.conv.agent.shell_command(args) };
                 let Some(command) = command else {
-                    self.show_flash(format!("{} isn't installed", self.agent.label()));
+                    self.show_flash(format!("{} isn't installed", self.conv.agent.label()));
                     return;
                 };
                 match self.spawn_command_tab(&command) {
                     Ok(tab) => {
                         self.auth_tab = Some(tab);
-                        self.status = Status::NeedsAuth(format!("Finish logging in to {} in the terminal below.", self.agent.label()));
+                        self.conv.status = Status::NeedsAuth(format!("Finish logging in to {} in the terminal below.", self.conv.agent.label()));
                     }
                     Err(e) => self.show_flash(format!("Couldn't open a terminal: {e}")),
                 }
             }
             None => {
-                self.status = Status::Starting;
-                self.request("authenticate", json!({"methodId": method.id}), Pending::Authenticate);
+                self.conv.status = Status::Starting;
+                self.conv.request("authenticate", json!({"methodId": method.id}), Pending::Authenticate);
             }
         }
     }
@@ -132,8 +132,8 @@ impl Gx {
             Some((false, _, _)) => false,
             _ => {
                 self.auth_tab = None;
-                if matches!(self.status, Status::NeedsAuth(_)) {
-                    self.status = Status::Starting;
+                if matches!(self.conv.status, Status::NeedsAuth(_)) {
+                    self.conv.status = Status::Starting;
                     self.new_session();
                 }
                 true
@@ -142,19 +142,12 @@ impl Gx {
     }
 
     pub(crate) fn wait_message(&self) -> String {
-        format!("Wait for {} to finish first", self.agent.label())
+        format!("Wait for {} to finish first", self.conv.agent.label())
     }
 
     pub(crate) fn show_flash(&mut self, text: impl Into<String>) {
         self.flash = Some((text.into(), Instant::now() + FLASH_FOR));
         wake::poke();
-    }
-
-    pub(crate) fn request(&mut self, method: &str, params: Value, kind: Pending) {
-        if let Some(acp) = self.acp.as_mut() {
-            let id = acp.request(method, params);
-            self.pending.insert(id, kind);
-        }
     }
 
     pub(crate) fn choose_folder(&mut self, cx: &mut Context<Self>) {
@@ -201,18 +194,18 @@ impl Gx {
         self.place = shell::workspace_label(&self.workspace, self.remote_host.as_ref());
         self.reset_workbench();
         save_workspace(&self.workspace);
-        self.turns.clear();
+        self.conv.turns.clear();
         self.selection.clear();
         self.active = 0;
-        self.title = None;
-        self.session_id = None;
+        self.conv.title = None;
+        self.conv.session_id = None;
         self.quote = None;
         self.sessions.clear();
         self.connect();
     }
 
     pub(crate) fn busy(&self) -> bool {
-        self.turns.last().is_some_and(|t| t.running) || self.replaying
+        self.conv.running() || self.conv.replaying
     }
 
     /// The MCP servers that are on, in the agent's format. Remote ones are
@@ -275,8 +268,8 @@ impl Gx {
             AskOption { id: "allow".into(), name: "Allow for this conversation".into(), kind: "allow_always".into() },
             AskOption { id: "deny".into(), name: "Don't allow".into(), kind: "reject_once".into() },
         ];
-        self.pending_notice = Some(("Needs your OK".into(), format!("{} wants to {ask}", self.agent.label())));
-        self.current_turn().items.push(Item::Ask { request_id: json!({"gx_desktop": n}), title: ask, options, chosen: None, auto: false });
+        self.pending_notice = Some(("Needs your OK".into(), format!("{} wants to {ask}", self.conv.agent.label())));
+        self.conv.current_turn().items.push(Item::Ask { request_id: json!({"gx_desktop": n}), title: ask, options, chosen: None, auto: false });
     }
 
     pub(crate) fn builtin_browser_on(&self) -> bool {
@@ -293,17 +286,17 @@ impl Gx {
     }
 
     pub(crate) fn new_session(&mut self) {
-        self.session_id = None;
-        self.context = None;
+        self.conv.session_id = None;
+        self.conv.context = None;
         self.flash = None;
-        self.replaying = false;
-        self.pending.retain(|_, kind| !matches!(kind, Pending::NewSession | Pending::Load));
+        self.conv.replaying = false;
+        self.conv.pending.retain(|_, kind| !matches!(kind, Pending::NewSession | Pending::Load));
         self.reset_browser_session();
         for (_, tx) in self.desktop_asks.drain() {
             let _ = tx.send(Err("The conversation has changed".into()));
         }
         let servers = self.session_mcp_servers();
-        self.request(
+        self.conv.request(
             "session/new",
             json!({"cwd": self.workspace.to_string_lossy(), "mcpServers": servers}),
             Pending::NewSession,
@@ -311,10 +304,10 @@ impl Gx {
     }
 
     pub(crate) fn start_new_conversation(&mut self) {
-        self.turns.clear();
+        self.conv.turns.clear();
         self.selection.clear();
         self.active = 0;
-        self.title = None;
+        self.conv.title = None;
         self.quote = None;
         self.sidebar = false;
         self.wanted = None;
@@ -322,48 +315,48 @@ impl Gx {
     }
 
     pub(crate) fn refresh_sessions(&mut self) {
-        if self.sessions_loading || self.acp.is_none() {
+        if self.sessions_loading || self.conv.acp.is_none() {
             return;
         }
-        if !self.can_list_sessions {
+        if !self.conv.can_list_sessions {
             self.sessions.clear();
             return;
         }
         self.sessions_loading = true;
-        self.request("session/list", json!({}), Pending::List { cursors: HashSet::new() });
+        self.conv.request("session/list", json!({}), Pending::List { cursors: HashSet::new() });
     }
 
     pub(crate) fn cancel_session_refresh(&mut self) {
-        self.pending.retain(|_, kind| !matches!(kind, Pending::List { .. }));
+        self.conv.pending.retain(|_, kind| !matches!(kind, Pending::List { .. }));
         self.sessions_loading = false;
     }
 
     pub(crate) fn load_session(&mut self, id: String, cwd: String) {
-        if self.turns.last().is_some_and(|t| t.running) {
+        if self.conv.running() {
             self.show_flash(self.wait_message());
             return;
         }
-        if !self.can_load_sessions {
-            self.show_flash(format!("{} can't reopen past conversations", self.agent.label()));
+        if !self.conv.can_load_sessions {
+            self.show_flash(format!("{} can't reopen past conversations", self.conv.agent.label()));
             return;
         }
         let workspace_changed = !cwd.is_empty() && self.remote_host.is_none() && self.workspace != std::path::Path::new(&cwd);
         if workspace_changed && !self.save_before_workspace_change() {
             return;
         }
-        self.turns.clear();
+        self.conv.turns.clear();
         self.selection.clear();
         self.active = 0;
         self.quote = None;
-        self.replaying = true;
+        self.conv.replaying = true;
         self.reset_browser_session();
-        self.last_user_msg = None;
-        self.context = None;
+        self.conv.last_user_msg = None;
+        self.conv.context = None;
         self.flash = None;
-        self.pending.retain(|_, kind| !matches!(kind, Pending::NewSession | Pending::Load));
-        self.session_id = Some(id.clone());
+        self.conv.pending.retain(|_, kind| !matches!(kind, Pending::NewSession | Pending::Load));
+        self.conv.session_id = Some(id.clone());
         self.adopt_access();
-        self.wanted = session::Choice::load(&id, self.agent.id());
+        self.wanted = session::Choice::load(&id, self.conv.agent.id());
         if workspace_changed {
             self.workspace = PathBuf::from(&cwd);
             self.reset_workbench();
@@ -373,9 +366,9 @@ impl Gx {
         }
         let listed = self.sessions.iter().find(|s| s.id == id).map(|s| s.title.clone());
         // Reopening from the last launch keeps the title saved with it.
-        self.title = if self.restoring { listed.or(self.title.take()) } else { listed };
+        self.conv.title = if self.restoring { listed.or(self.conv.title.take()) } else { listed };
         self.sidebar = false;
         let servers = self.session_mcp_servers();
-        self.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": servers}), Pending::Load);
+        self.conv.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": servers}), Pending::Load);
     }
 }

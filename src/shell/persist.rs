@@ -53,7 +53,7 @@ impl Shell {
     /// The window's workspaces as they are now.
     pub(super) fn snapshot(&self, cx: &gpui::App) -> Saved {
         // Views still asking for a folder have nothing to reopen.
-        let kept: Vec<&View> = self.views.iter().filter(|v| !matches!(v.gx.read(cx).status, Status::NeedsFolder)).collect();
+        let kept: Vec<&View> = self.views.iter().filter(|v| !matches!(v.gx.read(cx).conv.status, Status::NeedsFolder)).collect();
         let index = |id: u64| kept.iter().position(|v| v.id == id);
         Saved {
             views: kept.iter().map(|v| v.gx.read(cx).saved_view(cx)).collect(),

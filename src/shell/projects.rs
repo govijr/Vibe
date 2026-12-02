@@ -20,7 +20,7 @@ impl Shell {
             .views
             .iter()
             .filter(|v| v.machine.is_none())
-            .filter_map(|v| v.gx.read(cx).title.clone().map(|t| (v.path.clone(), t)))
+            .filter_map(|v| v.gx.read(cx).conv.title.clone().map(|t| (v.path.clone(), t)))
             .collect();
         for p in &self.projects {
             if let Ok(branch) = git(p, &["rev-parse", "--abbrev-ref", "HEAD"]) {
@@ -119,7 +119,7 @@ impl Shell {
             .views
             .iter()
             .filter(|v| v.machine.is_none() && v.path == wt.path)
-            .find_map(|v| v.gx.read(cx).title.clone())
+            .find_map(|v| v.gx.read(cx).conv.title.clone())
             .unwrap_or_else(|| wt.branch.trim_start_matches("gx/").to_string());
         if self.folder_busy(&wt.path, cx) {
             self.error = Some("This worktree's chat is still working. Apply it once it's done.".into());

@@ -79,21 +79,21 @@ impl Gx {
                     self.skills = compose::list_skills(&self.workspace);
                 }
                 // The agent's own commands win over a skill of the same name.
-                let mut all: Vec<compose::Command> = self.commands.iter().map(|c| compose::Command { kind: Kind::Command, path: None, ..c.clone() }).collect();
-                all.extend(self.skills.iter().filter(|s| !self.commands.iter().any(|c| c.name == s.name)).cloned());
+                let mut all: Vec<compose::Command> = self.conv.commands.iter().map(|c| compose::Command { kind: Kind::Command, path: None, ..c.clone() }).collect();
+                all.extend(self.skills.iter().filter(|s| !self.conv.commands.iter().any(|c| c.name == s.name)).cloned());
                 all.extend(compose::app_actions());
                 compose::slash_choices(&all, query)
             }
             Trigger::File if self.remote_host.is_some() => Vec::new(),
             Trigger::File => {
-                if self.files.is_none() && matches!(self.status, Status::Ready | Status::Starting) {
+                if self.files.is_none() && matches!(self.conv.status, Status::Ready | Status::Starting) {
                     self.files = Some(compose::list_files(&self.workspace));
                 }
                 if fresh {
                     self.load_chat_refs();
                 }
                 let mut c = compose::file_choices(self.files.as_deref().unwrap_or_default(), query);
-                c.extend(compose::chat_choices(&self.chats, query, &self.workspace, self.session_id.as_deref()));
+                c.extend(compose::chat_choices(&self.chats, query, &self.workspace, self.conv.session_id.as_deref()));
                 c
             }
         };
@@ -262,7 +262,7 @@ impl Gx {
         }
         // A known command at the very start reads as a chip too.
         if let Some(word) = text.strip_prefix('/').map(|t| t.split([' ', '\n']).next().unwrap_or_default()) {
-            if !word.is_empty() && self.commands.iter().any(|c| c.name == word) {
+            if !word.is_empty() && self.conv.commands.iter().any(|c| c.name == word) {
                 out.push(editor::Chip { range: 0..word.len() + 1, icon: None, bg, text: rgb(ACCENT).into() });
             }
         }
@@ -339,7 +339,7 @@ impl Gx {
             chats.push(compose::ChatRef { id: s.id.clone(), title: s.title.clone(), path: None, cwd: s.cwd.clone(), when });
         }
         self.chats = chats;
-        if self.sessions.is_empty() && matches!(self.status, Status::Ready) && !self.busy() {
+        if self.sessions.is_empty() && matches!(self.conv.status, Status::Ready) && !self.busy() {
             self.refresh_sessions();
         }
     }
@@ -373,17 +373,17 @@ impl Gx {
 
     /// Where this conversation's transcript is saved, for `@` mentions in later chats.
     pub(crate) fn transcript_path(&self) -> Option<PathBuf> {
-        let id = self.session_id.as_ref()?;
+        let id = self.conv.session_id.as_ref()?;
         Some(compose::chats_dir()?.join(compose::chat_file_name(id)))
     }
 
     /// Save the conversation so later chats can `@` mention it.
     pub(crate) fn save_transcript(&self) {
-        if self.turns.iter().all(|t| t.prompt.is_empty() && t.attachments.is_empty() && t.items.is_empty()) {
+        if self.conv.turns.iter().all(|t| t.prompt.is_empty() && t.attachments.is_empty() && t.items.is_empty()) {
             return;
         }
         let Some(path) = self.transcript_path() else { return };
-        let title = self.title.clone().unwrap_or_else(|| clip(self.turns.first().map(|t| t.prompt.as_str()).unwrap_or("Conversation"), 60));
+        let title = self.conv.title.clone().unwrap_or_else(|| clip(self.conv.turns.first().map(|t| t.prompt.as_str()).unwrap_or("Conversation"), 60));
         let body = self.to_markdown(&title);
         // Line two records the folder, so this folder's chats list first.
         let body = match body.split_once('\n') {
@@ -423,7 +423,7 @@ impl Gx {
 
     /// Attachments only show in the box under the latest turn.
     pub(crate) fn focus_last_turn(&mut self) {
-        let last = self.turns.len().saturating_sub(1);
+        let last = self.conv.turns.len().saturating_sub(1);
         if self.active != last {
             self.selection.clear();
         }
@@ -444,7 +444,7 @@ impl Gx {
         self.selection.clear();
         window.focus(&self.focus);
         // The box is under the latest turn; there, stay where you were reading.
-        if self.active + 1 != self.turns.len() {
+        if self.active + 1 != self.conv.turns.len() {
             self.focus_last_turn();
             self.scroll.scroll_to_bottom();
         }
@@ -492,7 +492,7 @@ impl Gx {
             self.selection.clear();
         } else if self.quote.is_some() {
             self.quote = None;
-        } else if self.turns.last().is_some_and(|t| t.running) {
+        } else if self.conv.running() {
             self.cancel();
         } else if self.editor.selected_text().is_some() {
             let c = self.editor.cursor();

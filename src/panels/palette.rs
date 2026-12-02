@@ -18,7 +18,7 @@ impl Gx {
         self.palette = Some(Palette {
             mode, selected: 0, scroll: ScrollHandle::new(), files: None, _file_scan: None,
         });
-        if conversations && self.sessions.is_empty() && matches!(self.status, Status::Ready) && !self.busy() {
+        if conversations && self.sessions.is_empty() && matches!(self.conv.status, Status::Ready) && !self.busy() {
             self.refresh_sessions();
         }
         self.caret_on = true;
@@ -164,7 +164,7 @@ impl Gx {
         for port in self.forwarded_ports() {
             cmd(&format!("Open forwarded port {port}"), "Browser", Act::ForwardedPort(port));
         }
-        if !self.turns.is_empty() {
+        if !self.conv.turns.is_empty() {
             cmd("Export conversation as Markdown…", &crate::keymap::hint("ExportConversation"), Act::Export);
         }
         cmd("Settings", &crate::keymap::hint("OpenSettings"), Act::Settings);
@@ -185,12 +185,12 @@ impl Gx {
             Act::Notify(!self.notify),
         );
         for agent in Agent::all() {
-            if agent.id() != self.agent.id() {
+            if agent.id() != self.conv.agent.id() {
                 cmd(&format!("Switch to {}", agent.label()), "", Act::Agent(agent));
             }
         }
-        for m in &self.modes {
-            if Some(&m.value) != self.mode.as_ref() {
+        for m in &self.conv.modes {
+            if Some(&m.value) != self.conv.mode.as_ref() {
                 cmd(&format!("Mode: {}", m.name), "⇧tab", Act::Mode(m.value.clone()));
             }
         }

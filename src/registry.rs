@@ -658,7 +658,7 @@ impl Gx {
     }
 
     fn remove_registry_agent(&mut self, id: &str, name: &str) {
-        if self.agent.id() == id {
+        if self.conv.agent.id() == id {
             if self.busy() {
                 self.agent_reg.message = Some((self.wait_message(), true));
                 return;
@@ -755,7 +755,7 @@ impl Gx {
             let have = installed.get(&e.id);
             let built_in = e.built_in();
             let gx_id = built_in.unwrap_or(e.id.as_str()).to_string();
-            let current = self.agent.id() == gx_id && (built_in.is_some() || have.is_some());
+            let current = self.conv.agent.id() == gx_id && (built_in.is_some() || have.is_some());
             let confirming = self.agent_reg.confirm.as_deref() == Some(e.id.as_str());
             let busy = self.agent_reg.installing.as_deref() == Some(e.id.as_str());
             let missing = if built_in.is_none() && have.is_none() { e.missing() } else { None };

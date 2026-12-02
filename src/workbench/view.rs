@@ -208,7 +208,7 @@ impl Gx {
         // ----- commit box -----
         let branch = if s.branch.is_empty() { "this branch".to_string() } else { s.branch.clone() };
         // ✦ asks the agent for a message; only when there's something to describe.
-        let can_write = !s.changes.is_empty() && matches!(self.status, crate::chat::Status::Ready);
+        let can_write = !s.changes.is_empty() && matches!(self.conv.status, crate::chat::Status::Ready);
         let writing = b.writing_message;
         let input = PromptElement {
             view: cx.entity(),

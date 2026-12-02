@@ -33,9 +33,9 @@ impl Shell {
                 let id = v.id;
                 let busy = g.busy();
                 let title = g
-                    .title
+                    .conv.title
                     .clone()
-                    .or_else(|| g.turns.first().map(|t| t.prompt.clone()).filter(|p| !p.trim().is_empty()))
+                    .or_else(|| g.conv.turns.first().map(|t| t.prompt.clone()).filter(|p| !p.trim().is_empty()))
                     .unwrap_or_else(|| "New conversation".into());
                 let group: SharedString = format!("ws-{id}").into();
                 list = list.child(
@@ -267,7 +267,7 @@ impl Shell {
         let path = wt.path.clone();
         let views: Vec<&Gx> = self.views.iter().filter(|v| v.machine.is_none() && v.path == path).map(|v| v.gx.read(cx)).collect();
         let busy = views.iter().any(|g| g.busy());
-        let title = views.iter().find_map(|g| g.title.clone()).unwrap_or_else(|| {
+        let title = views.iter().find_map(|g| g.conv.title.clone()).unwrap_or_else(|| {
             if wt.branch.starts_with("gx/task-") {
                 "New chat".into()
             } else {

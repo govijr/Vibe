@@ -7,7 +7,7 @@ impl Gx {
 
     pub(crate) fn goto_turn(&mut self, i: usize) {
         self.active = i;
-        self.follow = i + 1 == self.turns.len();
+        self.follow = i + 1 == self.conv.turns.len();
         self.selection.clear();
         self.scroll.set_offset(point(px(0.), px(0.)));
     }
@@ -21,7 +21,7 @@ impl Gx {
         let hover = if open { self.minimap_hover } else { None };
 
         let mut bars = div().flex().flex_col().w(px(RAIL_W));
-        for (i, _) in self.turns.iter().enumerate() {
+        for (i, _) in self.conv.turns.iter().enumerate() {
             let active = i == self.active;
             let (w, color) = match hover {
                 Some(h) => match h.abs_diff(i) {
@@ -64,8 +64,8 @@ impl Gx {
                 .child(bars),
         );
 
-        if let Some(i) = hover.filter(|i| *i < self.turns.len()) {
-            let turn = &self.turns[i];
+        if let Some(i) = hover.filter(|i| *i < self.conv.turns.len()) {
+            let turn = &self.conv.turns[i];
             let reply = turn
                 .items
                 .iter()
@@ -130,10 +130,10 @@ impl Gx {
     }
 
     pub(crate) fn model_label(&self) -> String {
-        let agent = self.agent.label();
-        let Some(m) = &self.model else { return agent.into() };
-        let name = self.models.iter().find(|o| &o.value == m).map(|o| o.name.clone()).unwrap_or_else(|| m.clone());
-        match self.effort.as_ref().and_then(ConfigSelect::current_name) {
+        let agent = self.conv.agent.label();
+        let Some(m) = &self.conv.model else { return agent.into() };
+        let name = self.conv.models.iter().find(|o| &o.value == m).map(|o| o.name.clone()).unwrap_or_else(|| m.clone());
+        match self.conv.effort.as_ref().and_then(ConfigSelect::current_name) {
             Some(e) => format!("{agent}  ·  {name}  ·  {e}"),
             None => format!("{agent}  ·  {name}"),
         }
@@ -169,7 +169,7 @@ impl Gx {
             list = list.child(div().px_2().pt_1().pb_1().text_size(px(10.5)).text_color(rgb(FAINT)).child("Agent"));
             for (i, agent) in Agent::all().into_iter().enumerate() {
                 let installed = self.remote_host.is_some() || agent.installed();
-                let selected = agent.id() == self.agent.id();
+                let selected = agent.id() == self.conv.agent.id();
                 list = list.child(
                     menu_row(ElementId::NamedInteger("agent".into(), i as u64), selected)
                         .flex()
@@ -197,18 +197,18 @@ impl Gx {
                 })),
             );
             list = list.child(div().mx_2().my_1p5().h(px(1.)).bg(rgba(0x0000000f)));
-            if self.models.is_empty() {
+            if self.conv.models.is_empty() {
                 list = list.child(div().px_2().py_1p5().text_color(rgb(FAINT)).child("Models load once the agent starts"));
             }
             let mut last_group: Option<String> = None;
-            for (i, m) in self.models.iter().enumerate() {
+            for (i, m) in self.conv.models.iter().enumerate() {
                 if m.group != last_group {
                     if let Some(g) = &m.group {
                         list = list.child(div().px_2().pt_2().pb_1().text_size(px(10.5)).text_color(rgb(FAINT)).child(g.clone()));
                     }
                     last_group = m.group.clone();
                 }
-                let selected = self.model.as_deref() == Some(m.value.as_str());
+                let selected = self.conv.model.as_deref() == Some(m.value.as_str());
                 let value = m.value.clone();
                 list = list.child(
                     menu_row(ElementId::NamedInteger("model".into(), i as u64), selected)
@@ -223,7 +223,7 @@ impl Gx {
                         })),
                 );
             }
-            if let Some(effort) = &self.effort {
+            if let Some(effort) = &self.conv.effort {
                 list = list.child(div().mx_2().my_1p5().h(px(1.)).bg(rgba(0x0000000f)));
                 list = list.child(div().px_2().pt_1().pb_1().text_size(px(10.5)).text_color(rgb(FAINT)).child("Reasoning"));
                 for (i, (value, name)) in effort.options.iter().enumerate() {
@@ -259,7 +259,7 @@ impl Gx {
     }
 
     pub(crate) fn render_session_row(&self, s: &SessionRow, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.session_id.as_deref() == Some(s.id.as_str());
+        let selected = self.conv.session_id.as_deref() == Some(s.id.as_str());
         let folder = s.cwd.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
         let when = s.updated.as_deref().map(relative_time).unwrap_or_default();
         let meta = [folder, when].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("  ·  ");
@@ -368,7 +368,7 @@ impl Gx {
                 }))
         }));
         let list = if rows.is_empty() {
-            let message = if self.sessions_loading || matches!(self.status, Status::Starting) {
+            let message = if self.sessions_loading || matches!(self.conv.status, Status::Starting) {
                 "Loading…"
             } else if all_folders {
                 "No conversations yet"
@@ -434,7 +434,7 @@ impl Gx {
     /// within the pane), so text scrolling under the bar fades there only.
     pub(crate) fn render_topbar(&self, fade: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
         let label = self
-            .title
+            .conv.title
             .clone()
             .unwrap_or_else(|| self.workspace.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
         // Room for the window's traffic lights, in the pane that has them.
@@ -459,7 +459,7 @@ impl Gx {
                     .when(!self.place.is_empty(), |d| {
                         d.child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(rgb(if self.pane_multi && self.pane_focused { INK } else { MUTED })).child(self.place.clone()))
                     })
-                    .when(self.title.is_some() || self.place.is_empty(), |d| {
+                    .when(self.conv.title.is_some() || self.place.is_empty(), |d| {
                         d.when(!self.place.is_empty(), |d| d.child(div().flex_none().text_color(rgb(FAINT)).child("·")))
                             .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
                     })

@@ -38,43 +38,24 @@ impl Gx {
             pane_zoomed: false,
             window_size: (0., 0.),
             workspace,
-            agent: std::env::var("GX_AGENT")
-                .ok()
-                .or_else(|| saved.agent.clone())
-                .or_else(|| load_state("agent"))
-                .and_then(|id| Agent::from_id(&id))
-                .unwrap_or_else(Agent::default_agent),
-            acp: None,
-            status: Status::Starting,
-            pending: HashMap::new(),
-            session_id: None,
+            conv: engine::Conversation::new(
+                std::env::var("GX_AGENT")
+                    .ok()
+                    .or_else(|| saved.agent.clone())
+                    .or_else(|| load_state("agent"))
+                    .and_then(|id| Agent::from_id(&id))
+                    .unwrap_or_else(Agent::default_agent),
+                saved.title.clone(),
+            ),
             restore_session: saved.session_id.clone(),
             wanted: None,
             restoring: false,
-            muted_msg: None,
-            title: saved.title.clone(),
-            turns: Vec::new(),
             active: 0,
-            replaying: false,
-            last_user_msg: None,
-            models: Vec::new(),
-            model: None,
             model_menu: false,
             flash: None,
-            modes: Vec::new(),
-            mode: None,
-            legacy_modes: false,
-            legacy_models: false,
-            effort: None,
-            auth_methods: Vec::new(),
             auth_tab: None,
-            can_list_sessions: false,
-            can_load_sessions: false,
             mode_menu: false,
-            access: Default::default(),
             access_menu: false,
-            can_read_images: false,
-            commands: Vec::new(),
             files: None,
             chats: Vec::new(),
             skills: Vec::new(),
@@ -93,7 +74,6 @@ impl Gx {
             inbox_shown: false,
             covered: false,
             inbox_key: None,
-            context: None,
             palette: None,
             query: Editor::default(),
             settings: false,
@@ -109,7 +89,6 @@ impl Gx {
             confirm_delete: None,
             titles: load_state("titles").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
             hidden: load_state("hidden").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
-            can_delete_sessions: false,
             mcp_servers: Vec::new(),
             mcp_errors: Vec::new(),
             mcp_state: mcp::State::load(),

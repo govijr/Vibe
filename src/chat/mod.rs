@@ -40,6 +40,7 @@ use gpui::{
 use serde_json::{json, Value};
 
 use crate::{
+    engine,
     acp::{Acp, Agent, AuthMethod, Incoming, AUTH_REQUIRED},
     actions::*,
     app_state::*,
@@ -62,6 +63,8 @@ pub(crate) use side_task::{SideKind, SIDE_MARK};
 pub(crate) use widgets::*;
 
 pub(crate) struct Gx {
+    /// The conversation itself: the agent, its settings and the transcript.
+    pub(crate) conv: engine::Conversation,
     pub(crate) remote_host: Option<remote::Host>,
     pub(crate) workspace: PathBuf,
     /// What the title shows for this folder: "project" or "project › task".
@@ -78,11 +81,6 @@ pub(crate) struct Gx {
     pub(crate) pane_zoomed: bool,
     /// The window's size in window pixels, as of the last draw.
     pub(crate) window_size: (f32, f32),
-    pub(crate) agent: Agent,
-    pub(crate) acp: Option<Acp>,
-    pub(crate) status: Status,
-    pub(crate) pending: HashMap<u64, Pending>,
-    pub(crate) session_id: Option<String>,
     /// A conversation from the last launch to reopen once the agent starts.
     pub(crate) restore_session: Option<String>,
     /// The model and effort the conversation being opened was using, until
@@ -90,37 +88,13 @@ pub(crate) struct Gx {
     pub(crate) wanted: Option<session::Choice>,
     /// That conversation is loading; if it can't, a fresh one starts instead.
     pub(crate) restoring: bool,
-    /// A message being left out (start-up chatter), so its later chunks are too.
-    pub(crate) muted_msg: Option<String>,
-    pub(crate) title: Option<String>,
-    pub(crate) turns: Vec<Turn>,
     pub(crate) active: usize,
-    pub(crate) replaying: bool,
-    pub(crate) last_user_msg: Option<String>,
 
-    pub(crate) models: Vec<ModelOption>,
-    pub(crate) model: Option<String>,
     pub(crate) model_menu: bool,
     pub(crate) flash: Option<(String, Instant)>,
-    pub(crate) modes: Vec<ModeOption>,
-    pub(crate) mode: Option<String>,
-    /// The agent lists modes the older way (session/set_mode), not as a config option.
-    pub(crate) legacy_modes: bool,
-    /// The agent lists models in the older `models` field, set with `session/set_model`.
-    pub(crate) legacy_models: bool,
-    /// Reasoning effort, when the agent lets you choose it.
-    pub(crate) effort: Option<ConfigSelect>,
-    /// Ways to log in the agent offered, and the terminal tab running one.
-    pub(crate) auth_methods: Vec<AuthMethod>,
     pub(crate) auth_tab: Option<u64>,
-    pub(crate) can_list_sessions: bool,
-    pub(crate) can_load_sessions: bool,
     pub(crate) mode_menu: bool,
-    /// How much the agent may do without asking (see `crate::access`).
-    pub(crate) access: crate::access::Access,
     pub(crate) access_menu: bool,
-    pub(crate) can_read_images: bool,
-    pub(crate) commands: Vec<compose::Command>,
     pub(crate) files: Option<Vec<String>>,
     /// Saved conversations for `@` mentions, read when the menu opens.
     pub(crate) chats: Vec<compose::ChatRef>,
@@ -152,8 +126,6 @@ pub(crate) struct Gx {
     pub(crate) covered: bool,
     /// The inbox state last reported to the workspace (split chats only).
     pub(crate) inbox_key: Option<inbox::Key>,
-    /// Context window use from the agent: (tokens used, window size).
-    pub(crate) context: Option<(u64, u64)>,
     pub(crate) palette: Option<panels::Palette>,
     pub(crate) query: Editor,
     pub(crate) settings: bool,
@@ -173,7 +145,6 @@ pub(crate) struct Gx {
     pub(crate) titles: HashMap<String, String>,
     /// Conversations deleted here that the agent can't delete itself.
     pub(crate) hidden: Vec<String>,
-    pub(crate) can_delete_sessions: bool,
     pub(crate) mcp_servers: Vec<mcp::Server>,
     pub(crate) mcp_errors: Vec<String>,
     pub(crate) mcp_state: mcp::State,

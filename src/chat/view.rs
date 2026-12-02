@@ -70,16 +70,16 @@ impl Render for Gx {
         let controls_end = controls_top(under_bar) + 24.;
 
         self.selection.begin_frame();
-        let page = if self.turns.is_empty() || self.replaying {
-            if self.replaying {
+        let page = if self.conv.turns.is_empty() || self.conv.replaying {
+            if self.conv.replaying {
                 row(div().text_size(px(13.)).text_color(rgb(FAINT)).child("Opening conversation…"), None)
             } else {
                 self.render_empty(cx)
             }
         } else {
-            self.render_turn(self.active.min(self.turns.len() - 1), cx)
+            self.render_turn(self.active.min(self.conv.turns.len() - 1), cx)
         };
-        let top_pad = if self.turns.is_empty() { 180. } else { 96. };
+        let top_pad = if self.conv.turns.is_empty() { 180. } else { 96. };
 
         let main = div()
             .relative()
@@ -98,7 +98,7 @@ impl Render for Gx {
                     // Moving between turns swings the new one in.
                     .child(div().flex().justify_center().pt(px(top_pad)).pb(px(140.)).child(swing_in(
                         div().child(page),
-                        format!("turn-in-{}", if self.turns.is_empty() { usize::MAX } else { self.active }),
+                        format!("turn-in-{}", if self.conv.turns.is_empty() { usize::MAX } else { self.active }),
                         12.,
                     )))
                     .into_any_element(),
@@ -109,7 +109,7 @@ impl Render for Gx {
                     .child(div().absolute().top(px(controls_end + 4.)).left_0().right_0().h(px(16.)).bg(page_fade(180., 0.)))
             })
             .children(self.render_conversation_file_tabs(cx))
-            .when(rail_fits && self.turns.len() > 1 && self.bench.doc.is_none(), |d| {
+            .when(rail_fits && self.conv.turns.len() > 1 && self.bench.doc.is_none(), |d| {
                 d.child(div().absolute().left(px(RAIL_X)).top(relative(0.36)).child(self.render_minimap(cx)))
             })
             // Same at the bottom, under the model and mode pickers.
