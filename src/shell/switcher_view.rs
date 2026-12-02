@@ -1,0 +1,336 @@
+//! Drawing the workspace switcher: folders and task rows.
+
+use super::*;
+
+impl Shell {
+    pub(super) fn render_switcher(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let active_path = self.view(self.focused)
+            .filter(|view| same_machine(view.machine.as_ref(), self.machine.as_ref()))
+            .map(|view| &view.path);
+        let active_project = active_path.filter(|_| self.machine.is_none()).and_then(|path| {
+            self.tasks.iter().find(|(_, tasks)| tasks.iter().any(|task| task.path == *path))
+                .map(|(project, _)| project)
+        });
+        let mut folders = match &self.machine {
+            Some(host) => self.remote_projects.get(&host.target()).cloned().unwrap_or_default(),
+            None => self.projects.clone(),
+        };
+        if let Some(index) = folders.iter().position(|path| Some(path) == active_project.or(active_path)) {
+            folders[..=index].rotate_right(1);
+        }
+        let max_list_height = (window.viewport_size().height - px(132.)).max(px(60.)).min(px(400.));
+        let mut list = div().id("switcher-list").flex().flex_col().gap_0p5().min_h_0()
+            .max_h(max_list_height).overflow_y_scroll();
+
+        // The open workspaces on the selected machine.
+        let views: Vec<_> = self.views.iter()
+            .filter(|view| same_machine(view.machine.as_ref(), self.machine.as_ref())).collect();
+        let active_saved = active_project.or(active_path).is_some_and(|path| folders.contains(path));
+        if !views.is_empty() && (views.len() > 1 || !active_saved) {
+            list = list.child(switcher_label("Open workspaces"));
+            for v in views {
+                let g = v.gx.read(cx);
+                let id = v.id;
+                let busy = g.busy();
+                let title = g
+                    .title
+                    .clone()
+                    .or_else(|| g.turns.first().map(|t| t.prompt.clone()).filter(|p| !p.trim().is_empty()))
+                    .unwrap_or_else(|| "New conversation".into());
+                let group: SharedString = format!("ws-{id}").into();
+                list = list.child(
+                    menu_row(ElementId::NamedInteger("workspace".into(), id), id == self.focused)
+                        .group(group.clone())
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(div().w(px(10.)).flex().justify_center().child(div().size(px(7.)).rounded_full().when(busy, |d| d.bg(rgb(ACCENT))).when(!busy, |d| d.border_1().border_color(rgb(MUTED)))))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().text_color(rgb(INK)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+                                .child(div().flex_none().max_w(px(106.)).text_size(px(11.)).text_color(rgb(MUTED)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(folder_name(&v.path))),
+                        )
+                        .when(self.views.len() > 1, |row| row.child(
+                            div()
+                                .id(ElementId::NamedInteger("workspace-close".into(), id))
+                                .size(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .text_size(px(11.))
+                                .text_color(rgb(FAINT))
+                                .opacity(0.)
+                                .group_hover(group, |s| s.opacity(1.))
+                                .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(INK)))
+                                .child("✕")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_workspace(id, window, cx);
+                                })),
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| this.show(id, window, cx))),
+                );
+            }
+            list = list.child(div().mx_2().my_1p5().h(px(1.)).bg(rgba(0x0000000d)));
+        }
+
+        list = list.child(switcher_label("Folders"));
+        if folders.is_empty() {
+            list = list.child(div().px_2().py_2().text_size(px(12.)).text_color(rgb(MUTED)).child("No saved folders"));
+        }
+        for (index, path) in folders.iter().enumerate() {
+            list = list.child(self.render_folder_row(index, path, active_path == Some(path), cx));
+        }
+
+        if self.machine.is_none() && folders.iter().any(|path| self.tasks.get(path).is_some_and(|tasks| !tasks.is_empty())) {
+            list = list.child(switcher_label("Worktrees").mt_2());
+            for (pi, project) in folders.iter().enumerate() {
+                for (ti, wt) in self.tasks.get(project).into_iter().flatten().enumerate() {
+                    let detail = if wt.uncommitted > 0 {
+                        format!("{} changed file{}", wt.uncommitted, plural(wt.uncommitted))
+                    } else if wt.unapplied > 0 {
+                        format!("{} unapplied commit{}", wt.unapplied, plural(wt.unapplied))
+                    } else {
+                        "Up to date".into()
+                    };
+                    list = list.child(self.render_worktree_row(
+                        ElementId::Name(format!("task-{pi}-{ti}").into()),
+                        project,
+                        wt,
+                        detail,
+                        active_path == Some(&wt.path),
+                        cx,
+                    ));
+                }
+            }
+        }
+
+        let mut footer = div().flex().items_center().justify_between().gap_2().px_2().pt_2().mt_1().border_t_1().border_color(rgba(0x0000000d));
+        let status = self
+            .working
+            .clone()
+            .map(|w| (w, MUTED))
+            .or_else(|| self.error.clone().map(|e| (e, DANGER)))
+            .or_else(|| self.notice.clone().map(|n| (n, BODY)));
+        let open_machine = self.machine.clone();
+        let open_label = if open_machine.is_some() { "Open remote folder…" } else { "Open folder…" };
+        footer = footer
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(11.5))
+                    .text_color(rgb(status.as_ref().map(|s| s.1).unwrap_or(FAINT)))
+                    .child(status.map(|s| s.0).unwrap_or_default()),
+            )
+            .when(open_machine.is_none(), |footer| footer.child(
+                small_button("new-blank-workspace".into(), "No folder", BODY).flex_none()
+                    .on_click(cx.listener(|this, _, window, cx| this.new_blank_workspace(this.focused, window, cx))),
+            ))
+            .child(small_button("open-project".into(), open_label, BODY).flex_none().on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(machine) = open_machine.clone() {
+                    this.choose_remote_folder(machine, window, cx);
+                } else {
+                    this.close_switcher(window, cx);
+                    this.choose_project(window, cx);
+                }
+            })));
+
+        let panel = div()
+            .id("switcher")
+            .w(px(376.))
+            .max_w_full()
+            .max_h_full()
+            .flex()
+            .flex_col()
+            .p_1p5()
+            .rounded_xl()
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(rgba(0x00000020))
+            .shadow_lg()
+            .text_size(px(12.5))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.render_machine_selector(cx))
+            .child(list)
+            .child(footer);
+
+        div()
+            .id("switcher-scrim")
+            .absolute()
+            .inset_0()
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(40.))
+            .px_2()
+            .pb_2()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    if this.folder_actions.take().is_some() {
+                        cx.notify();
+                    } else {
+                        this.close_switcher(window, cx);
+                    }
+                }
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_switcher(window, cx)),
+            )
+            .child(panel)
+            .into_any_element()
+    }
+
+    pub(super) fn render_folder_row(&self, index: usize, path: &Path, current: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let expanded = self.folder_actions.as_deref() == Some(path);
+        let folder = path.to_path_buf();
+        let actions_path = folder.clone();
+        let machine = self.machine.clone();
+        let icon = crate::ui::line_icon("icons/files.svg", if current { INK } else { MUTED });
+        let row = menu_row(ElementId::NamedInteger("folder".into(), index as u64), current)
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(icon)
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                .text_color(rgb(INK)).child(folder_name(path)))
+            .when_some(self.branches.get(path), |row, branch| {
+                row.child(div().max_w(px(100.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                    .text_size(px(11.)).text_color(rgb(MUTED)).child(branch.clone()))
+            })
+            .child(
+                small_button(ElementId::NamedInteger("folder-actions".into(), index as u64), "⋯", MUTED)
+                    .flex_none()
+                    .text_size(px(16.))
+                    .line_height(px(16.))
+                    .when(expanded, |button| button.bg(rgb(HOVER_BG)).text_color(rgb(INK)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.folder_actions = (!expanded).then(|| actions_path.clone());
+                        this.confirm_remove = None;
+                        cx.notify();
+                    })),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(host) = machine.clone() {
+                    this.activate_remote(host, folder.clone(), window, cx);
+                } else {
+                    this.activate_path(folder.clone(), window, cx);
+                }
+            }));
+        let mut entry = div().flex().flex_col().child(row);
+        if expanded {
+            let chat_path = path.to_path_buf();
+            let worktree_path = chat_path.clone();
+            let remove_path = chat_path.clone();
+            let machine = self.machine.clone();
+            entry = entry.child(
+                div().flex().items_center().gap_1().px_2().pb_1().flex_wrap()
+                    .child(small_button("folder-new-chat".into(), "New chat", BODY).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            if let Some(host) = machine.clone() {
+                                let id = this.open_view(chat_path.clone(), Some(host), window, cx);
+                                this.show(id, window, cx);
+                            } else {
+                                this.new_chat(chat_path.clone(), false, window, cx);
+                            }
+                        },
+                    )))
+                    .when(self.branches.contains_key(path), |actions| {
+                        actions.child(small_button("folder-new-worktree".into(), "New worktree", BODY)
+                            .on_click(cx.listener(move |this, _, window, cx| this.new_chat(worktree_path.clone(), true, window, cx))))
+                    })
+                    .child(small_button("folder-forget".into(), "Remove from list", MUTED)
+                        .on_click(cx.listener(move |this, _, _, cx| this.forget_folder(&remove_path, cx)))),
+            );
+        }
+        entry
+    }
+
+    pub(super) fn render_worktree_row(
+        &self,
+        id: ElementId,
+        project: &Path,
+        wt: &Worktree,
+        detail: String,
+        current: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = wt.path.clone();
+        let views: Vec<&Gx> = self.views.iter().filter(|v| v.machine.is_none() && v.path == path).map(|v| v.gx.read(cx)).collect();
+        let busy = views.iter().any(|g| g.busy());
+        let title = views.iter().find_map(|g| g.title.clone()).unwrap_or_else(|| {
+            if wt.branch.starts_with("gx/task-") {
+                "New chat".into()
+            } else {
+                wt.branch.trim_start_matches("gx/").replace('-', " ")
+            }
+        });
+        let detail = format!("{} · {detail}", folder_name(project));
+        let detail = if busy { format!("Working · {detail}") } else { detail };
+        let group: SharedString = format!("place-{}", path.display()).into();
+        let mut row = menu_row(id.clone(), current)
+            .group(group.clone())
+            .flex()
+            .items_center()
+            .gap_2p5()
+            .child(crate::ui::line_icon("icons/branch.svg", if busy { ACCENT } else { MUTED }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_color(rgb(INK)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(detail),
+                    ),
+            );
+        let confirming = self.confirm_remove.as_ref() == Some(&wt.path);
+        let into = wt.base.clone().or_else(|| self.branches.get(project).cloned()).unwrap_or_else(|| "project".into());
+        // What Discard would lose, said on the second click.
+        let discard = match (confirming, wt.uncommitted, wt.unapplied) {
+            (false, 0, 0) => "Clear".to_string(),
+            (false, ..) => "Discard".to_string(),
+            (true, 0, 0) => "Clear?".to_string(),
+            (true, 0, n) => format!("Discard {n} unapplied commit{}?", plural(n)),
+            (true, n, _) => format!("Discard {n} changed file{}?", plural(n)),
+        };
+        let (p1, w1, p2, w2) = (project.to_path_buf(), wt.clone(), project.to_path_buf(), wt.clone());
+        let mut buttons = div().flex().gap_0p5().when(!confirming, |d| d.opacity(0.).group_hover(group, |s| s.opacity(1.)));
+        if wt.has_work() && !confirming {
+            buttons = buttons.child(
+                small_button(ElementId::Name(format!("{id:?}-apply").into()), &format!("Apply to {into}"), ACCENT).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.merge_task(p1.clone(), w1.clone(), cx);
+                    },
+                )),
+            );
+        }
+        buttons = buttons.child(
+            small_button(ElementId::Name(format!("{id:?}-discard").into()), &discard, if confirming && wt.has_work() { DANGER } else { MUTED })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.remove_task(p2.clone(), w2.clone(), window, cx);
+                })),
+        );
+        row = row.child(buttons);
+        row.on_click(cx.listener(move |this, _, window, cx| this.activate_path(path.clone(), window, cx)))
+            .into_any_element()
+    }
+}
