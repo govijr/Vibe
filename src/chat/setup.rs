@@ -159,6 +159,7 @@ impl Gx {
             pulse: 1.,
             pulse_since: Instant::now(),
             checkpoints: Default::default(),
+            side_task: None,
         };
         gx._subscriptions = vec![
             cx.observe_window_activation(window, |this, window, cx| {

@@ -13,6 +13,7 @@ pub(crate) mod model;
 mod panes;
 mod prompt;
 mod setup;
+mod side_task;
 mod transcript;
 mod turn_checkpoints;
 mod view;
@@ -56,6 +57,7 @@ use crate::{
 pub(crate) use format::*;
 pub(crate) use layout::*;
 pub(crate) use model::*;
+pub(crate) use side_task::{SideKind, SIDE_MARK};
 pub(crate) use widgets::*;
 
 pub(crate) struct Gx {
@@ -239,4 +241,6 @@ pub(crate) struct Gx {
     pub(crate) pulse_since: Instant,
     /// Snapshots around each turn, for its diff and undo.
     pub(crate) checkpoints: turn_checkpoints::Checkpoints,
+    /// A one-off prompt in a hidden session (a commit message, say).
+    pub(crate) side_task: Option<side_task::SideTask>,
 }

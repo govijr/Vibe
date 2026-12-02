@@ -28,6 +28,7 @@ impl Gx {
                 Incoming::Message(v) => self.handle(v),
                 Incoming::Closed(why) => {
                     self.acp = None;
+                    self.side_task_failed("The agent stopped");
                     self.cancel_session_refresh();
                     if !matches!(self.status, Status::Failed(_)) {
                         let hint = damaged_download_hint(&why);
@@ -180,6 +181,10 @@ impl Gx {
                 if method == "session/update" {
                     let update = &v["params"]["update"];
                     let session = v["params"]["sessionId"].as_str();
+                    if self.is_side_session(session) {
+                        self.side_update(update);
+                        return;
+                    }
                     if update["sessionUpdate"] == "usage_update"
                         && (session.is_none() || session != self.session_id.as_deref())
                     {
@@ -279,6 +284,7 @@ impl Gx {
                     let cwd = s["cwd"].as_str().unwrap_or_default();
                     if (self.remote_host.is_some() && std::path::Path::new(cwd) != self.workspace)
                         || self.hidden.iter().any(|hidden| hidden == id)
+                        || s["title"].as_str().is_some_and(|t| t.trim_start().starts_with(SIDE_MARK))
                         || !seen.insert(id)
                     {
                         continue;
@@ -357,6 +363,9 @@ impl Gx {
                 self.checkpoint_turn_end();
                 self.save_transcript();
             }
+            Pending::SideNew => self.side_session_started(result, error),
+            Pending::SidePrompt => self.side_prompt_done(result, error),
+            Pending::SideDelete => {}
             Pending::Delete => {
                 if let Some(e) = error {
                     self.show_flash(format!("Couldn't delete: {e}"));
@@ -717,7 +726,9 @@ impl Gx {
     }
 
     pub(crate) fn handle_request(&mut self, method: &str, id: Value, params: &Value) {
-        if method == "session/request_permission" {
+        if method == "session/request_permission" && self.is_side_session(params["sessionId"].as_str()) {
+            self.refuse_side_permission(id);
+        } else if method == "session/request_permission" {
             let tool = &params["toolCall"];
             let title = tool["title"].as_str().unwrap_or("take an action").to_string();
             let options = params["options"]
