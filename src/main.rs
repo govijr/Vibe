@@ -6,6 +6,7 @@
 //! in `ui`, keyboard actions in `actions`, and small saved settings in
 //! `app_state`.
 
+mod access;
 mod acp;
 mod actions;
 mod app_state;
@@ -22,6 +23,7 @@ mod cookies;
 mod desktop;
 mod docks;
 mod editor;
+mod engine;
 mod ext_panel;
 mod extensions;
 mod file_icons;

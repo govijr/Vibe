@@ -152,8 +152,8 @@ impl Entry {
 impl Gx {
     /// The permission question waiting in the latest turn, if any.
     fn waiting_ask(&self) -> Option<(usize, usize, &str, Ask)> {
-        let t = self.turns.len().checked_sub(1)?;
-        let turn = &self.turns[t];
+        let t = self.conv.turns.len().checked_sub(1)?;
+        let turn = &self.conv.turns[t];
         turn.items.iter().enumerate().find_map(|(i, it)| match it {
             Item::Ask { title, options, chosen: None, .. } => Some((
                 t,
@@ -170,7 +170,7 @@ impl Gx {
     }
 
     pub(crate) fn agent_state(&self) -> AgentState {
-        match &self.status {
+        match &self.conv.status {
             Status::NeedsFolder => return AgentState::Idle,
             Status::Starting => return AgentState::Starting,
             Status::NeedsAuth(_) => return AgentState::NeedsAuth,
@@ -183,7 +183,7 @@ impl Gx {
         if self.busy() {
             return AgentState::Working;
         }
-        let Some(turn) = self.turns.last() else { return AgentState::Idle };
+        let Some(turn) = self.conv.turns.last() else { return AgentState::Idle };
         if !self.unread {
             return AgentState::Idle;
         }
@@ -198,7 +198,7 @@ impl Gx {
     }
 
     fn last_reply(&self) -> Option<String> {
-        let turn = self.turns.last()?;
+        let turn = self.conv.turns.last()?;
         turn.items.iter().rev().find_map(|i| match i {
             Item::Text { text, .. } => text.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string()),
             _ => None,
@@ -208,7 +208,7 @@ impl Gx {
     /// What it's doing right now: the running tool, else the plan step in
     /// progress, else the latest text.
     fn current_step(&self) -> Option<String> {
-        let turn = self.turns.last()?;
+        let turn = self.conv.turns.last()?;
         turn.items.iter().rev().find_map(|i| match i {
             Item::Tool(tc) if tc.status != "completed" && tc.status != "failed" => Some(tc.title.clone()),
             Item::Plan(entries) => entries.iter().find(|e| e.status == "in_progress").map(|e| e.content.clone()),
@@ -220,15 +220,15 @@ impl Gx {
     fn inbox_entry(&self, gx: Entity<Gx>, chat: Option<u64>) -> Entry {
         let state = self.agent_state();
         let ask = self.waiting_ask();
-        let turn = self.turns.last();
+        let turn = self.conv.turns.last();
         let first_line = |s: &str| s.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_string();
         let summary = match &state {
-            AgentState::Starting => format!("Starting {}…", self.agent.label()),
+            AgentState::Starting => format!("Starting {}…", self.conv.agent.label()),
             AgentState::Working => self.current_step().unwrap_or_else(|| "Thinking…".into()),
             AgentState::NeedsInput => ask.as_ref().map(|a| format!("Wants to {}", a.2)).unwrap_or_default(),
             AgentState::NeedsAuth => "Log in to start a conversation".into(),
             AgentState::Failed(e) | AgentState::Stopped(e) => first_line(e),
-            AgentState::Done | AgentState::Idle if self.turns.is_empty() => "No messages yet".into(),
+            AgentState::Done | AgentState::Idle if self.conv.turns.is_empty() => "No messages yet".into(),
             AgentState::Done | AgentState::Idle => self.last_reply().unwrap_or_else(|| "Finished".into()),
         };
         let since = match state.group() {
@@ -236,15 +236,15 @@ impl Gx {
             Group::Finished | Group::Idle => turn.and_then(|t| t.ended),
         };
         let title = self
-            .title
+            .conv.title
             .clone()
-            .or_else(|| self.turns.first().map(|t| t.prompt.clone()).filter(|p| !p.trim().is_empty()))
+            .or_else(|| self.conv.turns.first().map(|t| t.prompt.clone()).filter(|p| !p.trim().is_empty()))
             .unwrap_or_else(|| "New conversation".into());
         Entry {
             gx,
             view: 0,
             chat,
-            agent: self.agent.label().to_string(),
+            agent: self.conv.agent.label().to_string(),
             title: clip(&first_line(&title), 80),
             place: self.place.clone(),
             state,

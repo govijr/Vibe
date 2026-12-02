@@ -6,6 +6,7 @@
 
 mod branches;
 mod code_edit;
+mod commit_message;
 mod diff;
 mod doc_view;
 mod find;
@@ -328,6 +329,8 @@ pub struct Workbench {
     collapsed: HashSet<String>,
     pub message: Editor,
     pub editing_message: bool,
+    /// The agent is writing the commit message.
+    pub writing_message: bool,
     confirm: Option<String>,
     commit_menu: bool,
     busy: bool,

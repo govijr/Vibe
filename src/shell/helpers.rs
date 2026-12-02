@@ -89,17 +89,17 @@ pub(super) fn card_preview(g: &Gx) -> AnyElement {
         }
     }
     let mut page = div().size_full().flex().flex_col().gap(px(5.)).px(px(9.)).pt(px(8.)).pb(px(36.)).overflow_hidden();
-    let Some(turn) = g.turns.iter().rev().find(|t| !t.prompt.trim().is_empty() || !t.items.is_empty()) else {
+    let Some(turn) = g.conv.turns.iter().rev().find(|t| !t.prompt.trim().is_empty() || !t.items.is_empty()) else {
         return page
             .items_center()
             .justify_center()
             .pb(px(8.))
             .text_size(px(9.5))
             .text_color(rgb(FAINT))
-            .child(match g.status {
+            .child(match g.conv.status {
                 Status::Starting if g.restore_session.is_some() || g.restoring => "Reopening…".to_string(),
                 Status::Starting => g.starting_label(),
-                _ => g.agent.label().to_string(),
+                _ => g.conv.agent.label().to_string(),
             })
             .into_any_element();
     };

@@ -4,7 +4,7 @@ use super::*;
 
 impl Gx {
     pub fn start_rename(&mut self, id: String) {
-        let title = self.sessions.iter().find(|s| s.id == id).map(|s| s.title.clone()).or(self.title.clone()).unwrap_or_default();
+        let title = self.sessions.iter().find(|s| s.id == id).map(|s| s.title.clone()).or(self.conv.title.clone()).unwrap_or_default();
         self.sidebar = false;
         self.open_palette(PaletteMode::Rename { id }, &title);
     }
@@ -17,8 +17,8 @@ impl Gx {
             for s in self.sessions.iter_mut().filter(|s| s.id == id) {
                 s.title = title.clone();
             }
-            if self.session_id.as_deref() == Some(id) {
-                self.title = Some(title);
+            if self.conv.session_id.as_deref() == Some(id) {
+                self.conv.title = Some(title);
             }
         }
         save_state("titles", &serde_json::to_string(&self.titles).unwrap_or_default());
@@ -28,9 +28,9 @@ impl Gx {
     /// listing it here.
     pub fn delete_session(&mut self, id: String) {
         self.confirm_delete = None;
-        if self.can_delete_sessions {
+        if self.conv.can_delete_sessions {
             self.cancel_session_refresh();
-            self.request("session/delete", json!({"sessionId": id}), Pending::Delete);
+            self.conv.request("session/delete", json!({"sessionId": id}), Pending::Delete);
         } else {
             self.hidden.push(id.clone());
             save_state("hidden", &serde_json::to_string(&self.hidden).unwrap_or_default());
@@ -38,19 +38,19 @@ impl Gx {
         self.sessions.retain(|s| s.id != id);
         self.titles.remove(&id);
         crate::session::Choice::forget(&id);
-        if self.session_id.as_deref() == Some(id.as_str()) && !self.busy() {
+        if self.conv.session_id.as_deref() == Some(id.as_str()) && !self.busy() {
             self.start_new_conversation();
             self.sidebar = true;
         }
     }
 
     pub fn export(&mut self, cx: &mut Context<Self>) {
-        if self.turns.is_empty() {
+        if self.conv.turns.is_empty() {
             self.show_flash("Nothing to export yet");
             cx.notify();
             return;
         }
-        let title = self.title.clone().unwrap_or_else(|| "Conversation".into());
+        let title = self.conv.title.clone().unwrap_or_else(|| "Conversation".into());
         let markdown = self.to_markdown(&title);
         let name: String = title
             .chars()
@@ -78,14 +78,14 @@ impl Gx {
 
     pub(crate) fn to_markdown(&self, title: &str) -> String {
         let mut out = format!("# {title}\n\n");
-        for t in &self.turns {
+        for t in &self.conv.turns {
             out.push_str("## You\n\n");
             out.push_str(&t.prompt);
             out.push_str("\n\n");
             for a in &t.attachments {
                 out.push_str(&format!("*Attached: {}*\n\n", a.name()));
             }
-            out.push_str(&format!("## {}\n\n", self.agent.label()));
+            out.push_str(&format!("## {}\n\n", self.conv.agent.label()));
             for item in &t.items {
                 match item {
                     Item::Text { text, .. } => {

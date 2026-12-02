@@ -228,7 +228,7 @@ impl Shell {
 
     pub(super) fn open_local_project(&mut self, from: u64, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // Reuse the initial chooser, but don't replace any open conversation.
-        let empty = self.view(from).is_some_and(|v| v.machine.is_none() && matches!(v.gx.read(cx).status, Status::NeedsFolder));
+        let empty = self.view(from).is_some_and(|v| v.machine.is_none() && matches!(v.gx.read(cx).conv.status, Status::NeedsFolder));
         if empty && path.is_dir() && path != Path::new("/") {
             let path = path.canonicalize().unwrap_or(path);
             if let Some(view) = self.views.iter_mut().find(|v| v.id == from) {

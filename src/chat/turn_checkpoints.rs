@@ -166,23 +166,23 @@ impl Gx {
     /// Send a `session/prompt`, first taking the "before" checkpoint of the
     /// turn it starts (the last one).
     pub(crate) fn send_prompt(&mut self, params: Value) {
-        let turn = self.turns.len().saturating_sub(1);
-        let session = self.session_id.clone().unwrap_or_default();
+        let turn = self.conv.turns.len().saturating_sub(1);
+        let session = self.conv.session_id.clone().unwrap_or_default();
         // New work after an undo: redoing it now would throw that work away.
-        let undone: Vec<usize> = self.turns.iter_mut().enumerate().filter_map(|(t, turn)| turn.checkpoint.undone.take().map(|_| t)).collect();
+        let undone: Vec<usize> = self.conv.turns.iter_mut().enumerate().filter_map(|(t, turn)| turn.checkpoint.undone.take().map(|_| t)).collect();
         for t in undone {
             self.checkpoint_job(Job::Forget { session: session.clone(), turn: t });
         }
         if self.checkpoint_job(Job::Before { turn, session }) {
             self.checkpoints.held = Some((params, turn, Instant::now() + BEFORE_WAIT));
         } else {
-            self.request("session/prompt", params, Pending::Prompt);
+            self.conv.request("session/prompt", params, Pending::Prompt);
         }
     }
 
     fn release_prompt(&mut self) {
         if let Some((params, _, _)) = self.checkpoints.held.take() {
-            self.request("session/prompt", params, Pending::Prompt);
+            self.conv.request("session/prompt", params, Pending::Prompt);
         }
     }
 
@@ -192,7 +192,7 @@ impl Gx {
         if self.checkpoints.held.take().is_none() {
             return false;
         }
-        if let Some(t) = self.turns.last_mut() {
+        if let Some(t) = self.conv.turns.last_mut() {
             t.running = false;
             t.ended = Some(Instant::now());
             t.stopped = Some("Stopped".into());
@@ -208,25 +208,25 @@ impl Gx {
 
     /// The last turn just ended: take its "after" checkpoint.
     pub(crate) fn checkpoint_turn_end(&mut self) {
-        let Some(t) = self.turns.len().checked_sub(1) else { return };
+        let Some(t) = self.conv.turns.len().checked_sub(1) else { return };
         if self.checkpoints.worker.is_none() {
             return;
         }
-        let session = self.session_id.clone().unwrap_or_default();
-        let before = self.turns[t].checkpoint.before.clone();
+        let session = self.conv.session_id.clone().unwrap_or_default();
+        let before = self.conv.turns[t].checkpoint.before.clone();
         self.checkpoint_job(Job::After { turn: t, session, before });
     }
 
     /// A conversation was reopened: find the checkpoints its turns had.
     pub(crate) fn load_checkpoints(&mut self) {
-        if let Some(session) = self.session_id.clone() {
+        if let Some(session) = self.conv.session_id.clone() {
             self.checkpoint_job(Job::Load { session });
         }
     }
 
     /// Show what turn `t` changed, in the main pane.
     pub(crate) fn open_turn_diff(&mut self, t: usize) {
-        let Some(turn) = self.turns.get(t) else { return };
+        let Some(turn) = self.conv.turns.get(t) else { return };
         let c = &turn.checkpoint;
         let (Some(from), Some(to), Some(files)) = (c.before.clone(), c.after.clone(), c.files.clone()) else { return };
         if !self.checkpoint_job(Job::Diff { turn: t, from, to, files }) {
@@ -246,8 +246,8 @@ impl Gx {
             return;
         }
         self.checkpoints.armed = None;
-        let session = self.session_id.clone().unwrap_or_default();
-        let c = &self.turns[t].checkpoint;
+        let session = self.conv.session_id.clone().unwrap_or_default();
+        let c = &self.conv.turns[t].checkpoint;
         let job = match (&c.undone, &c.before) {
             (Some(to), _) => Job::Redo { turn: t, session, to: to.clone() },
             (None, Some(target)) => Job::Undo { turn: t, session, target: target.clone() },
@@ -263,7 +263,7 @@ impl Gx {
     /// Whether a later turn than `t` changed files too (an undo of `t` puts
     /// those back as well).
     pub(crate) fn later_turns_changed(&self, t: usize) -> bool {
-        self.turns.iter().skip(t + 1).any(|turn| turn.checkpoint.files.as_ref().is_some_and(|f| !f.is_empty()))
+        self.conv.turns.iter().skip(t + 1).any(|turn| turn.checkpoint.files.as_ref().is_some_and(|f| !f.is_empty()))
     }
 
     /// Take finished checkpoint work. Returns whether anything changed, and
@@ -304,7 +304,7 @@ impl Gx {
     fn checkpoint_done(&mut self, done: Done, cx: &mut Context<Self>) {
         match done {
             Done::Before { turn, result } => {
-                if let (Some(t), Ok(commit)) = (self.turns.get_mut(turn), result) {
+                if let (Some(t), Ok(commit)) = (self.conv.turns.get_mut(turn), result) {
                     t.checkpoint.before = Some(commit);
                 }
                 if self.checkpoints.held.as_ref().is_some_and(|(_, t, _)| *t == turn) {
@@ -312,7 +312,7 @@ impl Gx {
                 }
             }
             Done::After { turn, after, before, files } => {
-                if let Some(t) = self.turns.get_mut(turn) {
+                if let Some(t) = self.conv.turns.get_mut(turn) {
                     t.checkpoint.after = after.ok();
                     t.checkpoint.before = t.checkpoint.before.take().or(before);
                     t.checkpoint.files = files;
@@ -334,8 +334,8 @@ impl Gx {
             }
             Done::Undone { turn, result } => match result {
                 Ok(safety) => {
-                    let prompt = self.turns.get(turn).map(|t| clip(t.prompt.lines().next().unwrap_or_default(), 80)).unwrap_or_default();
-                    if let Some(t) = self.turns.get_mut(turn) {
+                    let prompt = self.conv.turns.get(turn).map(|t| clip(t.prompt.lines().next().unwrap_or_default(), 80)).unwrap_or_default();
+                    if let Some(t) = self.conv.turns.get_mut(turn) {
                         t.checkpoint.undone = Some(safety);
                     }
                     self.checkpoints.note = Some(format!(
@@ -349,7 +349,7 @@ impl Gx {
             },
             Done::Redone { turn, result } => match result {
                 Ok(()) => {
-                    if let Some(t) = self.turns.get_mut(turn) {
+                    if let Some(t) = self.conv.turns.get_mut(turn) {
                         t.checkpoint.undone = None;
                     }
                     self.checkpoints.note = Some(
@@ -361,7 +361,7 @@ impl Gx {
                 Err(e) => self.show_flash(format!("Couldn't redo: {e}")),
             },
             Done::Loaded { kept, files } => {
-                for (t, turn) in self.turns.iter_mut().enumerate() {
+                for (t, turn) in self.conv.turns.iter_mut().enumerate() {
                     let c = &mut turn.checkpoint;
                     c.before = c.before.take().or_else(|| kept.get(&(t, Side::Before)).cloned());
                     c.after = c.after.take().or_else(|| kept.get(&(t, Side::After)).cloned());

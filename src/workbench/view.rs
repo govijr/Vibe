@@ -207,10 +207,13 @@ impl Gx {
 
         // ----- commit box -----
         let branch = if s.branch.is_empty() { "this branch".to_string() } else { s.branch.clone() };
+        // ✦ asks the agent for a message; only when there's something to describe.
+        let can_write = !s.changes.is_empty() && matches!(self.conv.status, crate::chat::Status::Ready);
+        let writing = b.writing_message;
         let input = PromptElement {
             view: cx.entity(),
-            placeholder: SharedString::from(format!("↵ to commit on \"{branch}\"")),
-            width: px(width - 48.),
+            placeholder: SharedString::from(if writing { "Writing a message…".to_string() } else { format!("↵ to commit on \"{branch}\"") }),
+            width: px(width - if can_write || writing { 74. } else { 48. }),
             caret_on: self.caret_on && b.editing_message,
             caret: rgb(ACCENT).into(),
             selection: rgba(0x4a6cf733).into(),
@@ -236,6 +239,27 @@ impl Gx {
             .line_height(relative(1.4))
             .text_color(rgb(INK))
             .child(input)
+            .when(can_write || writing, |d| {
+                d.child(div().flex_1()).child(
+                    div()
+                        .id("write-commit-message")
+                        .flex_none()
+                        .size(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .text_size(px(13.))
+                        .text_color(rgb(if writing { FAINT } else { ACCENT }))
+                        .when(!writing, |d| d.cursor_pointer().hover(|s| s.bg(rgb(0xe8ebfd))))
+                        .child(if writing { "…" } else { "✦" })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.write_commit_message(cx);
+                            cx.notify();
+                        })),
+                )
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {

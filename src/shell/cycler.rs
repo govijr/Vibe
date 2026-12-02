@@ -307,9 +307,9 @@ impl Shell {
         let g = v.gx.read(cx);
         let id = v.id;
         let title = g
-            .title
+            .conv.title
             .clone()
-            .or_else(|| g.turns.first().map(|t| t.prompt.clone()).filter(|p| !p.trim().is_empty()))
+            .or_else(|| g.conv.turns.first().map(|t| t.prompt.clone()).filter(|p| !p.trim().is_empty()))
             .unwrap_or_else(|| "New conversation".into());
         let title: String = title.lines().next().unwrap_or_default().to_string();
         let place = g.place.clone();

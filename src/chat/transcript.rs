@@ -6,7 +6,7 @@ impl Gx {
     // ---------- rendering: turn ----------
 
     pub(crate) fn render_turn(&self, t: usize, cx: &mut Context<Self>) -> AnyElement {
-        let turn = &self.turns[t];
+        let turn = &self.conv.turns[t];
         let mut col = div().flex().flex_col().gap_5();
         let group: SharedString = format!("prompt-{t}").into();
         let edit = div()
@@ -84,8 +84,8 @@ impl Gx {
                     }
                     col = col.child(row(block, None));
                 }
-                Item::Ask { title, options, chosen, .. } => {
-                    col = col.child(self.render_ask(t, i, title, options, chosen.as_deref(), cx))
+                Item::Ask { title, options, chosen, auto, .. } => {
+                    col = col.child(self.render_ask(t, i, title, options, chosen.as_deref(), *auto, cx))
                 }
                 Item::Notice(_) => {}
                 Item::Plan(entries) => col = col.child(render_plan(entries)),
@@ -125,7 +125,7 @@ impl Gx {
         if !turn.running && (!turn.items.is_empty() || turn.stopped.is_some()) {
             col = col.child(self.render_turn_actions(t, cx));
         }
-        if t + 1 == self.turns.len() && !turn.running {
+        if t + 1 == self.conv.turns.len() && !turn.running {
             col = col.child(row(self.render_input(cx), None));
         }
         col.into_any_element()
@@ -171,7 +171,7 @@ impl Gx {
     }
 
     pub(crate) fn render_text_media(&self, t: usize, item: usize, at: (usize, usize), alt: &str, target: &str, cx: &mut Context<Self>) -> AnyElement {
-        let media = media::Media::cached(&self.turns[t].media, item, alt, target);
+        let media = media::Media::cached(&self.conv.turns[t].media, item, alt, target);
         let id = format!("media-{t}-{item}-{}-{}", at.0, at.1);
         row(div().flex().child(self.render_media(id, &media, &self.workspace, theme::content_w(), cx)), None)
     }
@@ -300,7 +300,7 @@ impl Gx {
         let mut lines = div().flex().flex_col().py_2().px_3();
         let total = text.lines().count();
         let (t, fold_key) = fold;
-        let open = self.turns[t].is_expanded(fold_key);
+        let open = self.conv.turns[t].is_expanded(fold_key);
         let shown_lines = if total > FOLD_AT && !open { FOLD_PREVIEW } else { total };
         for (n, line) in text.lines().take(shown_lines).enumerate() {
             let shown = if line.is_empty() { " " } else { line };
@@ -442,7 +442,7 @@ impl Gx {
             .cursor_pointer()
             .child(if open { "Show less".to_string() } else { format!("Show {hidden} more line{}", if hidden == 1 { "" } else { "s" }) })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.turns[t].toggle(key);
+                this.conv.turns[t].toggle(key);
                 cx.notify();
             }))
             .into_any_element()
@@ -450,7 +450,7 @@ impl Gx {
 
     /// Copy and Retry under a finished reply.
     pub(crate) fn render_turn_actions(&self, t: usize, cx: &mut Context<Self>) -> AnyElement {
-        let turn = &self.turns[t];
+        let turn = &self.conv.turns[t];
         let reply: Vec<&str> = turn
             .items
             .iter()
@@ -459,7 +459,7 @@ impl Gx {
         let mut bar = div().flex().gap_4().items_center();
         if let Some(why) = &turn.stopped {
             bar = bar.child(div().text_size(px(11.5)).text_color(rgb(FAINT)).child(why.clone()));
-            if t + 1 == self.turns.len() && matches!(self.status, Status::Ready) {
+            if t + 1 == self.conv.turns.len() && matches!(self.conv.status, Status::Ready) {
                 bar = bar.child(
                     div()
                         .id("continue")
@@ -487,7 +487,7 @@ impl Gx {
         if !reply.is_empty() {
             bar = bar.child(self.copy_button(format!("turn-{t}"), reply.join("\n\n"), cx));
         }
-        if (!turn.prompt.is_empty() || !turn.attachments.is_empty()) && matches!(self.status, Status::Ready) {
+        if (!turn.prompt.is_empty() || !turn.attachments.is_empty()) && matches!(self.conv.status, Status::Ready) {
             bar = bar.child(
                 div()
                     .id(ElementId::NamedInteger("retry-turn".into(), t as u64))
@@ -509,7 +509,7 @@ impl Gx {
     /// What a turn changed ("3 files +12 −4", opening its diff) and its
     /// Undo, or Redo while undone. Undo and Redo ask for a second click.
     fn render_turn_checkpoint(&self, mut bar: gpui::Div, t: usize, cx: &mut Context<Self>) -> gpui::Div {
-        let c = &self.turns[t].checkpoint;
+        let c = &self.conv.turns[t].checkpoint;
         let Some(files) = c.files.as_ref().filter(|f| !f.is_empty()) else { return bar };
         let (added, removed) = files.iter().fold((0, 0), |(a, r), f| (a + f.added, r + f.removed));
         let n = files.len();

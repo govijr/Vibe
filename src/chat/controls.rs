@@ -77,10 +77,11 @@ impl Gx {
         if self.mode_menu {
             let mut panel = menu_panel().id("mode-menu").w(px(300.)).on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.mode_menu = false;
+                this.access_menu = false;
                 cx.notify();
             }));
-            for (i, m) in self.modes.iter().enumerate() {
-                let selected = self.mode.as_deref() == Some(m.value.as_str());
+            for (i, m) in self.conv.modes.iter().enumerate() {
+                let selected = self.conv.mode.as_deref() == Some(m.value.as_str());
                 let value = m.value.clone();
                 panel = panel.child(
                     menu_row(ElementId::NamedInteger("mode".into(), i as u64), selected)
@@ -139,7 +140,7 @@ impl Gx {
     }
 
     pub(crate) fn render_steps(&self, t: usize, range: Range<usize>, live: bool, cx: &mut Context<Self>) -> AnyElement {
-        let turn = &self.turns[t];
+        let turn = &self.conv.turns[t];
         let key = range.start;
         let open = turn.is_expanded(key);
         let items = &turn.items[range.clone()];
@@ -175,7 +176,7 @@ impl Gx {
             .child(div().text_color(rgb(FAINT)).child(if open { "⌄" } else { "›" }))
             .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.turns[t].toggle(key);
+                this.conv.turns[t].toggle(key);
                 cx.notify();
             }));
 
@@ -192,7 +193,7 @@ impl Gx {
     pub(crate) fn render_step(&self, t: usize, ix: usize, item: &Item, cx: &mut Context<Self>) -> AnyElement {
         // Detail keys live above item indices so they never clash with group keys.
         let key = 1_000_000 + ix;
-        let open = self.turns[t].is_expanded(key);
+        let open = self.conv.turns[t].is_expanded(key);
         let (mark, mark_color, title, details): (&str, u32, String, Vec<String>) = match item {
             Item::Tool(tc) => {
                 let (m, c) = match tc.status.as_str() {
@@ -221,7 +222,7 @@ impl Gx {
                 .child(div().w(px(10.)).text_color(rgb(mark_color)).child(mark))
                 .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.turns[t].toggle(key);
+                    this.conv.turns[t].toggle(key);
                     cx.notify();
                 })),
         );
@@ -252,17 +253,22 @@ impl Gx {
         title: &str,
         options: &[AskOption],
         chosen: Option<&str>,
+        auto: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let base = div().flex().flex_wrap().items_center().gap_2().text_size(px(13.5)).text_color(rgb(BODY));
         let el = match chosen {
             Some(choice) => {
-                let name = options.iter().find(|o| o.id == choice).map(|o| o.name.clone()).unwrap_or_default();
+                let name = if auto {
+                    format!("Allowed ({})", self.conv.access.short().to_lowercase())
+                } else {
+                    options.iter().find(|o| o.id == choice).map(|o| o.name.clone()).unwrap_or_default()
+                };
                 base.text_color(rgb(MUTED)).child(format!("{name}  ·  {title}"))
             }
             None => {
                 let mut el = base
-                    .child(format!("{} wants to", self.agent.label()))
+                    .child(format!("{} wants to", self.conv.agent.label()))
                     .child(div().font_family(crate::platform::MONO_FONT).text_size(px(12.5)).px_1p5().rounded_sm().bg(rgb(HOVER_BG)).child(title.to_string()));
                 for o in options {
                     let id = o.id.clone();
@@ -285,19 +291,19 @@ impl Gx {
 
     /// "Starting Claude Code…", or why it's taking longer.
     pub(crate) fn starting_label(&self) -> String {
-        if self.acp.as_ref().is_some_and(Acp::installing) {
-            format!("Taking longer on the first start: installing {} on the remote host…", self.agent.label())
+        if self.conv.acp.as_ref().is_some_and(Acp::installing) {
+            format!("Taking longer on the first start: installing {} on the remote host…", self.conv.agent.label())
         } else {
-            format!("Starting {}…", self.agent.label())
+            format!("Starting {}…", self.conv.agent.label())
         }
     }
 
     pub(crate) fn render_input(&self, cx: &mut Context<Self>) -> AnyElement {
-        let placeholder = match (&self.status, self.quote.is_some(), self.turns.is_empty()) {
+        let placeholder = match (&self.conv.status, self.quote.is_some(), self.conv.turns.is_empty()) {
             (Status::Starting, _, _) => self.starting_label(),
             (Status::Failed(_) | Status::NeedsAuth(_) | Status::NeedsFolder, _, _) => String::new(),
             (_, true, _) => "Ask about the quoted text".into(),
-            (_, _, true) => format!("What should {} do?", self.agent.label()),
+            (_, _, true) => format!("What should {} do?", self.conv.agent.label()),
             _ => "Ask a follow-up".into(),
         };
         let prompt = PromptElement {
@@ -341,7 +347,7 @@ impl Gx {
     }
 
     pub(crate) fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
-        let needs_folder = matches!(self.status, Status::NeedsFolder);
+        let needs_folder = matches!(self.conv.status, Status::NeedsFolder);
         let blank = self.remote_host.is_none() && blank_workspace::is_managed(&self.workspace);
         let folder = if needs_folder {
             "Open folder…".to_string()
@@ -372,10 +378,10 @@ impl Gx {
         if !needs_folder {
             col = col.child(row(self.render_input(cx), None));
         }
-        if let Status::NeedsAuth(msg) = &self.status {
+        if let Status::NeedsAuth(msg) = &self.conv.status {
             col = col.child(row(self.render_auth(msg, cx), None));
         }
-        if let Status::Failed(msg) = &self.status {
+        if let Status::Failed(msg) = &self.conv.status {
             col = col.child(row(
                 div()
                     .flex()
@@ -409,10 +415,10 @@ impl Gx {
             .gap_2()
             .text_size(px(13.))
             .line_height(relative(1.55))
-            .child(div().text_color(rgb(INK)).child(format!("Log in to {}", self.agent.label())))
+            .child(div().text_color(rgb(INK)).child(format!("Log in to {}", self.conv.agent.label())))
             .child(div().text_color(rgb(MUTED)).child(msg.to_string()));
         if self.auth_tab.is_none() {
-            for (i, m) in self.auth_methods.iter().enumerate() {
+            for (i, m) in self.conv.auth_methods.iter().enumerate() {
                 let method = m.clone();
                 let mut btn = div()
                     .id(ElementId::NamedInteger("auth".into(), i as u64))
@@ -439,8 +445,8 @@ impl Gx {
             .child(if self.auth_tab.is_some() { "I've logged in" } else { "Try again" })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.auth_tab = None;
-                this.status = Status::Starting;
-                if this.acp.is_some() {
+                this.conv.status = Status::Starting;
+                if this.conv.acp.is_some() {
                     this.new_session();
                 } else {
                     this.connect();

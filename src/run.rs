@@ -371,7 +371,7 @@ impl Gx {
     }
 
     fn can_prompt(&self) -> bool {
-        matches!(self.status, Status::Ready) && self.session_id.is_some() && !self.busy()
+        matches!(self.conv.status, Status::Ready) && self.conv.session_id.is_some() && !self.busy()
     }
 
     fn fix_run_errors(&mut self) {

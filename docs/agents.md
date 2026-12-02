@@ -67,6 +67,20 @@ After an Undo or Redo, your next prompt starts with a short note telling the age
 - Checkpoints are off for remote (SSH) folders, and for your home folder or any folder that contains `~/.gx`. Set `GX_CHECKPOINTS=0` to turn them off everywhere.
 - Reopened conversations keep their checkpoints.
 
+## How much the agent may do without asking
+
+Agents check with you before acting. Claude Code, Codex and Gemini have permission modes of their own (Claude Code's Manual, Accept edits, Plan, Auto and Bypass permissions, for example): set them with the mode picker under the prompt box, and gx leaves those agents' questions to you.
+
+For other agents, a second picker beside the mode picker sets how many of those checks gx answers for you:
+
+- **Ask first** (the default): every check comes to you.
+- **Auto-accept edits**: reading, searching and changing files go ahead. Running commands, fetching from the web and anything else still ask.
+- **Full access**: everything goes ahead, commands included. Use it in folders you can restore, for example with checkpoints' Undo.
+
+The setting belongs to the conversation and is kept when you reopen it. **Use … for new conversations here** at the bottom of the menu makes it the project's default; task worktrees share their project's default. Requests gx answers show in the conversation as *Allowed (auto-edit)*. gx picks the agent's "allow once" option, so the agent never keeps a standing yes after you change the setting.
+
+This works through ACP's permission requests, so it behaves the same with every agent. gx's own questions, such as controlling other apps with computer use, always ask. Settings are saved in `~/.gx/access.json`.
+
 ## Adding your own
 
 Any ACP agent can be added in `~/.gx/agents.json`. gx picks up changes right away. There's no need to restart.

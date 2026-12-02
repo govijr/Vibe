@@ -56,6 +56,7 @@ use crate::{
 };
 
 use git::*;
+pub(crate) use git::project_of;
 use helpers::*;
 pub(crate) use helpers::workspace_label;
 

@@ -201,10 +201,10 @@ impl Saved {
 impl crate::chat::Gx {
     pub(crate) fn saved_chat(&self) -> SavedChat {
         SavedChat {
-            agent: Some(self.agent.id().to_string()),
+            agent: Some(self.conv.agent.id().to_string()),
             // Until the agent answers, the conversation still waiting to reopen.
-            session_id: self.session_id.clone().or_else(|| self.restore_session.clone()),
-            title: self.title.clone(),
+            session_id: self.conv.session_id.clone().or_else(|| self.restore_session.clone()),
+            title: self.conv.title.clone(),
         }
     }
 
