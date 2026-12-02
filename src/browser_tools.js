@@ -250,14 +250,17 @@ function centre(el) {
 
 /** Watch for real pointer events reaching `el`, so `verify` can tell if gx's click landed. */
 function arm(el) {
-  R.probe = { el, hit: false };
+  R.probe = { el, hit: false, clicked: false };
   const doc = el.ownerDocument;
   R.armed = R.armed || new WeakSet();
   if (R.armed.has(doc)) return;
   R.armed.add(doc);
   const note = (e) => {
     const p = R.probe;
-    if (p && e.isTrusted && within(e.composedPath()[0] || e.target, p.el)) p.hit = true;
+    if (p && e.isTrusted && within(e.composedPath()[0] || e.target, p.el)) {
+      p.hit = true;
+      if (e.type === 'click') p.clicked = true;
+    }
   };
   for (const type of ['pointerdown', 'mousedown', 'click']) doc.addEventListener(type, note, true);
 }
@@ -351,6 +354,13 @@ const tools = {
     const p = centre(el);
     arm(el);
     return { x: p.top.x, y: p.top.y, offscreen: p.offscreen, desc: describe(el) };
+  },
+
+  // Whether the whole click has arrived and been handled. Only looks, so
+  // it's safe to ask while the click may still be on its way; `verify`
+  // would click again.
+  landed() {
+    return !R.probe || R.probe.clicked;
   },
 
   verify() {

@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Read,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -34,6 +34,7 @@ const EDIT_MAX_BYTES: usize = 2_000_000;
 /// Images can be larger than source files while still being reasonable to preview.
 const MEDIA_PREVIEW_MAX_BYTES: usize = 20_000_000;
 const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
+const FILE_TREE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -296,6 +297,15 @@ pub struct Workbench {
     last_poll: Option<Instant>,
     notice: Option<(String, Instant)>,
     tree: Option<Vec<Node>>,
+    /// A remote Files tree's entries, kept to add folders listed later.
+    tree_paths: Vec<String>,
+    /// Folders the Files tree lists only in part ("" for the top level);
+    /// on a remote host, opening one lists the rest of it.
+    tree_partial: HashSet<String>,
+    /// Folders being listed on their own now.
+    tree_loading_dirs: HashSet<String>,
+    tree_dirs: Option<Arc<TreeDirectories>>,
+    last_tree_check: Option<Instant>,
     file_menu: Option<FileMenu>,
     pub(crate) file_error: Option<String>,
     pub(crate) file_busy: bool,
@@ -587,23 +597,32 @@ impl Directory {
         self.remote(&script, Some(upload)).map(|_| ())
     }
 
+    /// Every file and folder (folders end in `/`), for quick open.
     fn files(&self) -> Result<Vec<String>, String> {
         if self.host.is_none() {
             return Ok(compose::list_project_entries(&self.path, true));
         }
-        let output = self.remote(r#"
-            find . -mindepth 1 \( -name .git -o -name .DS_Store -o -name node_modules -o -name target -o -name dist -o -name build -o -name out -o -name vendor -o -name __pycache__ -o -name venv -o -name Pods -o -name DerivedData \) -prune -o \
-                \( -type d -exec sh -c 'printf "%s/\000" "$@"' sh {} + -o -type f -print0 \)
-        "#, None)?;
-        let mut files: Vec<_> = output.split(|&byte| byte == 0)
-            .filter_map(|file| std::str::from_utf8(file).ok())
-            .map(|file| file.strip_prefix("./").unwrap_or(file))
-            .filter(|file| !file.is_empty())
-            .take(20_000)
-            .map(str::to_string).collect();
-        files.sort();
-        files.dedup();
-        Ok(files)
+        self.remote_listing("", QUICK_OPEN_LIMIT).map(|listing| listing.paths)
+    }
+
+    /// The files and folders in `sub` (a folder of the workspace, or "" for
+    /// all of it) on the remote host, at most `limit` of them. In a git
+    /// repository it's what git tracks or would (so `.gitignore` is
+    /// respected); elsewhere `find`, skipping dependency and build folders.
+    fn remote_listing(&self, sub: &str, limit: usize) -> Result<Listing, String> {
+        if sub.split('/').any(|part| matches!(part, "" | "." | "..")) && !sub.is_empty() {
+            return Err("Expected a folder inside the workspace.".into());
+        }
+        let folder = if sub.is_empty() { self.path.clone() } else { self.path.join(sub) };
+        let host = self.host.as_ref().expect("remote directory");
+        let output = host.output(&crate::remote::in_folder(&folder, &remote_listing_script()), None)?;
+        let mut listing = parse_remote_listing(&output, limit);
+        if !sub.is_empty() {
+            let under = |path: String| if path.is_empty() { sub.to_string() } else { format!("{sub}/{path}") };
+            listing.paths = listing.paths.into_iter().map(under).collect();
+            listing.partial = listing.partial.into_iter().map(under).collect();
+        }
+        Ok(listing)
     }
 
     fn change_file(&self, change: &FileChange) -> Result<(), String> {
@@ -1117,14 +1136,157 @@ fn auto_message(changes: &[&Change]) -> String {
 
 // ---------- trees ----------
 
+type TreeDirectories = Vec<(PathBuf, Option<SystemTime>)>;
+
+fn scan_local_tree(root: &Path, previous: Option<&TreeDirectories>) -> Option<(Vec<String>, TreeDirectories)> {
+    if previous.is_some_and(|dirs| dirs.iter().all(|(path, stamp)| mtime(path) == *stamp)) {
+        return None;
+    }
+
+    // Record each directory before reading it so a change during the scan
+    // can still invalidate this snapshot on the next check.
+    let mut dirs = Vec::new();
+    let files = compose::scan_project_entries(root, true, |dir| {
+        dirs.push((dir.to_path_buf(), mtime(dir)));
+    });
+    Some((files, dirs))
+}
+
+/// The shell script behind [`Directory::remote_listing`].
+fn remote_listing_script() -> String {
+    let prune = compose::SKIP_DIRS.iter().chain([&".git", &".DS_Store"])
+        .map(|name| format!("-name {}", crate::platform::quote_posix(name)))
+        .collect::<Vec<_>>().join(" -o ");
+    format!(r#"
+            {{
+                if git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+                    && [ -n "$(git ls-files --cached --others --exclude-standard 2>/dev/null | head -n 1)" ]; then
+                    git ls-files -z --cached --others --exclude-standard
+                    git ls-files -z --others --exclude-standard --directory | xargs -0 sh -c \
+                        'for d; do [ -z "$(ls -A "$d" 2>/dev/null)" ] && printf "%s\0" "$d"; done' sh
+                    printf '\0'
+                    git ls-files -z --deleted
+                else
+                    find . -mindepth 1 \( {prune} \) -prune -o \
+                        \( -type d -exec sh -c 'printf "%s/\000" "$@"' sh {{}} + -o -type f -print0 \)
+                fi
+            }} 2>/dev/null | head -c {REMOTE_LISTING_MAX_BYTES}
+    "#)
+}
+
+/// Quick open searches this many remote entries; the Files tree holds fewer.
+const QUICK_OPEN_LIMIT: usize = 200_000;
+/// The most a remote listing sends back over SSH.
+const REMOTE_LISTING_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Part of a workspace's file list.
+#[derive(Debug, Default)]
+struct Listing {
+    /// Sorted; folders end in `/`.
+    paths: Vec<String>,
+    /// Folders (tree paths, "" for the top) with entries left out to stay
+    /// under the limit. Opening one in the Files tree lists it on its own.
+    partial: HashSet<String>,
+}
+
+/// Puts a folder's own listing in place of what the workspace listing had
+/// under it.
+fn merge_listing(paths: &mut Vec<String>, partial: &mut HashSet<String>, folder: &str, listing: Listing) {
+    let prefix = format!("{folder}/");
+    paths.retain(|path| *path == prefix || !path.starts_with(&prefix));
+    paths.extend(listing.paths.into_iter().filter(|path| path.starts_with(&prefix)));
+    paths.sort_unstable();
+    paths.dedup();
+    // The folder itself is now as complete as it gets: a second listing
+    // of it couldn't hold more.
+    partial.retain(|dir| dir != folder && !dir.starts_with(&prefix));
+    partial.extend(listing.partial.into_iter().filter(|dir| dir.starts_with(&prefix)));
+}
+
+/// The tree path of the folder holding `path` ("" at the top).
+fn parent_folder(path: &str) -> &str {
+    let path = path.trim_end_matches('/');
+    path.rfind('/').map_or("", |i| &path[..i])
+}
+
+/// Turns the NUL-separated output of [`Directory::remote_listing`] into at
+/// most `limit` paths. An empty entry starts git's list of deleted files,
+/// which are dropped. When there are too many, shallower entries are kept
+/// first, so every top-level folder still shows, and the folders left
+/// incomplete are noted.
+fn parse_remote_listing(output: &[u8], limit: usize) -> Listing {
+    let mut parts: Vec<&[u8]> = output.split(|&byte| byte == 0).collect();
+    // `head -c` may have cut the last entry short, and anything after it is missing.
+    let cut = output.len() >= REMOTE_LISTING_MAX_BYTES;
+    if cut {
+        parts.pop();
+    }
+    let mut entries = std::collections::BTreeSet::new();
+    let mut deleted = HashSet::new();
+    let mut in_deleted = false;
+    for part in parts {
+        if part.is_empty() {
+            in_deleted = true;
+            continue;
+        }
+        let Ok(path) = std::str::from_utf8(part) else { continue };
+        let path = path.strip_prefix("./").unwrap_or(path);
+        if path.is_empty() || path.split('/').any(|name| name == ".DS_Store" || name == ".git") {
+            continue;
+        }
+        if in_deleted {
+            deleted.insert(path.to_string());
+            continue;
+        }
+        // Folders are implied by their files (git lists only files).
+        for (i, _) in path.match_indices('/').filter(|(i, _)| *i + 1 < path.len()) {
+            entries.insert(path[..=i].to_string());
+        }
+        entries.insert(path.to_string());
+    }
+    let mut files: Vec<String> = entries.into_iter().filter(|path| !deleted.contains(path)).collect();
+    let mut partial = HashSet::new();
+    if cut {
+        partial.insert(String::new());
+        partial.extend(files.iter().filter(|path| path.ends_with('/')).map(|path| path.trim_end_matches('/').to_string()));
+    }
+    if files.len() > limit {
+        let depth = |path: &str| path.trim_end_matches('/').matches('/').count();
+        files.sort_by(|a, b| depth(a).cmp(&depth(b)).then_with(|| a.cmp(b)));
+        for dropped in files.split_off(limit) {
+            partial.insert(parent_folder(&dropped).to_string());
+        }
+        files.sort();
+    }
+    // Only folders still listed can be opened to list the rest.
+    let listed: HashSet<&str> = files.iter().filter_map(|path| path.strip_suffix('/')).collect();
+    partial.retain(|folder| folder.is_empty() || listed.contains(folder.as_str()));
+    Listing { paths: files, partial }
+}
+
+/// 20000 → "20,000".
+fn group_thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn build_tree(paths: &[&str]) -> Vec<Node> {
+    // Sorted, everything under a folder arrives together, so the node to
+    // add to is the last one made at its level, or a new one.
     fn insert(nodes: &mut Vec<Node>, parts: &[&str], prefix: String, leaf_is_dir: bool) {
         let Some((first, rest)) = parts.split_first() else { return };
         let path = if prefix.is_empty() { first.to_string() } else { format!("{prefix}/{first}") };
         let dir = !rest.is_empty() || leaf_is_dir;
-        let pos = match nodes.iter().position(|n| n.name == *first && n.dir == dir) {
-            Some(p) => p,
-            None => {
+        let pos = match nodes.last().is_some_and(|n| n.name == *first && n.dir == dir) {
+            true => nodes.len() - 1,
+            false => {
                 nodes.push(Node { name: first.to_string(), path: path.clone(), dir, children: Vec::new() });
                 nodes.len() - 1
             }
@@ -1137,6 +1299,9 @@ fn build_tree(paths: &[&str]) -> Vec<Node> {
             sort(&mut n.children);
         }
     }
+    let mut paths = paths.to_vec();
+    paths.sort_unstable();
+    paths.dedup();
     let mut root = Vec::new();
     for p in paths {
         let parts: Vec<&str> = p.trim_end_matches('/').split('/').collect();
@@ -1252,8 +1417,12 @@ impl Gx {
         self.make_room(crate::docks::Tool::Workbench);
         self.bench.open = true;
         self.bench.tab = Some(tab);
-        if tab == Tab::Files && self.bench.tree.is_none() {
-            self.load_tree(cx);
+        if tab == Tab::Files {
+            if self.bench.tree.is_none() {
+                self.load_tree(cx);
+            } else if self.remote_host.is_none() {
+                self.read_file_tree(self.bench.tree_dirs.clone(), cx);
+            }
         }
         if tab != Tab::Files {
             self.bench.editing_code = false;
@@ -1276,37 +1445,60 @@ impl Gx {
         self.dismiss_palette_file_search();
         let open = self.bench.open;
         let tab = self.bench.tab;
-        self.bench = Workbench { open, tab, file_epoch: self.bench.file_epoch + 1, ..Default::default() };
+        self.bench = Workbench {
+            open,
+            tab,
+            file_epoch: self.bench.file_epoch + 1,
+            tree_revision: self.bench.tree_revision + 1,
+            ..Default::default()
+        };
     }
 
     fn load_tree(&mut self, cx: &mut Context<Self>) {
-        self.bench.tree_requested = true;
-        let dir = Directory::from_view(self);
-        if dir.host.is_none() {
-            let files = compose::list_project_entries(&dir.path, true);
-            let refs: Vec<&str> = files.iter().map(String::as_str).collect();
-            self.bench.tree = Some(build_tree(&refs));
-            return;
-        }
+        self.read_file_tree(None, cx);
+    }
+
+    fn read_file_tree(&mut self, previous: Option<Arc<TreeDirectories>>, cx: &mut Context<Self>) {
         if self.bench.loading_tree {
             return;
         }
+        self.bench.tree_requested = true;
         self.bench.loading_tree = true;
+        let dir = Directory::from_view(self);
         let revision = self.bench.tree_revision;
         cx.spawn(async move |this, cx| {
             let source = dir.clone();
             let result = cx.background_executor().spawn(async move {
-                let files = dir.files()?;
-                let refs: Vec<&str> = files.iter().map(String::as_str).collect();
-                Ok::<_, String>(build_tree(&refs))
+                let (listing, dirs) = if dir.host.is_some() {
+                    (dir.remote_listing("", compose::LIST_LIMIT)?, None)
+                } else if let Some((paths, dirs)) = scan_local_tree(&dir.path, previous.as_deref()) {
+                    // Local folders aren't listed in parts; just say the list is incomplete.
+                    let partial = if paths.len() >= compose::LIST_LIMIT { HashSet::from([String::new()]) } else { HashSet::new() };
+                    (Listing { paths, partial }, Some(Arc::new(dirs)))
+                } else {
+                    return Ok(None);
+                };
+                let refs: Vec<&str> = listing.paths.iter().map(String::as_str).collect();
+                Ok::<_, String>(Some((build_tree(&refs), listing, dirs)))
             }).await;
             let _ = this.update(cx, |this, cx| {
                 if this.bench.tree_revision != revision || Directory::from_view(this) != source {
                     return;
                 }
                 this.bench.loading_tree = false;
+                this.bench.last_tree_check = Some(Instant::now());
+                if source.host.is_none() {
+                    crate::wake::poke();
+                }
                 match result {
-                    Ok(tree) => this.bench.tree = Some(tree),
+                    Ok(Some((tree, listing, dirs))) => {
+                        this.bench.tree = Some(tree);
+                        this.bench.tree_partial = listing.partial;
+                        this.bench.tree_paths = if source.host.is_some() { listing.paths } else { Vec::new() };
+                        this.bench.tree_dirs = dirs;
+                        this.load_open_partial_dirs(cx);
+                    }
+                    Ok(None) => return,
                     Err(error) => this.set_notice(error),
                 }
                 cx.notify();
@@ -1314,11 +1506,74 @@ impl Gx {
         }).detach();
     }
 
+    /// Lists open folders the remote tree has only in part, each on its own.
+    fn load_open_partial_dirs(&mut self, cx: &mut Context<Self>) {
+        let b = &self.bench;
+        let mut open: Vec<String> = b.tree_partial.iter()
+            .filter(|dir| !dir.is_empty() && b.dirs_open.contains(*dir) && !b.tree_loading_dirs.contains(*dir))
+            .cloned().collect();
+        // A folder's own listing covers its subfolders; they get theirs after.
+        open.sort();
+        open.dedup_by(|later, earlier| later.starts_with(&format!("{earlier}/")));
+        for dir in open {
+            self.load_tree_dir(dir, cx);
+        }
+    }
+
+    /// Lists one folder of the remote tree on its own, filling in what the
+    /// workspace listing left out.
+    fn load_tree_dir(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.remote_host.is_none() || !self.bench.tree_loading_dirs.insert(path.clone()) {
+            return;
+        }
+        let dir = Directory::from_view(self);
+        let revision = self.bench.tree_revision;
+        cx.spawn(async move |this, cx| {
+            let source = dir.clone();
+            let sub = path.clone();
+            let result = cx.background_executor().spawn(async move { dir.remote_listing(&sub, compose::LIST_LIMIT) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.bench.tree_revision != revision || Directory::from_view(this) != source {
+                    return;
+                }
+                this.bench.tree_loading_dirs.remove(&path);
+                match result {
+                    Ok(listing) => {
+                        merge_listing(&mut this.bench.tree_paths, &mut this.bench.tree_partial, &path, listing);
+                        let refs: Vec<&str> = this.bench.tree_paths.iter().map(String::as_str).collect();
+                        this.bench.tree = Some(build_tree(&refs));
+                        this.load_open_partial_dirs(cx);
+                    }
+                    Err(error) => {
+                        // Don't try again on every open; Refresh lists everything anew.
+                        this.bench.tree_partial.remove(&path);
+                        this.set_notice(error);
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn refresh_file_tree(&mut self, cx: &mut Context<Self>) {
-        self.bench.tree_revision += 1;
-        self.bench.loading_tree = false;
+        self.invalidate_file_tree();
         self.bench.last_poll = None;
         self.load_tree(cx);
+    }
+
+    fn invalidate_file_tree(&mut self) {
+        self.bench.tree_revision += 1;
+        self.bench.loading_tree = false;
+        self.bench.tree_requested = false;
+        self.bench.tree_dirs = None;
+        self.bench.last_tree_check = None;
+        self.bench.tree_loading_dirs.clear();
+    }
+
+    fn next_file_tree_check(&self) -> Option<Instant> {
+        (self.remote_host.is_none() && self.shown && self.bench.open
+            && self.bench.tab() == Tab::Files && self.bench.tree.is_some() && !self.bench.loading_tree)
+            .then(|| self.bench.last_tree_check.map_or_else(Instant::now, |t| t + FILE_TREE_CHECK_INTERVAL))
     }
 
     pub fn dismiss_file_menu(&mut self) -> bool {
@@ -1508,6 +1763,9 @@ impl Gx {
             self.load_tree(cx);
             cx.notify();
         }
+        if self.next_file_tree_check().is_some_and(|due| due <= Instant::now()) {
+            self.read_file_tree(self.bench.tree_dirs.clone(), cx);
+        }
         if remote {
             return;
         }
@@ -1558,6 +1816,7 @@ impl Gx {
         if !remote && self.window_active && self.bench.file.viewing.is_some() {
             at(Some(self.bench.last_disk_check.map_or_else(Instant::now, |t| t + Duration::from_millis(1500))));
         }
+        at(self.next_file_tree_check());
         next
     }
 
@@ -1620,6 +1879,7 @@ impl Gx {
                         this.load_tree(cx);
                     } else {
                         b.tree = None;
+                        this.invalidate_file_tree();
                     }
                 }
                 cx.notify();
@@ -1652,6 +1912,7 @@ impl Gx {
                 }
                 this.bench.last_poll = None;
                 this.bench.tree = None;
+                this.invalidate_file_tree();
                 if this.bench.tab() == Tab::Files {
                     this.load_tree(cx);
                 }
@@ -3146,12 +3407,29 @@ impl Gx {
                         if is_dir {
                             if !this.bench.dirs_open.remove(&path) {
                                 this.bench.dirs_open.insert(path.clone());
+                                if this.bench.tree_partial.contains(&path) {
+                                    this.load_tree_dir(path.clone(), cx);
+                                }
                             }
                         } else {
                             this.view_file(&path, cx);
                         }
                         cx.notify();
                     })),
+            );
+            if open && b.tree_loading_dirs.contains(&node.path) {
+                list = list.child(
+                    div().h(px(26.)).flex().items_center().pl(px(6. + (depth + 1) as f32 * 12. + 20.))
+                        .text_size(px(12.)).text_color(rgb(FAINT)).child("Listing the rest…"),
+                );
+            }
+        }
+        if b.tree_partial.contains("") {
+            list = list.child(
+                div().px(px(6.)).pt_3().text_size(px(11.5)).text_color(rgb(FAINT)).child(format!(
+                    "This folder has more than {} items, so some aren’t listed. Open a subfolder to see all of it.",
+                    group_thousands(compose::LIST_LIMIT),
+                )),
             );
         }
         list.into_any_element()
@@ -4283,6 +4561,7 @@ impl Gx {
                 });
                 this.bench.last_poll = None;
                 this.bench.tree = None;
+                this.invalidate_file_tree();
                 this.poll_git(cx);
                 cx.notify();
             })
@@ -4295,6 +4574,93 @@ impl Gx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_listing_adds_folders_and_drops_deleted_files() {
+        let output = b"src/main.rs\0src/gone.rs\0README.md\0empty/\0\0src/gone.rs\0";
+        let listing = parse_remote_listing(output, 100);
+        assert_eq!(listing.paths, ["README.md", "empty/", "src/", "src/main.rs"]);
+        assert!(listing.partial.is_empty());
+        // find's output: ./-prefixed, folders already listed.
+        let listing = parse_remote_listing(b"./a/\0./a/b.txt\0./.DS_Store\0", 100);
+        assert_eq!(listing.paths, ["a/", "a/b.txt"]);
+    }
+
+    #[test]
+    fn remote_listing_over_the_limit_keeps_every_top_level_folder() {
+        let mut output = Vec::new();
+        for d in 1..=50 {
+            for f in 1..=1000 {
+                output.extend_from_slice(format!("d{d:02}/f{f:04}\0").as_bytes());
+            }
+        }
+        let listing = parse_remote_listing(&output, 20_000);
+        assert_eq!(listing.paths.len(), 20_000);
+        assert!(listing.paths.contains(&"d50/".to_string()));
+        // Every top-level folder shows; the ones cut short are noted, the top isn't.
+        assert!(listing.partial.contains("d50") && listing.partial.contains("d20"), "{:?}", listing.partial);
+        assert!(!listing.partial.contains("") && !listing.partial.contains("d01"));
+        assert_eq!(group_thousands(20_000), "20,000");
+    }
+
+    #[test]
+    fn opening_a_partial_folder_fills_it_in() {
+        let mut output = Vec::new();
+        for d in ["a", "b"] {
+            for f in 0..10 {
+                output.extend_from_slice(format!("{d}/f{f}\0{d}/deep/g{f}\0").as_bytes());
+            }
+        }
+        let top = parse_remote_listing(&output, 12);
+        assert!(top.partial.contains("a") && top.partial.contains("b"), "{:?}", top.partial);
+        let (mut paths, mut partial) = (top.paths, top.partial);
+        // What `remote_listing("a", …)` returns: the folder's own entries, under "a/".
+        let mut sub = parse_remote_listing(&output[..output.len() / 2], 100);
+        assert!(sub.paths.iter().all(|p| p.starts_with("a/")));
+        sub.partial.insert("a/deep".into());
+        merge_listing(&mut paths, &mut partial, "a", sub);
+        // "a/" itself, a/deep/, ten files in each.
+        assert_eq!(paths.iter().filter(|p| p.starts_with("a/")).count(), 22);
+        assert!(!partial.contains("a") && partial.contains("a/deep") && partial.contains("b"));
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let tree = build_tree(&refs);
+        assert_eq!(tree.iter().find(|n| n.name == "a").unwrap().children.len(), 11);
+    }
+
+    #[test]
+    fn remote_listing_script_uses_git_and_skips_dependencies() {
+        let (files, partial) = (|| {
+            let dir = std::env::temp_dir().join(format!("gx-listing-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            for path in ["keep/a.txt", "data/big.bin", ".venv/lib/x.py", "sub/empty/.keep"] {
+                // uv and `python -m venv` mark the venv ignored like this.
+                std::fs::create_dir_all(dir.join(".venv")).unwrap();
+                std::fs::write(dir.join(".venv/.gitignore"), "*\n").unwrap();
+                std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+                std::fs::write(dir.join(path), "").unwrap();
+            }
+            std::fs::remove_file(dir.join("sub/empty/.keep")).unwrap();
+            std::fs::create_dir_all(dir.join("fresh")).unwrap();
+            std::fs::write(dir.join(".gitignore"), "data/\n").unwrap();
+            let ok = std::process::Command::new("git").arg("init").arg("-q").arg(&dir).status().is_ok_and(|s| s.success());
+            let script = remote_listing_script();
+            let out = std::process::Command::new("sh").arg("-c").arg(&script).current_dir(&dir).output().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            if !ok {
+                return (vec!["git missing".to_string()], HashSet::new());
+            }
+            let listing = parse_remote_listing(&out.stdout, 100);
+            (listing.paths, listing.partial)
+        })();
+        if files == ["git missing"] {
+            return;
+        }
+        assert!(partial.is_empty());
+        assert!(files.contains(&"keep/a.txt".to_string()), "{files:?}");
+        // A folder just made is listed; one holding only ignored files isn't.
+        assert!(files.contains(&"fresh/".to_string()), "{files:?}");
+        assert!(!files.iter().any(|f| f.starts_with("data") || f.starts_with(".venv")), "{files:?}");
+    }
 
     #[test]
     fn editor_settings_preserve_defaults_and_round_trip() {
@@ -4402,6 +4768,35 @@ mod tests {
         assert_eq!(src.path, "site/src");
         assert_eq!(src.children.len(), 1);
         assert_eq!(src.children[0].name, "main.ts");
+    }
+
+    #[test]
+    fn local_tree_detects_external_changes_in_nested_directories_without_git() {
+        let root = std::env::temp_dir().join(format!("gx-tree-{:x}", rand::random::<u64>()));
+        let nested = root.join("folder/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let (files, dirs) = scan_local_tree(&root, None).unwrap();
+        assert!(files.contains(&"folder/nested/".to_string()));
+        assert!(scan_local_tree(&root, Some(&dirs)).is_none());
+
+        // Leave room for the filesystem's directory timestamp granularity.
+        let advance_clock = || std::thread::sleep(Duration::from_millis(30));
+        advance_clock();
+        std::fs::write(nested.join("new.txt"), "external").unwrap();
+        let (files, dirs) = scan_local_tree(&root, Some(&dirs)).unwrap();
+        assert!(files.contains(&"folder/nested/new.txt".to_string()));
+
+        advance_clock();
+        std::fs::rename(nested.join("new.txt"), nested.join("renamed.txt")).unwrap();
+        let (files, dirs) = scan_local_tree(&root, Some(&dirs)).unwrap();
+        assert!(!files.contains(&"folder/nested/new.txt".to_string()));
+        assert!(files.contains(&"folder/nested/renamed.txt".to_string()));
+
+        advance_clock();
+        std::fs::remove_file(nested.join("renamed.txt")).unwrap();
+        let (files, _) = scan_local_tree(&root, Some(&dirs)).unwrap();
+        assert!(!files.contains(&"folder/nested/renamed.txt".to_string()));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

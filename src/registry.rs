@@ -63,7 +63,7 @@ pub struct Package {
     pub env: HashMap<String, String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Binary {
     pub archive: String,
     /// The program inside the archive, like "./dist-package/cursor-agent".
@@ -173,6 +173,32 @@ fn cache_path() -> Option<PathBuf> {
 /// The copy saved the last time the registry was fetched.
 pub fn cached() -> Vec<Entry> {
     cache_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| parse(&t).ok()).unwrap_or_default()
+}
+
+/// One entry of the saved copy, re-read only when the file changes.
+pub fn cached_entry(id: &str, version: &str) -> Option<Entry> {
+    static CACHE: std::sync::Mutex<Option<(Option<std::time::SystemTime>, Vec<Entry>)>> = std::sync::Mutex::new(None);
+    let mtime = cache_path().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok());
+    let mut cache = CACHE.lock().unwrap();
+    if cache.as_ref().is_none_or(|(t, _)| *t != mtime) {
+        *cache = Some((mtime, cached()));
+    }
+    cache.as_ref()?.1.iter().find(|e| e.id == id && e.version == version).cloned()
+}
+
+/// The program inside a download, relative to its folder, when it's safe.
+pub fn binary_program(b: &Binary) -> Option<String> {
+    let cmd = b.cmd.trim_start_matches("./").to_string();
+    (!cmd.is_empty() && !cmd.starts_with('/') && !cmd.split(['/', '\\']).any(|p| p == "..")).then_some(cmd)
+}
+
+/// The file name a download is saved under.
+pub fn archive_name(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.path_segments().and_then(|mut s| s.next_back().map(str::to_string)))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "download".into())
 }
 
 /// Fetch the registry (or `GX_ACP_REGISTRY`, a URL or file, for testing)
@@ -339,11 +365,7 @@ fn install_binary(entry: &Entry, dir: &Path) -> Result<Receipt, String> {
     if !b.archive.starts_with("https://") {
         return Err("The download isn't over https".into());
     }
-    let name = url::Url::parse(&b.archive)
-        .ok()
-        .and_then(|u| u.path_segments().and_then(|mut s| s.next_back().map(str::to_string)))
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "download".into());
+    let name = archive_name(&b.archive);
     let archive = dir.join(format!(".download-{name}"));
     let digest = download(&b.archive, &archive)?;
     if let Some(want) = &b.sha256 {
@@ -354,10 +376,7 @@ fn install_binary(entry: &Entry, dir: &Path) -> Result<Receipt, String> {
     extract(&archive, &name, dir)?;
     let _ = std::fs::remove_file(&archive);
 
-    let cmd = b.cmd.trim_start_matches("./").to_string();
-    if cmd.split(['/', '\\']).any(|p| p == "..") {
-        return Err("The agent's program path isn't inside its download".into());
-    }
+    let cmd = binary_program(b).ok_or("The agent's program path isn't inside its download")?;
     let program = dir.join(&cmd);
     if !program.is_file() {
         return Err(format!("The download doesn't contain {}", b.cmd));

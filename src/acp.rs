@@ -6,7 +6,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Stdio},
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
     thread,
     time::SystemTime,
 };
@@ -15,6 +15,9 @@ use serde_json::{json, Value};
 
 /// How many of the agent's last stderr lines to keep for error messages.
 const STDERR_LINES: usize = 40;
+
+/// How a remote install announces itself on stderr (see [`RemoteInstall`]).
+const INSTALLING: &str = "gx is installing ";
 
 pub enum Incoming {
     /// A JSON-RPC message from the agent (response, notification or request).
@@ -30,6 +33,8 @@ pub struct Acp {
     next_id: u64,
     inbox: Arc<Mutex<VecDeque<Incoming>>>,
     stderr: Arc<Mutex<VecDeque<String>>>,
+    /// The agent is being installed on the remote host before its first start.
+    installing: Arc<AtomicBool>,
 }
 
 impl Acp {
@@ -69,9 +74,14 @@ impl Acp {
         // Keep the tail of stderr: that's where adapters explain why they
         // failed to start (not logged in, Node missing, bad flag…).
         let tail = stderr.clone();
+        let installing = Arc::new(AtomicBool::new(false));
+        let install_flag = installing.clone();
         thread::spawn(move || {
             for line in BufReader::new(stderr_pipe).lines() {
                 let Ok(line) = line else { break };
+                if line.starts_with(INSTALLING) && !install_flag.swap(true, Ordering::Relaxed) {
+                    crate::wake::poke();
+                }
                 let mut t = tail.lock().unwrap();
                 if t.len() == STDERR_LINES {
                     t.pop_front();
@@ -102,11 +112,16 @@ impl Acp {
             sink.lock().unwrap().push_back(Incoming::Closed(why));
             crate::wake::poke();
         });
-        Ok(Self { child, process_tree, stdin, next_id: 1, inbox, stderr })
+        Ok(Self { child, process_tree, stdin, next_id: 1, inbox, stderr, installing })
     }
 
     pub fn drain(&self) -> Vec<Incoming> {
         self.inbox.lock().unwrap().drain(..).collect()
+    }
+
+    /// gx is installing the agent on the remote host, so this start is slow.
+    pub fn installing(&self) -> bool {
+        self.installing.load(Ordering::Relaxed)
     }
 
     /// The agent's last few stderr lines, if it wrote any.
@@ -237,6 +252,101 @@ pub struct Agent {
     /// adapter at it, so it uses your login and version rather than the copy
     /// npx downloads.
     cli: Option<(String, String)>,
+    /// How gx installs the agent on a remote host that doesn't have it.
+    remote_install: Option<RemoteInstall>,
+    /// `launches` name programs on this computer only (a registry install),
+    /// so a remote host runs `remote_install` instead.
+    local_launches: bool,
+}
+
+/// An agent gx sets up on a remote host itself, in your home folder there,
+/// so it needs no root.
+#[derive(Clone, Debug, PartialEq)]
+enum RemoteInstall {
+    /// An npm package installed with `npm install --prefix ~/<dir>`.
+    Npm { dir: String, package: String, bin: String, args: Vec<String> },
+    /// Registry downloads, by platform ("linux-x86_64"…), unpacked into `~/<dir>`.
+    Binary { dir: String, builds: Vec<(String, crate::registry::Binary)> },
+}
+
+impl RemoteInstall {
+    /// For a built-in whose adapter is on npm.
+    fn npm(package: &str, bin: &str, args: &[&str]) -> Option<Self> {
+        Some(RemoteInstall::Npm {
+            dir: ".gx/npm".into(),
+            package: package.into(),
+            bin: bin.into(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+        })
+    }
+
+    /// A shell snippet that installs the agent if it isn't yet, then runs
+    /// it with `extra` arguments. It writes only to stderr until the agent
+    /// starts, since stdout is the agent's connection to gx. It expects
+    /// `gx_fail` (see [`Agent::remote_command`]).
+    fn script(&self, label: &str, extra: &[String]) -> String {
+        use crate::platform::quote_posix as q;
+        let fail = |text: String| format!("gx_fail {}", q(&text));
+        let join = |args: &mut dyn Iterator<Item = &String>| args.map(|a| q(a)).collect::<Vec<_>>().join(" ");
+        match self {
+            RemoteInstall::Npm { dir, package, bin, args } => {
+                let manual = format!("npm install -g --prefix \"$HOME/.local\" {package}");
+                let no_npm = fail(format!(
+                    "{label} needs {package} on the remote host, and Node.js (npm) isn't installed there. \
+                     Install Node.js, or install the package yourself: {manual}"
+                ));
+                let failed = fail(format!(
+                    "gx couldn't install {package} on the remote host (npm's error is above). Install it yourself with: {manual}"
+                ));
+                let installing = q(&format!("{INSTALLING}{package} on this host…"));
+                let args = join(&mut args.iter().chain(extra));
+                format!(
+                    r#"d="$HOME"/{dir}; b="$d"/node_modules/.bin/{bin}; if [ ! -x "$b" ]; then command -v npm >/dev/null 2>&1 || {no_npm}; printf '%s\n' {installing} >&2; mkdir -p "$d" && npm install --no-audit --no-fund --loglevel=error --prefix "$d" {pkg} </dev/null >&2 || {failed}; [ -x "$b" ] || {failed}; fi; exec "$b" {args}"#,
+                    dir = q(dir),
+                    bin = q(bin),
+                    pkg = q(package),
+                )
+            }
+            RemoteInstall::Binary { dir, builds } => {
+                let mut cases = String::new();
+                for (platform, b) in builds {
+                    let Some(cmd) = crate::registry::binary_program(b).filter(|_| b.archive.starts_with("https://")) else { continue };
+                    let name = crate::registry::archive_name(&b.archive);
+                    let lower = name.to_lowercase();
+                    let kind = if lower.ends_with(".zip") {
+                        "zip"
+                    } else if [".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar"].iter().any(|s| lower.ends_with(s)) {
+                        "tar"
+                    } else {
+                        "file"
+                    };
+                    let env: String = b.env.iter()
+                        .filter(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                        .map(|(k, v)| format!("; {k}={}; export {k}", q(v)))
+                        .collect();
+                    cases.push_str(&format!(
+                        "{platform}) url={url}; sum={sum}; cmd={cmd}; name={name}; kind={kind}; set -- {args}{env};; ",
+                        platform = q(platform),
+                        url = q(&b.archive),
+                        sum = q(&b.sha256.as_deref().unwrap_or_default().to_lowercase()),
+                        cmd = q(&cmd),
+                        name = q(&name),
+                        args = join(&mut b.args.iter().chain(extra)),
+                    ));
+                }
+                let no_build = format!("{} \"($os-$arch).\"", q(&format!("The ACP registry has no {label} build for this remote host")));
+                let no_download = fail(format!("gx couldn't download {label} on the remote host. It needs curl or wget, and internet access."));
+                let mismatch = fail(format!("The {label} download on the remote host didn't match its published checksum, so it wasn't installed."));
+                let unpack = fail(format!("gx couldn't unpack {label} on the remote host. It needs tar, or unzip (or python3) for a .zip."));
+                let missing = fail(format!("The {label} download doesn't contain its program."));
+                let installing = q(&format!("{INSTALLING}{label} on this host…"));
+                format!(
+                    r#"os=$(uname -s | tr '[:upper:]' '[:lower:]'); arch=$(uname -m); case "$arch" in amd64) arch=x86_64;; arm64) arch=aarch64;; esac; case "$os-$arch" in {cases}*) gx_fail {no_build};; esac; d="$HOME"/{dir}; if [ ! -x "$d/$cmd" ]; then printf '%s\n' {installing} >&2; t="$d.partial.$$"; rm -rf "$t"; mkdir -p "$t" || exit 127; f="$t/.download-$name"; if command -v curl >/dev/null 2>&1; then curl -fsSL -o "$f" "$url"; elif command -v wget >/dev/null 2>&1; then wget -q -O "$f" "$url"; else false; fi || {{ rm -rf "$t"; {no_download}; }}; if [ -n "$sum" ]; then got=$( (sha256sum "$f" 2>/dev/null || shasum -a 256 "$f") | cut -d' ' -f1); [ "$got" = "$sum" ] || {{ rm -rf "$t"; {mismatch}; }}; fi; case "$kind" in zip) unzip -q "$f" -d "$t" >&2 || python3 -m zipfile -e "$f" "$t" >&2;; tar) tar -xf "$f" -C "$t" >&2;; *) mv "$f" "$t/$name";; esac || {{ rm -rf "$t"; {unpack}; }}; rm -f "$f"; chmod +x "$t/$cmd" 2>/dev/null; [ -f "$t/$cmd" ] || {{ rm -rf "$t"; {missing}; }}; rm -rf "$d"; mkdir -p "$(dirname "$d")" && mv "$t" "$d" || exit 127; fi; exec "$d/$cmd" "$@""#,
+                    dir = q(dir),
+                )
+            }
+        }
+    }
 }
 
 impl Agent {
@@ -254,6 +364,8 @@ impl Agent {
                 notices: vec!["skill discovery warning".into(), "[context]".into()],
                 startup_noise: vec![],
                 cli: None,
+                remote_install: None,
+                local_launches: false,
             },
             Agent {
                 id: "opencode".into(),
@@ -265,6 +377,8 @@ impl Agent {
                 notices: vec![],
                 startup_noise: vec![],
                 cli: None,
+                remote_install: None,
+                local_launches: false,
             },
             Agent {
                 id: "claude".into(),
@@ -279,6 +393,8 @@ impl Agent {
                 notices: vec![],
                 startup_noise: vec![],
                 cli: Some(("CLAUDE_CODE_EXECUTABLE".into(), "claude".into())),
+                remote_install: RemoteInstall::npm("@agentclientprotocol/claude-agent-acp", "claude-agent-acp", &[]),
+                local_launches: false,
             },
             Agent {
                 id: "codex".into(),
@@ -294,6 +410,8 @@ impl Agent {
                 // e.g. "Warning: loading hooks from both … hooks.json and … config.toml".
                 startup_noise: vec!["Warning: ".into()],
                 cli: Some(("CODEX_PATH".into(), "codex".into())),
+                remote_install: RemoteInstall::npm("@agentclientprotocol/codex-acp", "codex-acp", &[]),
+                local_launches: false,
             },
             Agent {
                 id: "gemini".into(),
@@ -309,6 +427,8 @@ impl Agent {
                 notices: vec![],
                 startup_noise: vec![],
                 cli: None,
+                remote_install: RemoteInstall::npm("@google/gemini-cli", "gemini", &["--acp"]),
+                local_launches: false,
             },
         ]
     }
@@ -333,18 +453,46 @@ impl Agent {
     fn from_registry() -> Vec<Agent> {
         crate::registry::installed()
             .into_iter()
-            .map(|(r, dir)| Agent {
-                launches: vec![Launch { bin: r.program(&dir).to_string_lossy().into_owned(), args: r.args.clone() }],
-                id: r.id,
-                label: r.name,
-                bin_env: None,
-                env: r.env,
-                install_hint: "Install it again from Browse agents…".into(),
-                notices: vec![],
-                startup_noise: vec![],
-                cli: None,
+            .map(|(r, dir)| {
+                // A bare program (uvx) is looked up on whichever computer runs it.
+                let bare = !r.cmd.contains(['/', '\\']);
+                let remote_install = if bare { None } else { Self::registry_remote(&r) };
+                Agent {
+                    launches: vec![Launch {
+                        bin: if bare { r.cmd.clone() } else { r.program(&dir).to_string_lossy().into_owned() },
+                        args: r.args.clone(),
+                    }],
+                    install_hint: if bare {
+                        format!("Install {} on the computer that runs it.", r.cmd)
+                    } else {
+                        "Install it again from Browse agents…".into()
+                    },
+                    id: r.id,
+                    label: r.name,
+                    bin_env: None,
+                    env: r.env,
+                    notices: vec![],
+                    startup_noise: vec![],
+                    cli: None,
+                    remote_install,
+                    local_launches: !bare,
+                }
             })
             .collect()
+    }
+
+    /// How a remote host gets its own copy of a registry agent: the
+    /// download for its platform, or the same npm package.
+    fn registry_remote(r: &crate::registry::Receipt) -> Option<RemoteInstall> {
+        let entry = crate::registry::cached_entry(&r.id, &r.version)?;
+        let dir = format!(".gx/agents/{}/{}", r.id, r.version);
+        if let Some(bin) = r.cmd.strip_prefix("node_modules/.bin/") {
+            let p = entry.distribution.npx?;
+            return Some(RemoteInstall::Npm { dir, package: p.package, bin: bin.into(), args: r.args.clone() });
+        }
+        let mut builds: Vec<_> = entry.distribution.binary.into_iter().collect();
+        builds.sort_by(|a, b| a.0.cmp(&b.0));
+        (!builds.is_empty()).then_some(RemoteInstall::Binary { dir, builds })
     }
 
     pub fn default_agent() -> Agent {
@@ -414,10 +562,18 @@ impl Agent {
     pub fn remote_command(&self, extra: &[String]) -> String {
         use crate::platform::quote_posix;
         let mut script = String::from(
-            "PATH=\"$PATH:$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.npm-global/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin\"; export PATH; ",
+            "PATH=\"$PATH:$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.npm-global/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin\"; export PATH; \
+             gx_fail() { printf '%s\\n' \"$1\" >&2; exit 127; }; ",
         );
-        for launch in &self.launches {
-            // Remote dependencies and credentials are managed on the selected host.
+        // Point the adapter at the host's own CLI (its login and version), as on this computer.
+        if let Some((var, bin)) = &self.cli {
+            let bin = quote_posix(bin);
+            script.push_str(&format!(
+                "if [ -z \"${{{var}:-}}\" ] && command -v {bin} >/dev/null 2>&1; then {var}=$(command -v {bin}); export {var}; fi; "
+            ));
+        }
+        for launch in self.launches.iter().filter(|_| !self.local_launches) {
+            // npx would download the adapter again on every start; `remote_install` keeps a copy.
             if launch.bin == "npx" && launch.args.first().is_some_and(|arg| arg == "-y") {
                 continue;
             }
@@ -432,8 +588,27 @@ impl Agent {
             let args = args.iter().chain(extra).map(|arg| quote_posix(arg)).collect::<Vec<_>>().join(" ");
             script.push_str(&format!("if command -v {bin} >/dev/null 2>&1; then exec {bin} {args}; fi; "));
         }
-        let error = quote_posix(&format!("Install {} and its ACP adapter (if required) on the remote host, then retry.", self.label()));
-        script.push_str(&format!("printf '%s\\n' {error} >&2; exit 127"));
+        match &self.remote_install {
+            Some(install) => script.push_str(&install.script(self.label(), extra)),
+            None => {
+                let program = self.launches.iter()
+                    .find(|l| !self.local_launches && l.bin != "npx")
+                    .map(|l| l.bin.rsplit('/').next().unwrap_or(&l.bin).to_string());
+                let hint = self.install_hint.trim_end_matches('.');
+                let action = if hint.starts_with("gx couldn't find") { "Install it there".into() } else { format!("{hint} (on the remote host)") };
+                let error = quote_posix(&match program {
+                    Some(program) => format!(
+                        "{} isn't installed on the remote host (gx looked for `{program}` on its PATH). {action}, then retry.",
+                        self.label(),
+                    ),
+                    None => format!(
+                        "gx can't set up {} on the remote host: open Browse agents… once so gx has its registry entry, then retry.",
+                        self.label(),
+                    ),
+                });
+                script.push_str(&format!("gx_fail {error}"));
+            }
+        }
         format!("sh -c {}", quote_posix(&script))
     }
 
@@ -548,6 +723,8 @@ pub fn parse_agents(text: &str) -> Result<Vec<Agent>, String> {
             notices: vec![],
             startup_noise: vec![],
             cli: None,
+            remote_install: None,
+            local_launches: false,
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -575,6 +752,101 @@ mod tests {
             .env_remove("GX_TEST_LOCAL").output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), path.canonicalize().unwrap().to_string_lossy());
+    }
+
+    /// Runs a remote install snippet with `sh`, a temporary home folder,
+    /// and fake programs (`npm`, `curl`) first on PATH.
+    #[cfg(unix)]
+    fn run_install(install: &RemoteInstall, fakes: &[(&str, &str)], tag: &str) -> (std::process::Output, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("gx-remote-install-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let bin = home.join("fake-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, body) in fakes {
+            std::fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let script = format!("gx_fail() {{ printf '%s\\n' \"$1\" >&2; exit 127; }}; {}", install.script("Test Agent", &["--extra".into()]));
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let out = std::process::Command::new("sh").args(["-c", &script]).env("HOME", &home).env("PATH", path).output().unwrap();
+        (out, home)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_npm_install_goes_in_home_and_names_the_package_when_it_cant() {
+        let install = RemoteInstall::npm("@scope/test-acp", "test-acp", &["--acp"]).unwrap();
+        // npm --prefix DIR pkg: make DIR/node_modules/.bin/test-acp, which prints its arguments.
+        let npm = r#"while [ $# -gt 0 ]; do [ "$1" = --prefix ] && d=$2; shift; done
+mkdir -p "$d/node_modules/.bin"; printf '#!/bin/sh\necho ran "$@"\n' > "$d/node_modules/.bin/test-acp"; chmod +x "$d/node_modules/.bin/test-acp""#;
+        let (out, home) = run_install(&install, &[("npm", npm)], "npm");
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ran --acp --extra");
+
+        let (out, home) = run_install(&install, &[], "no-npm");
+        let _ = std::fs::remove_dir_all(&home);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(127));
+        assert!(err.contains("@scope/test-acp") && err.contains("npm install -g --prefix \"$HOME/.local\""), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_binary_install_downloads_this_hosts_build_and_checks_it() {
+        let src = std::env::temp_dir().join(format!("gx-remote-bin-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&src);
+        std::fs::create_dir_all(src.join("pkg")).unwrap();
+        std::fs::write(src.join("pkg/agent"), "#!/bin/sh\necho agent \"$@\"\n").unwrap();
+        let tarball = src.join("agent.tar.gz");
+        assert!(std::process::Command::new("tar").arg("-czf").arg(&tarball).arg("-C").arg(&src).arg("pkg").status().unwrap().success());
+        let sum = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(std::fs::read(&tarball).unwrap()).iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let uname = |flag| String::from_utf8(std::process::Command::new("uname").arg(flag).output().unwrap().stdout).unwrap().trim().to_lowercase();
+        let arch = match uname("-m").as_str() { "arm64" => "aarch64".to_string(), "amd64" => "x86_64".to_string(), a => a.to_string() };
+        let platform = format!("{}-{arch}", uname("-s"));
+        let build = |sha: &str| crate::registry::Binary {
+            archive: "https://example.invalid/agent.tar.gz".into(),
+            cmd: "./pkg/agent".into(),
+            args: vec!["acp".into()],
+            env: Default::default(),
+            sha256: Some(sha.into()),
+        };
+        // curl -fsSL -o FILE URL: copy the local tarball.
+        let curl = format!("cp {} \"$3\"", tarball.display());
+        let good = RemoteInstall::Binary { dir: ".gx/agents/t/1".into(), builds: vec![(platform.clone(), build(&sum.to_uppercase()))] };
+        let (out, home) = run_install(&good, &[("curl", &curl)], "bin");
+        let installed = home.join(".gx/agents/t/1/pkg/agent").is_file();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "agent acp --extra");
+        assert!(installed);
+
+        let bad = RemoteInstall::Binary { dir: ".gx/agents/t/1".into(), builds: vec![(platform, build(&"0".repeat(64)))] };
+        let (out, home) = run_install(&bad, &[("curl", &curl)], "bad");
+        let leftover = home.join(".gx/agents/t/1").exists();
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(out.status.code(), Some(127));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("checksum"));
+        assert!(!leftover);
+
+        let other = RemoteInstall::Binary { dir: ".gx/agents/t/1".into(), builds: vec![("plan9-mips".into(), build(&sum))] };
+        let (out, home) = run_install(&other, &[], "none");
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&src);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no Test Agent build for this remote host"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn remote_error_names_what_is_missing() {
+        let agents = parse_agents(r#"{"x": {"label": "X Agent", "command": "x-acp", "installHint": "Get it from x.dev"}}"#).unwrap();
+        let command = agents[0].remote_command(&[]);
+        assert!(command.contains("x-acp") && command.contains("Get it from x.dev"), "{command}");
+        let claude = Agent::builtins().into_iter().find(|a| a.id == "claude").unwrap();
+        assert!(claude.remote_command(&[]).contains("@agentclientprotocol/claude-agent-acp"));
     }
 
     #[test]

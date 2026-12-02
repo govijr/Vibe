@@ -621,10 +621,21 @@ pub fn list_files(root: &Path) -> Vec<String> {
 }
 
 pub(crate) fn list_project_entries(root: &Path, show_hidden: bool) -> Vec<String> {
-    const SKIP: &[&str] = &["node_modules", "target", "dist", "build", "out", "vendor", "__pycache__", "venv", "Pods", "DerivedData"];
+    scan_project_entries(root, show_hidden, |_| {})
+}
+
+/// The most entries a workspace listing (the Files tree) holds.
+pub(crate) const LIST_LIMIT: usize = 20_000;
+
+/// Folders the file listings skip: dependencies and build output.
+pub(crate) const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "out", "vendor", "__pycache__", "venv", ".venv", "Pods", "DerivedData"];
+
+pub(crate) fn scan_project_entries(root: &Path, show_hidden: bool, mut visit_dir: impl FnMut(&Path)) -> Vec<String> {
+    const SKIP: &[&str] = SKIP_DIRS;
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        visit_dir(&dir);
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         let mut entries: Vec<_> = entries.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
@@ -643,7 +654,7 @@ pub(crate) fn list_project_entries(root: &Path, show_hidden: bool) -> Vec<String
             } else if ft.is_file() {
                 out.push(path);
             }
-            if out.len() >= 20_000 {
+            if out.len() >= LIST_LIMIT {
                 return out;
             }
         }

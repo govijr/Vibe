@@ -1,12 +1,15 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod acp;
+mod blank_workspace;
 mod browser;
 mod browser_mcp;
 mod desktop;
 mod code_keys;
 mod code_search;
 mod compose;
+mod cookies;
+mod cookie_import;
 mod editor;
 mod extensions;
 mod ext_panel;
@@ -67,7 +70,7 @@ use theme::{px, rgb, rgba, Appearance};
 actions!(
     gx,
     [
-        Submit, Newline, Escape, NewConversation, OpenFolder,
+        Submit, Newline, Escape, NewConversation, OpenFolder, NewBlankWorkspace,
         Backspace, BackspaceWord, BackspaceLine, Delete, DeleteWord, DeleteLine,
         Left, Right, SelectLeft, SelectRight, WordLeft, WordRight, SelectWordLeft, SelectWordRight,
         LineStart, LineEnd, SelectLineStart, SelectLineEnd, DocStart, DocEnd, SelectDocStart, SelectDocEnd,
@@ -384,6 +387,7 @@ struct Gx {
     /// The Extensions panel, shown in the settings overlay's place.
     exts: extensions::Panel,
     ext_panels: ext_panel::Panels,
+    cookie_import: cookie_import::Dialog,
     agent_reg: registry::Panel,
     editor_settings: workbench::EditorSettings,
     code_search: panels::CodeSearch,
@@ -563,6 +567,7 @@ impl Gx {
             settings: false,
             exts: Default::default(),
             ext_panels: Default::default(),
+            cookie_import: Default::default(),
             agent_reg: Default::default(),
             editor_settings: *cx.global::<workbench::EditorSettings>(),
             code_search: panels::CodeSearch::default(),
@@ -854,6 +859,7 @@ impl Gx {
     /// Switch this view to another folder, starting over there.
     fn open_workspace(&mut self, path: PathBuf) {
         self.workspace = path.canonicalize().unwrap_or(path);
+        self.place = shell::workspace_label(&self.workspace, self.remote_host.as_ref());
         self.reset_workbench();
         save_workspace(&self.workspace);
         self.turns.clear();
@@ -882,9 +888,12 @@ impl Gx {
             .as_ref()
             .filter(|_| self.mcp_http && (self.builtin_browser_on() || self.desktop_on()))
             .map(browser_mcp::Server::to_acp);
+        let workspace = blank_workspace::acp_server(&self.workspace);
         builtin
             .into_iter()
-            .chain(self.mcp_servers.clone().iter()
+            .chain(workspace.clone())
+            .chain(self.mcp_servers.iter()
+            .filter(|s| workspace.as_ref().is_none_or(|builtin| builtin["name"].as_str() != Some(s.name.as_str())))
             .filter(|s| self.mcp_state.is_on(s, &self.workspace))
             .filter(|s| match &s.spec {
                 mcp::Spec::Stdio { .. } => true,
@@ -1422,12 +1431,10 @@ impl Gx {
             cx.notify();
         }
         // Frame rate only while something is actually moving.
-        if revealing || self.browser.busy() || self.terminal_hot() {
+        if revealing || self.terminal_hot() {
             next = Duration::from_millis(16);
-        } else if self.browser.open && visible {
-            // The page's cursor and tab events are sampled, not pushed.
-            next = next.min(Duration::from_millis(50));
         }
+        next = next.min(self.browser.next_poll());
         next.max(Duration::from_millis(8))
     }
 
@@ -2035,6 +2042,8 @@ impl Gx {
     fn ed(&mut self) -> &mut Editor {
         if self.palette.is_some() {
             &mut self.query
+        } else if self.cookie_import_shown() {
+            &mut self.cookie_import.filter
         } else if self.settings && self.picker.editing_hex {
             &mut self.picker.hex
         } else if self.browser.editing_address {
@@ -2052,7 +2061,7 @@ impl Gx {
 
     /// Whether typing goes to a one-line field in a side panel rather than the prompt.
     fn side_input(&self) -> bool {
-        self.browser.editing_address || self.bench.editing_message || self.bench.editing_code || self.bench.field_ref().is_some() || (self.settings && self.picker.editing_hex)
+        self.browser.editing_address || self.bench.editing_message || self.bench.editing_code || self.bench.field_ref().is_some() || (self.settings && self.picker.editing_hex) || self.cookie_import_shown()
     }
 
     /// Show `/command` or `@file` suggestions for the token under the cursor.
@@ -2717,6 +2726,10 @@ impl Gx {
                 cx.notify();
                 return;
             }
+            // Its filter has nothing to submit, and the prompt behind it mustn't be sent.
+            if this.cookie_import_shown() {
+                return;
+            }
             if this.settings && this.picker.editing_hex {
                 this.apply_hex();
                 cx.notify();
@@ -2866,7 +2879,7 @@ impl Gx {
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &Escape, _, cx| {
-            if this.settings && this.picker.editing_hex {
+            if this.settings && this.picker.editing_hex && !this.cookie_import_shown() {
                 this.picker.editing_hex = false;
             } else if std::mem::take(&mut this.shortcuts) {
                 this.recording = None;
@@ -2904,6 +2917,9 @@ impl Gx {
         .on_action(cx.listener(|this, _: &OpenFolder, _, cx| {
             this.choose_folder(cx);
             cx.notify();
+        }))
+        .on_action(cx.listener(|_, _: &NewBlankWorkspace, _, cx| {
+            cx.emit(shell::ShellEvent::NewBlankWorkspace);
         }))
         .on_action(cx.listener(|this, _: &Copy, _, cx| {
             if this.bench.editing_code && this.bench.field_ref().is_none() && this.palette.is_none() {
@@ -3798,9 +3814,18 @@ impl Gx {
         row(fade_in(el, format!("ask-in-{t}-{i}")), None)
     }
 
+    /// "Starting Claude Code…", or why it's taking longer.
+    pub(crate) fn starting_label(&self) -> String {
+        if self.acp.as_ref().is_some_and(Acp::installing) {
+            format!("Taking longer on the first start: installing {} on the remote host…", self.agent.label())
+        } else {
+            format!("Starting {}…", self.agent.label())
+        }
+    }
+
     fn render_input(&self, cx: &mut Context<Self>) -> AnyElement {
         let placeholder = match (&self.status, self.quote.is_some(), self.turns.is_empty()) {
-            (Status::Starting, _, _) => format!("Starting {}…", self.agent.label()),
+            (Status::Starting, _, _) => self.starting_label(),
             (Status::Failed(_) | Status::NeedsAuth(_) | Status::NeedsFolder, _, _) => String::new(),
             (_, true, _) => "Ask about the quoted text".into(),
             (_, _, true) => format!("What should {} do?", self.agent.label()),
@@ -3848,8 +3873,11 @@ impl Gx {
 
     fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
         let needs_folder = matches!(self.status, Status::NeedsFolder);
+        let blank = self.remote_host.is_none() && blank_workspace::is_managed(&self.workspace);
         let folder = if needs_folder {
-            "Choose a folder to work in".to_string()
+            "Open folder…".to_string()
+        } else if blank {
+            "Blank workspace".to_string()
         } else {
             self.workspace.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()
         };
@@ -3864,7 +3892,13 @@ impl Gx {
             .child(folder)
             .child(div().text_color(rgb(FAINT)).child(keymap::hint("OpenFolder")))
             .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx)));
-        let picker = div().flex().items_center().gap_3().child(picker).children((!needs_folder).then(|| self.render_branch_picker(cx)).flatten());
+        let picker = div().flex().items_center().gap_3().child(picker)
+            .when(needs_folder, |picker| picker.child(
+                div().id("no-folder").text_size(px(12.5)).text_color(rgb(INK))
+                    .cursor_pointer().hover(|s| s.text_color(rgb(ACCENT))).child("No folder")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::NewBlankWorkspace))),
+            ))
+            .children((!needs_folder).then(|| self.render_branch_picker(cx)).flatten());
         let mut col = div().flex().flex_col().gap_3().child(row(picker, None));
         if !needs_folder {
             col = col.child(row(self.render_input(cx), None));
@@ -4577,6 +4611,7 @@ impl Gx {
                 shell::ShellEvent::CloseInbox => cx.emit(shell::ShellEvent::CloseInbox),
                 shell::ShellEvent::CycleWorkspace { back } => cx.emit(shell::ShellEvent::CycleWorkspace { back: *back }),
                 shell::ShellEvent::OpenCards => cx.emit(shell::ShellEvent::OpenCards),
+                shell::ShellEvent::NewBlankWorkspace => cx.emit(shell::ShellEvent::NewBlankWorkspace),
                 shell::ShellEvent::OpenRemoteFolder(host, path) => cx.emit(shell::ShellEvent::OpenRemoteFolder(host.clone(), path.clone())),
                 shell::ShellEvent::NewWorktreeChat => cx.emit(shell::ShellEvent::NewWorktreeChat),
                 _ => {}
@@ -4692,6 +4727,8 @@ impl EntityInputHandler for Gx {
         }
         if self.palette.is_some() {
             self.query.ime_marked()
+        } else if self.cookie_import_shown() {
+            self.cookie_import.filter.ime_marked()
         } else if self.browser.editing_address {
             self.browser.address.ime_marked()
         } else if self.bench.editing_message {
@@ -5669,8 +5706,19 @@ fn save_workspace(path: &std::path::Path) {
 }
 
 fn main() {
+    let arg = std::env::args_os().nth(1);
+    if arg.as_deref().is_some_and(|arg| arg == blank_workspace::SERVE_FLAG) {
+        let result = std::env::args_os().nth(2)
+            .ok_or_else(|| std::io::Error::other("Missing workspace directory"))
+            .and_then(|root| blank_workspace::serve(std::path::Path::new(&root)));
+        if let Err(e) = result {
+            eprintln!("gx-workspace: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // The background process that keeps terminal shells running (see pty_host).
-    if std::env::args().nth(1).as_deref() == Some("--pty-host") {
+    if arg.as_deref().is_some_and(|arg| arg == "--pty-host") {
         pty_host::serve();
         return;
     }
@@ -5691,7 +5739,7 @@ fn main() {
         .nth(1)
         .map(PathBuf::from)
         .or(if launched_from_desktop { saved } else { std::env::current_dir().ok() })
-        .unwrap_or_else(|| platform::home_dir().unwrap_or_else(|| PathBuf::from(std::path::MAIN_SEPARATOR_STR)));
+        .unwrap_or_default(); // No saved or requested folder: offer Open folder and No folder.
     let workspace = workspace.canonicalize().unwrap_or(workspace);
     if launched_from_desktop {
         #[cfg(target_os = "macos")]

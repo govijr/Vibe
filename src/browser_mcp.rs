@@ -411,7 +411,7 @@ pub fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "gx_search_tools",
-            "description": "Find gx tools for a task. Returns up to three matching tool schemas. Available capabilities include browser navigation, reading, finding controls, clicking, typing, keys, JavaScript, screenshots, the page's console and its network requests, terminal commands and output, the project's Run button, and (when the user turns on computer use) seeing and operating other Mac apps with desktop_* tools.",
+            "description": "Find gx tools for a task. Returns up to three matching tool schemas. Available capabilities include browser navigation, reading, finding controls, clicking, typing, keys, waiting for something to appear, JavaScript, screenshots, the page's console and its network requests, terminal commands and output, the project's Run button, and (when the user turns on computer use) seeing and operating other Mac apps with desktop_* tools.",
             "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Task or tool name, e.g. browser click, read terminal output, configure run"}}, "required": ["query"]}
         }),
         json!({
@@ -463,7 +463,7 @@ fn catalog() -> Vec<Value> {
     vec![
         json!({
             "name": "browser_open",
-            "description": "Open a URL in the gx browser panel and wait for it to load. Accepts full URLs, bare domains (example.com) and localhost addresses.",
+            "description": "Open a URL in the gx browser panel and wait until it can be used (images may still be loading; the answer says so). Accepts full URLs, bare domains (example.com) and localhost addresses.",
             "inputSchema": obj(json!({"url": {"type": "string", "description": "Address to open"}}), &["url"]),
         }),
         json!({
@@ -484,7 +484,7 @@ fn catalog() -> Vec<Value> {
         }),
         json!({
             "name": "browser_click",
-            "description": "Click an element by the ref number browser_find gave it, with a real mouse click, then wait for any page load it starts. Fails if the element is disabled or covered by something else (say a popup); close that first.",
+            "description": "Click an element by the ref number browser_find gave it, with a real mouse click, then wait briefly for its effect, or for the page it opens. Fails if the element is disabled or covered by something else (say a popup); close that first.",
             "inputSchema": obj(
                 json!({
                     "ref": {"type": "integer"},
@@ -516,6 +516,20 @@ fn catalog() -> Vec<Value> {
             "name": "browser_navigate",
             "description": "Go back, go forward or reload the current page.",
             "inputSchema": obj(json!({"action": {"type": "string", "enum": ["back", "forward", "reload"]}}), &["action"]),
+        }),
+        json!({
+            "name": "browser_wait",
+            "description": "Wait until text, an element or an address shows up in the browser, or goes away. Clicks, typing and key presses already wait briefly for their effect, so use this for slower results: a save, a search, a redirect. Returns as soon as it happens, so prefer it to reading the page again and again. Give at least one of text, selector and url; with several, all must match.",
+            "inputSchema": obj(
+                json!({
+                    "text": {"type": "string", "description": "Visible text, in any case"},
+                    "selector": {"type": "string", "description": "CSS selector of a visible element"},
+                    "url": {"type": "string", "description": "Part of the page's address, e.g. /dashboard"},
+                    "gone": {"type": "boolean", "description": "Wait until none of them is there instead, e.g. for \"Loading…\" to disappear"},
+                    "timeout_secs": {"type": "integer", "description": "How long to wait, 1-45 (default 10)"}
+                }),
+                &[],
+            ),
         }),
         json!({
             "name": "run_configure",

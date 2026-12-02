@@ -7,13 +7,16 @@
 //! gx is left alone.
 //!
 //! Also here: the editing commands gx's shortcuts send the page, snapshots
-//! for browser_screenshot, the page's light or dark look, and the sheets
-//! that show a page's alert(), confirm() and prompt().
+//! for browser_screenshot, the page's light or dark look, the sheets that
+//! show a page's alert(), confirm() and prompt(), reports of failed loads,
+//! closed windows and what the page's own frame posts, and what links a
+//! window a page opens to that page.
 
-use objc2::{msg_send, rc::Retained, runtime::AnyObject, sel};
+use objc2::{msg_send, rc::Retained, runtime::AnyObject, sel, MainThreadOnly};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView};
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSProcessInfo, NSString};
-use objc2_web_kit::WKWebView;
+use objc2_web_kit::{WKScriptMessageHandler, WKUserContentController, WKWebView, WKWebViewConfiguration};
+use wry::raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
 
 /// A key the agent can press: AppKit's key code and the characters it types.
 struct Key {
@@ -289,10 +292,44 @@ pub fn set_dark(view: &WKWebView, dark: bool) {
     }
 }
 
+/// A picture WebKit took. It never changes, so any thread may read it.
+pub struct Picture(objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>);
+
+// SAFETY: a CGImage is immutable, and its reference count is atomic.
+unsafe impl Send for Picture {}
+
+impl Picture {
+    /// The picture as RGB pixels, `width` across at most, with its size.
+    /// Takes a while, so keep it off the main thread.
+    pub fn rgb(&self, width: usize) -> Option<(u32, u32, Vec<u8>)> {
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        use objc2_core_graphics::*;
+        let (w0, h0) = (CGImage::width(Some(&self.0)), CGImage::height(Some(&self.0)));
+        if w0 == 0 || h0 == 0 {
+            return None;
+        }
+        let w = w0.min(width.max(1));
+        let h = ((h0 as f64 * w as f64 / w0 as f64).round() as usize).max(1);
+        let mut pixels = vec![0u8; w * h * 4];
+        unsafe {
+            let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB))?;
+            let cx = CGBitmapContextCreate(pixels.as_mut_ptr().cast(), w, h, 8, w * 4, Some(&space), CGImageAlphaInfo::NoneSkipLast.0)?;
+            let all = CGRect::new(CGPoint::new(0., 0.), CGSize::new(w as f64, h as f64));
+            // Under pages that leave their background clear.
+            CGContext::set_rgb_fill_color(Some(&cx), 1., 1., 1., 1.);
+            CGContext::fill_rect(Some(&cx), all);
+            CGContext::set_interpolation_quality(Some(&cx), CGInterpolationQuality::High);
+            CGContext::draw_image(Some(&cx), all, Some(&self.0));
+        }
+        let rgb = pixels.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+        Some((w as u32, h as u32, rgb))
+    }
+}
+
 /// A picture of part of the page: `rect` is in CSS pixels from the
-/// viewport's top left, `width` the picture's width in points. `done` gets
-/// PNG bytes, on the main thread.
-pub fn snapshot(view: &WKWebView, rect: (f64, f64, f64, f64), width: f64, done: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
+/// viewport's top left, `width` the picture's width in points. `done` is
+/// called on the main thread.
+pub fn snapshot(view: &WKWebView, rect: (f64, f64, f64, f64), width: f64, done: impl FnOnce(Result<Picture, String>) + 'static) {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_web_kit::WKSnapshotConfiguration;
     let Some(mtm) = objc2::MainThreadMarker::new() else {
@@ -312,32 +349,15 @@ pub fn snapshot(view: &WKWebView, rect: (f64, f64, f64, f64), width: f64, done: 
     let done = std::cell::Cell::new(Some(done));
     let handler = block2::RcBlock::new(move |image: *mut objc2_app_kit::NSImage, error: *mut objc2_foundation::NSError| {
         let Some(done) = done.take() else { return };
-        if image.is_null() {
+        let Some(image) = (unsafe { image.as_ref() }) else {
             let why = if error.is_null() { "WebKit gave no picture".to_string() } else { unsafe { (*error).localizedDescription().to_string() } };
             done(Err(why));
             return;
-        }
-        done(unsafe { png_of(image.cast()) }.ok_or_else(|| "couldn't encode the picture".to_string()));
+        };
+        let picture = unsafe { image.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None) };
+        done(picture.map(|p| Picture(p.into())).ok_or_else(|| "couldn't read the picture".to_string()));
     });
     unsafe { view.takeSnapshotWithConfiguration_completionHandler(Some(&config), &handler) };
-}
-
-/// An NSImage as PNG bytes.
-unsafe fn png_of(image: *mut AnyObject) -> Option<Vec<u8>> {
-    unsafe {
-        let tiff: *mut AnyObject = msg_send![image, TIFFRepresentation];
-        if tiff.is_null() {
-            return None;
-        }
-        let rep: *mut AnyObject = msg_send![objc2::class!(NSBitmapImageRep), imageRepWithData: tiff];
-        if rep.is_null() {
-            return None;
-        }
-        let props = objc2_foundation::NSDictionary::<objc2_foundation::NSString, AnyObject>::new();
-        // NSBitmapImageFileTypePNG
-        let png: *mut objc2_foundation::NSData = msg_send![rep, representationUsingType: 4usize, properties: &*props];
-        (!png.is_null()).then(|| (*png).to_vec())
-    }
 }
 
 // ---------- the page's alert(), confirm() and prompt() ----------
@@ -375,6 +395,11 @@ pub fn enable_dialogs(view: &WKWebView) {
                 c"webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:",
                 std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, objc2::runtime::Sel, *mut AnyObject, *mut NSString, *mut NSString, *mut AnyObject, *mut block2::Block<dyn Fn(*mut NSString)>), objc2::runtime::Imp>(prompt_panel),
                 c"v@:@@@@@?",
+            );
+            add(
+                c"webViewDidClose:",
+                std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, objc2::runtime::Sel, *mut AnyObject), objc2::runtime::Imp>(window_closed),
+                c"v@:@",
             );
         });
         let none: *const AnyObject = std::ptr::null();
@@ -457,6 +482,215 @@ unsafe extern "C-unwind" fn prompt_panel(_: *mut AnyObject, _: objc2::runtime::S
     }
 }
 
+// ---------- loads that fail, and what pages report ----------
+
+/// What WebKit says about loads that wry doesn't pass on.
+pub enum Load {
+    /// A load began. Nothing of it shows yet, and may not for seconds.
+    Started,
+    Failed(LoadFailure),
+    /// Not a load: the page closed its window.
+    Closed,
+}
+
+/// A page load that failed, as WebKit reported it.
+pub struct LoadFailure {
+    /// The address that failed; empty if WebKit didn't say.
+    pub url: String,
+    pub message: String,
+    /// It failed before anything replaced the page that was showing.
+    pub before_page: bool,
+    /// Not an error: stopped, replaced by another load, or now a download.
+    pub cancelled: bool,
+}
+
+type OnLoad = std::rc::Rc<dyn Fn(Load)>;
+
+thread_local! {
+    /// Who hears about each web view's loads, by the view's address.
+    static ON_LOAD: std::cell::RefCell<std::collections::HashMap<usize, OnLoad>> = Default::default();
+}
+
+/// Stops the reports when dropped.
+pub struct LoadReports(usize);
+
+impl Drop for LoadReports {
+    fn drop(&mut self) {
+        let _ = ON_LOAD.try_with(|m| m.borrow_mut().remove(&self.0));
+    }
+}
+
+/// Report `view`'s loads starting and failing. wry only reports them showing
+/// and finishing, so this teaches its navigation delegate the rest, as `enable_dialogs` does for
+/// the UI delegate. Views nobody asked about (extension panels) are ignored.
+pub fn report_loads(view: &WKWebView, report: impl Fn(Load) + 'static) -> LoadReports {
+    static ADDED: std::sync::Once = std::sync::Once::new();
+    let key = view as *const WKWebView as usize;
+    ON_LOAD.with(|m| m.borrow_mut().insert(key, std::rc::Rc::new(report)));
+    unsafe {
+        let delegate: *mut AnyObject = msg_send![view, navigationDelegate];
+        if !delegate.is_null() {
+            ADDED.call_once(|| {
+                type Failed = unsafe extern "C-unwind" fn(*mut AnyObject, objc2::runtime::Sel, *mut AnyObject, *mut AnyObject, *mut objc2_foundation::NSError);
+                let cls: *const objc2::runtime::AnyClass = msg_send![delegate, class];
+                for (name, imp) in [
+                    (c"webView:didFailProvisionalNavigation:withError:", failed_before_page as Failed),
+                    (c"webView:didFailNavigation:withError:", failed_after_page as Failed),
+                ] {
+                    objc2::ffi::class_addMethod(
+                        cls as *mut _,
+                        objc2::runtime::Sel::register(name),
+                        std::mem::transmute::<Failed, objc2::runtime::Imp>(imp),
+                        c"v@:@@@".as_ptr(),
+                    );
+                }
+                type Began = unsafe extern "C-unwind" fn(*mut AnyObject, objc2::runtime::Sel, *mut AnyObject, *mut AnyObject);
+                objc2::ffi::class_addMethod(
+                    cls as *mut _,
+                    objc2::runtime::Sel::register(c"webView:didStartProvisionalNavigation:"),
+                    std::mem::transmute::<Began, objc2::runtime::Imp>(load_began),
+                    c"v@:@@".as_ptr(),
+                );
+            });
+            let none: *const AnyObject = std::ptr::null();
+            let _: () = msg_send![view, setNavigationDelegate: none];
+            let _: () = msg_send![view, setNavigationDelegate: delegate];
+        }
+    }
+    LoadReports(key)
+}
+
+unsafe extern "C-unwind" fn load_began(_: *mut AnyObject, _: objc2::runtime::Sel, view: *mut AnyObject, _: *mut AnyObject) {
+    let report = ON_LOAD.with(|m| m.borrow().get(&(view as usize)).cloned());
+    if let Some(report) = report {
+        report(Load::Started);
+    }
+}
+
+/// Only reported: the view can't go away while WebKit is calling about it.
+unsafe extern "C-unwind" fn window_closed(_: *mut AnyObject, _: objc2::runtime::Sel, view: *mut AnyObject) {
+    let report = ON_LOAD.with(|m| m.borrow().get(&(view as usize)).cloned());
+    if let Some(report) = report {
+        report(Load::Closed);
+    }
+}
+
+unsafe extern "C-unwind" fn failed_before_page(_: *mut AnyObject, _: objc2::runtime::Sel, view: *mut AnyObject, _: *mut AnyObject, error: *mut objc2_foundation::NSError) {
+    unsafe { load_failed(view, error, true) }
+}
+
+unsafe extern "C-unwind" fn failed_after_page(_: *mut AnyObject, _: objc2::runtime::Sel, view: *mut AnyObject, _: *mut AnyObject, error: *mut objc2_foundation::NSError) {
+    unsafe { load_failed(view, error, false) }
+}
+
+unsafe fn load_failed(view: *mut AnyObject, error: *mut objc2_foundation::NSError, before_page: bool) {
+    // Cloned out first, so the report can't find the map borrowed.
+    let Some(report) = ON_LOAD.with(|m| m.borrow().get(&(view as usize)).cloned()) else { return };
+    let Some(error) = (unsafe { error.as_ref() }) else { return };
+    // WebKit gives the address as a URL, a string, or both.
+    let info = error.userInfo();
+    let value = |key: &str| info.objectForKey(&NSString::from_str(key));
+    let url = value("NSErrorFailingURLStringKey")
+        .and_then(|v| v.downcast_ref::<NSString>().map(|s| s.to_string()))
+        .or_else(|| value("NSErrorFailingURLKey")?.downcast_ref::<objc2_foundation::NSURL>()?.absoluteString().map(|s| s.to_string()))
+        .unwrap_or_default();
+    report(Load::Failed(LoadFailure {
+        url,
+        message: error.localizedDescription().to_string(),
+        before_page,
+        cancelled: is_cancel(&error.domain().to_string(), error.code() as i64),
+    }));
+}
+
+/// NSURLErrorCancelled, or WebKit's "frame load interrupted" (a download).
+fn is_cancel(domain: &str, code: i64) -> bool {
+    matches!((domain, code), ("NSURLErrorDomain", -999) | ("WebKitErrorDomain", 102))
+}
+
+/// Whether WebKit itself is loading something, a load that hasn't shown
+/// anything yet included.
+pub fn is_loading(view: &WKWebView) -> bool {
+    unsafe { view.isLoading() }
+}
+
+/// The most text one page message may carry.
+pub const MAX_MESSAGE: usize = 1024 * 1024;
+
+pub struct MessagesIvars {
+    hear: Box<dyn Fn(String)>,
+}
+
+objc2::define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and this has no Drop.
+    #[unsafe(super(objc2_foundation::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = MessagesIvars]
+    struct Messages;
+
+    unsafe impl NSObjectProtocol for Messages {}
+
+    unsafe impl WKScriptMessageHandler for Messages {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn received(&self, _: &objc2_web_kit::WKUserContentController, message: &objc2_web_kit::WKScriptMessage) {
+            use objc2::DefinedClass;
+            // Frames share the handler (an ad's, say) but don't speak for the page.
+            if !unsafe { message.frameInfo().isMainFrame() } {
+                return;
+            }
+            let body = unsafe { message.body() };
+            if let Some(text) = body.downcast_ref::<NSString>().filter(|t| t.length() <= MAX_MESSAGE) {
+                (self.ivars().hear)(text.to_string());
+            }
+        }
+    }
+);
+
+/// Hear what the page's top frame posts to `messageHandlers.gx`. wry's own
+/// channel doesn't say which frame a message came from.
+pub fn listen(view: &WKWebView, hear: impl Fn(String) + 'static) {
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    let this = Messages::alloc(mtm).set_ivars(MessagesIvars { hear: Box::new(hear) });
+    let handler: Retained<Messages> = unsafe { msg_send![super(this), init] };
+    unsafe {
+        view.configuration()
+            .userContentController()
+            .addScriptMessageHandler_name(objc2::runtime::ProtocolObject::from_ref(&*handler), &NSString::from_str("gx"));
+    }
+}
+
+/// Let pages open windows only as you (or the agent) click or type, as
+/// Safari does. Each is a live page, and any could open more.
+pub fn block_unasked_windows(view: &WKWebView) {
+    unsafe { view.configuration().preferences().setJavaScriptCanOpenWindowsAutomatically(false) };
+}
+
+/// Give a window a page opened its own scripts and messages. WebKit hands it
+/// its opener's, and then one tab's reports would land in the other.
+pub fn own_messages(config: &WKWebViewConfiguration) {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        unsafe { config.setUserContentController(&WKUserContentController::new(mtm)) };
+    }
+}
+
+/// The view a web view sits in, for wry to put another one beside it.
+pub struct ParentView(Retained<NSView>);
+
+impl ParentView {
+    pub fn of(view: &WKWebView) -> Option<Self> {
+        // wry needs the window too.
+        view.window()?;
+        unsafe { view.superview() }.map(ParentView)
+    }
+}
+
+impl HasWindowHandle for ParentView {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let view = std::ptr::NonNull::from(&*self.0).cast();
+        // SAFETY: the view lives as long as `self` does.
+        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::AppKit(AppKitWindowHandle::new(view))) })
+    }
+}
+
 /// The web view behind wry's handle.
 pub fn view_of(w: &wry::WebView) -> Retained<WKWebView> {
     use wry::WebViewExtMacOS;
@@ -468,6 +702,15 @@ pub fn view_of(w: &wry::WebView) -> Retained<WKWebView> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_loads_are_not_failures() {
+        assert!(is_cancel("NSURLErrorDomain", -999));
+        assert!(is_cancel("WebKitErrorDomain", 102));
+        // Nothing is listening at that address.
+        assert!(!is_cancel("NSURLErrorDomain", -1004));
+        assert!(!is_cancel("WebKitErrorDomain", -999));
+    }
 
     #[test]
     fn keys() {

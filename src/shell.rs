@@ -52,6 +52,7 @@ pub enum ShellEvent {
     /// The workspace cards, with the current one picked (the button).
     OpenCards,
     OpenProject(PathBuf),
+    NewBlankWorkspace,
     SelectMachine(crate::remote::Host),
     OpenRemoteFolder(crate::remote::Host, PathBuf),
     /// Split this pane, opening a new conversation in the same folder.
@@ -429,7 +430,7 @@ impl Shell {
             gx.update(cx, |gx, cx| gx.restore_view(saved, window, cx));
         }
         let subs = vec![
-            cx.subscribe_in(&gx, window, move |this, gx, ev: &ShellEvent, window, cx| {
+            cx.subscribe_in(&gx, window, move |this, _, ev: &ShellEvent, window, cx| {
                 match ev {
                     ShellEvent::ToggleSwitcher => {
                         this.set_focus(id, window, cx);
@@ -438,25 +439,8 @@ impl Shell {
                     ShellEvent::ToggleInbox => this.toggle_inbox(window, cx),
                     ShellEvent::CloseInbox if this.inbox.is_some() => this.close_inbox(window, cx),
                     ShellEvent::CloseInbox => {}
-                    ShellEvent::OpenProject(path) => {
-                        // A pane still asking for a folder just takes it.
-                        let empty = matches!(gx.read(cx).status, Status::NeedsFolder);
-                        if empty {
-                            let path = path.canonicalize().unwrap_or(path.clone());
-                            gx.update(cx, |gx, cx| {
-                                gx.open_workspace(path.clone());
-                                gx.place = place_label(&path);
-                                cx.notify();
-                            });
-                            if let Some(v) = this.views.iter_mut().find(|v| v.id == id) {
-                                v.path = path.clone();
-                            }
-                            this.remember_project(&path);
-                        } else {
-                            this.set_focus(id, window, cx);
-                            this.activate_path(path.clone(), window, cx);
-                        }
-                    }
+                    ShellEvent::OpenProject(path) => this.open_local_project(id, path.clone(), window, cx),
+                    ShellEvent::NewBlankWorkspace => this.new_blank_workspace(id, window, cx),
                     ShellEvent::SelectMachine(host) => {
                         this.set_focus(id, window, cx);
                         this.switcher = true;
@@ -537,6 +521,46 @@ impl Shell {
                 gx.browser.hide();
                 gx.browser.release_focus();
             });
+        }
+    }
+
+    fn open_local_project(&mut self, from: u64, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // Reuse the initial chooser, but don't replace any open conversation.
+        let empty = self.view(from).is_some_and(|v| v.machine.is_none() && matches!(v.gx.read(cx).status, Status::NeedsFolder));
+        if empty && path.is_dir() && path != Path::new("/") {
+            let path = path.canonicalize().unwrap_or(path);
+            if let Some(view) = self.views.iter_mut().find(|v| v.id == from) {
+                view.gx.update(cx, |gx, cx| {
+                    gx.open_workspace(path.clone());
+                    cx.notify();
+                });
+                view.path = path.clone();
+            }
+            self.remember_project(&path);
+            self.show(from, window, cx);
+        } else {
+            self.set_focus(from, window, cx);
+            self.activate_path(path, window, cx);
+        }
+    }
+
+    fn new_blank_workspace(&mut self, from: u64, window: &mut Window, cx: &mut Context<Self>) {
+        match crate::blank_workspace::create() {
+            Ok(path) => {
+                self.error = None;
+                self.open_local_project(from, path, window, cx);
+            }
+            Err(e) => {
+                let message = format!("Couldn't start a blank workspace: {e}");
+                self.error = Some(message.clone());
+                if let Some(view) = self.view(from) {
+                    view.gx.update(cx, |gx, cx| {
+                        gx.show_flash(message);
+                        cx.notify();
+                    });
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -1324,7 +1348,7 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(path) = paths.into_iter().next() {
-                    this.update_in(cx, |this, window, cx| this.activate_path(path, window, cx)).ok();
+                    this.update_in(cx, |this, window, cx| this.open_local_project(this.focused, path, window, cx)).ok();
                 }
             }
         })
@@ -2143,6 +2167,10 @@ impl Shell {
                     .text_color(rgb(status.as_ref().map(|s| s.1).unwrap_or(FAINT)))
                     .child(status.map(|s| s.0).unwrap_or_default()),
             )
+            .when(open_machine.is_none(), |footer| footer.child(
+                small_button("new-blank-workspace".into(), "No folder", BODY).flex_none()
+                    .on_click(cx.listener(|this, _, window, cx| this.new_blank_workspace(this.focused, window, cx))),
+            ))
             .child(small_button("open-project".into(), open_label, BODY).flex_none().on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(machine) = open_machine.clone() {
                     this.choose_remote_folder(machine, window, cx);
@@ -2873,7 +2901,7 @@ fn card_preview(g: &Gx) -> AnyElement {
             .text_color(rgb(FAINT))
             .child(match g.status {
                 Status::Starting if g.restore_session.is_some() || g.restoring => "Reopening…".to_string(),
-                Status::Starting => format!("Starting {}…", g.agent.label()),
+                Status::Starting => g.starting_label(),
                 _ => g.agent.label().to_string(),
             })
             .into_any_element();
@@ -2945,6 +2973,9 @@ fn folder_name(p: &Path) -> String {
 pub fn place_label(path: &Path) -> String {
     if !path.is_dir() || path == Path::new("/") {
         return String::new();
+    }
+    if crate::blank_workspace::is_managed(path) {
+        return "Blank workspace".into();
     }
     let project = project_of(path);
     if project == path {

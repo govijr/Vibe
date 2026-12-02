@@ -66,6 +66,7 @@ pub struct RemotePicker {
 enum Act {
     New,
     Open,
+    BlankWorkspace,
     Export,
     History,
     Settings,
@@ -80,6 +81,7 @@ enum Act {
     EditMcp,
     Browser,
     BrowserSignIn,
+    ImportCookies,
     Shortcuts,
     SearchWorkspace,
     OpenFile,
@@ -456,9 +458,13 @@ impl Gx {
         };
         cmd("New conversation", &crate::keymap::hint("NewConversation"), Act::New);
         cmd("Open folder…", &crate::keymap::hint("OpenFolder"), Act::Open);
+        cmd("No folder", "Start a blank workspace", Act::BlankWorkspace);
         cmd("Conversation history", &crate::keymap::hint("ToggleHistory"), Act::History);
         cmd(if self.browser.open { "Close browser" } else { "Open browser" }, &crate::keymap::hint("ToggleBrowser"), Act::Browser);
         cmd("Browser: sign in", "", Act::BrowserSignIn);
+        if cfg!(target_os = "macos") {
+            cmd("Browser: import cookies…", "", Act::ImportCookies);
+        }
         cmd("Keyboard shortcuts…", "", Act::Shortcuts);
         cmd("Changes", &crate::keymap::hint("ToggleChanges"), Act::Changes);
         cmd("Files", &crate::keymap::hint("ToggleFiles"), Act::Files);
@@ -653,6 +659,7 @@ impl Gx {
                 }
             }
             Act::Open => self.choose_folder(cx),
+            Act::BlankWorkspace => cx.emit(crate::shell::ShellEvent::NewBlankWorkspace),
             Act::Export => self.export(cx),
             Act::History => self.toggle_sidebar(),
             Act::Settings => self.open_settings(),
@@ -682,6 +689,10 @@ impl Gx {
                 self.open_browser(None);
                 self.set_agent_browser_paused(true);
                 self.browser.show_sign_in();
+            }
+            Act::ImportCookies => {
+                self.open_browser(None);
+                self.open_cookie_import();
             }
             Act::Shortcuts => self.open_shortcuts(),
             Act::SearchWorkspace => self.open_code_search(window, cx),
@@ -966,6 +977,9 @@ impl Gx {
     // ---------- settings ----------
 
     pub fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.cookie_import.open {
+            return self.render_cookie_import(cx);
+        }
         if self.exts.open {
             return self.render_extensions(cx);
         }
@@ -1143,6 +1157,7 @@ impl Gx {
         self.reload_mcp();
         self.settings = true;
         self.exts.open = false;
+        self.cookie_import.open = false;
         self.ext_panels.focused = false;
         self.ext_panels.refresh_installed();
         self.agent_reg.open = false;
@@ -1683,6 +1698,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("New Conversation", NewConversation),
                 MenuItem::action("New Window", NewWindow),
                 MenuItem::action("Open Folder…", OpenFolder),
+                MenuItem::action("New Workspace (No Folder)", NewBlankWorkspace),
                 MenuItem::separator(),
                 MenuItem::action("Export Conversation…", ExportConversation),
                 MenuItem::separator(),
