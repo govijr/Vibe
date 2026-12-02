@@ -160,7 +160,7 @@ impl Gx {
         }).detach();
     }
 
-    pub(super) fn refresh_file_tree(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_file_tree(&mut self, cx: &mut Context<Self>) {
         self.invalidate_file_tree();
         self.bench.last_poll = None;
         self.load_tree(cx);

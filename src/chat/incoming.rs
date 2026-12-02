@@ -19,6 +19,8 @@ impl Gx {
         self.tick_terminal(cx);
         self.tick_run();
         let mut changed = self.tick_auth();
+        let (checkpoints_changed, checkpoint_due) = self.tick_checkpoints(cx);
+        changed |= checkpoints_changed;
         let incoming = self.acp.as_ref().map(|a| a.drain()).unwrap_or_default();
         for msg in incoming {
             changed = true;
@@ -148,6 +150,9 @@ impl Gx {
             } else {
                 next = next.min(left);
             }
+        }
+        if let Some(due) = checkpoint_due {
+            next = next.min(due);
         }
         if let Some(due) = self.code_search.due {
             next = next.min(due.saturating_duration_since(now));
@@ -319,6 +324,7 @@ impl Gx {
                     None => {
                         self.read_config(result);
                         self.restore_choice();
+                        self.load_checkpoints();
                     }
                 }
             }
@@ -348,6 +354,7 @@ impl Gx {
                         };
                     }
                 }
+                self.checkpoint_turn_end();
                 self.save_transcript();
             }
             Pending::Delete => {

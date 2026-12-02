@@ -71,6 +71,9 @@ impl Gx {
     pub(crate) fn send(&mut self, text: String, prompt: String, attachments: Vec<Attachment>) {
         let Some(session) = self.session_id.clone() else { return };
         let mut blocks = Vec::new();
+        if let Some(note) = self.take_checkpoint_note() {
+            blocks.push(json!({"type": "text", "text": note}));
+        }
         if !prompt.is_empty() {
             blocks.push(json!({"type": "text", "text": prompt}));
         }
@@ -88,7 +91,7 @@ impl Gx {
         self.selection.clear();
         self.follow = true;
         self.remember_choice();
-        self.request("session/prompt", json!({"sessionId": session, "prompt": blocks}), Pending::Prompt);
+        self.send_prompt(json!({"sessionId": session, "prompt": blocks}));
     }
 
     /// Pick up where a stopped reply left off.
@@ -105,6 +108,9 @@ impl Gx {
     pub(crate) fn cancel(&mut self) {
         if let Some(server) = &self.browser_mcp { server.cancel_browser_calls(); }
         self.browser.cancel_calls("The agent turn was stopped");
+        if self.drop_held_prompt() {
+            return;
+        }
         if let (Some(acp), Some(session)) = (self.acp.as_mut(), self.session_id.clone()) {
             if self.turns.last().is_some_and(|t| t.running) {
                 acp.notify("session/cancel", json!({"sessionId": session}));

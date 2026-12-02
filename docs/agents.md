@@ -52,6 +52,21 @@ If an agent needs you to log in, gx shows the login methods it offers instead of
 
 If an agent fails to start, gx shows the last lines it printed to stderr.
 
+## Checkpoints: each turn's changes, and Undo
+
+gx copies your project's files just before each prompt goes to the agent, and again when the agent's turn ends. Under every turn that changed something you'll see:
+
+- **N files +a −r**: opens that turn's diff in the main pane, one file at a time.
+- **Undo**: click once, then again to confirm. The files go back to how they were before that turn. Later turns' changes go too, and so do any edits you made since. Undo first saves the files as they are, so **Redo** brings them back. Redo is offered until you send your next prompt.
+
+After an Undo or Redo, your next prompt starts with a short note telling the agent the files changed under it.
+
+- The copies live in a separate git repository under `~/.gx/checkpoints/`. Your project's own `.git` (branches, staging area, stashes) is never touched, and folders that aren't git repositories work too.
+- Files your `.gitignore` excludes are never copied or undone. Neither are `node_modules`, `target`, `.venv`, `venv`, `__pycache__` and `.next`.
+- A prompt waits up to 3 seconds for its first copy. In a very large folder the first copy can take longer, and then the prompt goes anyway.
+- Checkpoints are off for remote (SSH) folders, and for your home folder or any folder that contains `~/.gx`. Set `GX_CHECKPOINTS=0` to turn them off everywhere.
+- Reopened conversations keep their checkpoints.
+
 ## Adding your own
 
 Any ACP agent can be added in `~/.gx/agents.json`. gx picks up changes right away. There's no need to restart.

@@ -9,6 +9,7 @@ impl Gx {
         let (path, staged_note) = match b.doc.as_ref()? {
             Doc::Diff { change, .. } => (change.path.clone(), Some(change.staged)),
             Doc::File => (b.file.viewing.as_ref()?.path.clone(), None),
+            Doc::TurnDiff(diff) => return Some(self.render_turn_diff(diff, width, cx)),
         };
         let close = icon_button("doc-close", "✕").on_click(cx.listener(|this, _, _, cx| {
             this.close_doc();
@@ -112,6 +113,7 @@ impl Gx {
                 }
                 self.render_file_body(v, width, cx)
             }
+            Doc::TurnDiff(_) => return None,
         };
         if staged_note.is_some() {
             header = header.child(close);

@@ -14,6 +14,7 @@ mod panes;
 mod prompt;
 mod setup;
 mod transcript;
+mod turn_checkpoints;
 mod view;
 pub(crate) mod widgets;
 
@@ -236,4 +237,6 @@ pub(crate) struct Gx {
     /// The working dot's opacity, stepped by `tick`.
     pub(crate) pulse: f32,
     pub(crate) pulse_since: Instant,
+    /// Snapshots around each turn, for its diff and undo.
+    pub(crate) checkpoints: turn_checkpoints::Checkpoints,
 }

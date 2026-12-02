@@ -502,6 +502,63 @@ impl Gx {
                     })),
             );
         }
+        bar = self.render_turn_checkpoint(bar, t, cx);
         row(bar, None)
+    }
+
+    /// What a turn changed ("3 files +12 −4", opening its diff) and its
+    /// Undo, or Redo while undone. Undo and Redo ask for a second click.
+    fn render_turn_checkpoint(&self, mut bar: gpui::Div, t: usize, cx: &mut Context<Self>) -> gpui::Div {
+        let c = &self.turns[t].checkpoint;
+        let Some(files) = c.files.as_ref().filter(|f| !f.is_empty()) else { return bar };
+        let (added, removed) = files.iter().fold((0, 0), |(a, r), f| (a + f.added, r + f.removed));
+        let n = files.len();
+        bar = bar.child(
+            div()
+                .id(ElementId::NamedInteger("turn-files".into(), t as u64))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(0xe6e6e9))
+                .text_size(px(11.5))
+                .text_color(rgb(BODY))
+                .hover(|s| s.text_color(rgb(INK)).border_color(rgb(0xcfcfd4)))
+                .cursor_pointer()
+                .when(c.undone.is_some(), |d| d.opacity(0.55))
+                .child(format!("{n} file{}", if n == 1 { "" } else { "s" }))
+                .child(workbench::diff_counts(added, removed))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_turn_diff(t);
+                    cx.notify();
+                })),
+        );
+        if c.before.is_none() || self.busy() {
+            return bar;
+        }
+        let armed = self.checkpoint_armed(t);
+        let label = match (c.undone.is_some(), armed) {
+            (true, false) => "Redo".to_string(),
+            (true, true) => "Redo changes? Click again".into(),
+            (false, false) => "Undo".into(),
+            (false, true) if self.later_turns_changed(t) => "Undo this and later changes? Click again".into(),
+            (false, true) => "Undo these changes? Click again".into(),
+        };
+        bar.child(
+            div()
+                .id(ElementId::NamedInteger("undo-turn".into(), t as u64))
+                .text_size(px(11.5))
+                .text_color(rgb(if armed { DANGER } else { 0xa5a5aa }))
+                .hover(|s| s.text_color(rgb(if armed { DANGER } else { INK })))
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.undo_or_redo(t);
+                    cx.notify();
+                })),
+        )
     }
 }

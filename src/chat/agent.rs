@@ -82,6 +82,7 @@ impl Gx {
         self.session_id = None;
         self.quote = None;
         self.sessions.clear();
+        self.checkpoints = Default::default();
         self.connect();
     }
 
