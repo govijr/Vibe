@@ -1,3 +1,4 @@
+
 #!/bin/zsh
 # Build gx.app and install it to ~/Applications.
 # usage: packaging/bundle.sh
