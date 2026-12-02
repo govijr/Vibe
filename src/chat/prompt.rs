@@ -194,6 +194,7 @@ impl Gx {
 
     pub(crate) fn set_mode(&mut self, value: String) {
         self.mode_menu = false;
+        self.access_menu = false;
         if self.busy() {
             self.show_flash(self.wait_message());
             return;

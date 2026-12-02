@@ -69,10 +69,10 @@ impl Gx {
 
     /// A `session/update` for the side session. Only its reply text counts.
     pub(crate) fn side_update(&mut self, update: &Value) {
-        if update["sessionUpdate"] == "agent_message_chunk" {
-            if let (Some(task), Some(text)) = (self.side_task.as_mut(), update["content"]["text"].as_str()) {
-                task.text.push_str(text);
-            }
+        if update["sessionUpdate"] == "agent_message_chunk"
+            && let (Some(task), Some(text)) = (self.side_task.as_mut(), update["content"]["text"].as_str())
+        {
+            task.text.push_str(text);
         }
     }
 

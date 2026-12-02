@@ -61,7 +61,8 @@ pub(crate) enum Item {
     Thought { text: String },
     Tool(ToolCall),
     Diff { tool_id: String, path: String, old: String, new: String },
-    Ask { request_id: Value, title: String, options: Vec<AskOption>, chosen: Option<String> },
+    /// `auto`: answered by the conversation's access level, not by you.
+    Ask { request_id: Value, title: String, options: Vec<AskOption>, chosen: Option<String>, auto: bool },
     Notice(String),
     Plan(Vec<PlanEntry>),
 }
@@ -71,6 +72,7 @@ pub(crate) struct PlanEntry {
     pub(crate) status: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct AskOption {
     pub(crate) id: String,
     pub(crate) name: String,

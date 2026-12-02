@@ -26,6 +26,7 @@ impl Gx {
         self.sidebar = !self.sidebar;
         self.model_menu = false;
         self.mode_menu = false;
+        self.access_menu = false;
         self.confirm_delete = None;
         if self.sidebar && matches!(self.status, Status::Ready) && !self.busy() {
             self.refresh_sessions();

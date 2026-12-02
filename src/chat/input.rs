@@ -482,8 +482,9 @@ impl Gx {
     }
 
     pub(crate) fn escape(&mut self) {
-        if self.model_menu || self.sidebar || self.mode_menu || self.run.menu {
+        if self.model_menu || self.sidebar || self.mode_menu || self.access_menu || self.run.menu {
             self.run.menu = false;
+            self.access_menu = false;
             self.model_menu = false;
             self.mode_menu = false;
             self.sidebar = false;

@@ -6,6 +6,7 @@
 //! in `ui`, keyboard actions in `actions`, and small saved settings in
 //! `app_state`.
 
+mod access;
 mod acp;
 mod actions;
 mod app_state;

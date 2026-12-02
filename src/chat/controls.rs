@@ -77,6 +77,7 @@ impl Gx {
         if self.mode_menu {
             let mut panel = menu_panel().id("mode-menu").w(px(300.)).on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.mode_menu = false;
+                this.access_menu = false;
                 cx.notify();
             }));
             for (i, m) in self.modes.iter().enumerate() {
@@ -252,12 +253,17 @@ impl Gx {
         title: &str,
         options: &[AskOption],
         chosen: Option<&str>,
+        auto: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let base = div().flex().flex_wrap().items_center().gap_2().text_size(px(13.5)).text_color(rgb(BODY));
         let el = match chosen {
             Some(choice) => {
-                let name = options.iter().find(|o| o.id == choice).map(|o| o.name.clone()).unwrap_or_default();
+                let name = if auto {
+                    format!("Allowed ({})", self.access.short().to_lowercase())
+                } else {
+                    options.iter().find(|o| o.id == choice).map(|o| o.name.clone()).unwrap_or_default()
+                };
                 base.text_color(rgb(MUTED)).child(format!("{name}  ·  {title}"))
             }
             None => {

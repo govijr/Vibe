@@ -11,6 +11,7 @@ mod keys;
 pub(crate) mod layout;
 pub(crate) mod model;
 mod panes;
+mod permissions;
 mod prompt;
 mod setup;
 mod side_task;
@@ -115,6 +116,9 @@ pub(crate) struct Gx {
     pub(crate) can_list_sessions: bool,
     pub(crate) can_load_sessions: bool,
     pub(crate) mode_menu: bool,
+    /// How much the agent may do without asking (see `crate::access`).
+    pub(crate) access: crate::access::Access,
+    pub(crate) access_menu: bool,
     pub(crate) can_read_images: bool,
     pub(crate) commands: Vec<compose::Command>,
     pub(crate) files: Option<Vec<String>>,

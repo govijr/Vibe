@@ -10,6 +10,7 @@ impl Gx {
         self.settings = false;
         self.model_menu = false;
         self.mode_menu = false;
+        self.access_menu = false;
         self.query = Default::default();
         self.query.set_text(text);
         self.query.select_all();

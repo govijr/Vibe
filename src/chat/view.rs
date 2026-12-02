@@ -131,6 +131,7 @@ impl Render for Gx {
                     .gap_1()
                     .children(self.render_context_meter())
                     .children(self.render_mode_picker(cx))
+                    .child(self.render_access_picker(cx))
                     .child(self.render_model_picker(cx)),
             );
         let main = div().size_full().flex().flex_col().child(main).into_any_element();

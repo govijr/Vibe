@@ -71,6 +71,8 @@ impl Gx {
             can_list_sessions: false,
             can_load_sessions: false,
             mode_menu: false,
+            access: Default::default(),
+            access_menu: false,
             can_read_images: false,
             commands: Vec::new(),
             files: None,

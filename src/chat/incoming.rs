@@ -240,6 +240,7 @@ impl Gx {
                 Some(e) => self.status = Status::Failed(self.with_stderr(e)),
                 None => {
                     self.session_id = result["sessionId"].as_str().map(str::to_string);
+                    self.adopt_access();
                     self.read_config(result);
                     self.restore_choice();
                     // Test hooks: GX_PROMPT sends a prompt at startup,
@@ -742,9 +743,11 @@ impl Gx {
                         kind: o["kind"].as_str().unwrap_or_default().to_string(),
                     })
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            let kind = tool["kind"].as_str().unwrap_or_default();
+            let Some(id) = self.auto_permission(id, &title, kind, &options) else { return };
             self.pending_notice = Some(("Needs your OK".into(), format!("{} wants to {title}", self.agent.label())));
-            self.current_turn().items.push(Item::Ask { request_id: id, title, options, chosen: None });
+            self.current_turn().items.push(Item::Ask { request_id: id, title, options, chosen: None, auto: false });
         } else if let Some(acp) = self.acp.as_mut() {
             acp.respond_error(id, -32601, "gx doesn't support this method");
         }

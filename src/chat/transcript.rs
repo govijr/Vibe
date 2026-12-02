@@ -84,8 +84,8 @@ impl Gx {
                     }
                     col = col.child(row(block, None));
                 }
-                Item::Ask { title, options, chosen, .. } => {
-                    col = col.child(self.render_ask(t, i, title, options, chosen.as_deref(), cx))
+                Item::Ask { title, options, chosen, auto, .. } => {
+                    col = col.child(self.render_ask(t, i, title, options, chosen.as_deref(), *auto, cx))
                 }
                 Item::Notice(_) => {}
                 Item::Plan(entries) => col = col.child(render_plan(entries)),

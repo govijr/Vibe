@@ -276,7 +276,7 @@ impl Gx {
             AskOption { id: "deny".into(), name: "Don't allow".into(), kind: "reject_once".into() },
         ];
         self.pending_notice = Some(("Needs your OK".into(), format!("{} wants to {ask}", self.agent.label())));
-        self.current_turn().items.push(Item::Ask { request_id: json!({"gx_desktop": n}), title: ask, options, chosen: None });
+        self.current_turn().items.push(Item::Ask { request_id: json!({"gx_desktop": n}), title: ask, options, chosen: None, auto: false });
     }
 
     pub(crate) fn builtin_browser_on(&self) -> bool {
@@ -362,6 +362,7 @@ impl Gx {
         self.flash = None;
         self.pending.retain(|_, kind| !matches!(kind, Pending::NewSession | Pending::Load));
         self.session_id = Some(id.clone());
+        self.adopt_access();
         self.wanted = session::Choice::load(&id, self.agent.id());
         if workspace_changed {
             self.workspace = PathBuf::from(&cwd);
