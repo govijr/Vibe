@@ -13,11 +13,6 @@ on:
 permissions:
   contents: read
 
-env:
-  # Public, downloads-only repository for installers and the update feed.
-  # Installed copies read it (RELEASES_REPO in src/updates.rs). No source goes there.
-  RELEASES_REPO: govijr/gx-releases
-
 jobs:
   desktop:
     strategy:
@@ -101,7 +96,7 @@ jobs:
       - name: Build and package
         env:
           # On release tags, fetch the previous release so vpk can build delta updates.
-          GX_PREVIOUS_RELEASES_REPO: ${{ startsWith(github.ref, 'refs/tags/v') && format('https://github.com/{0}', env.RELEASES_REPO) || '' }}
+          GX_PREVIOUS_RELEASES_REPO: ${{ startsWith(github.ref, 'refs/tags/v') && format('https://github.com/{0}', github.repository) || '' }}
           GITHUB_TOKEN: ${{ github.token }}
         run: python packaging/package.py
       - name: Upload native packages
@@ -118,29 +113,14 @@ jobs:
           if-no-files-found: error
 
   release:
-    # Publish a normal (not pre-release) GitHub Release in RELEASES_REPO:
-    # installed copies read only those.
+    # Installed copies read published, non-prerelease GitHub releases.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: desktop
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: write
     steps:
-      - name: Check the releases repository
-        env:
-          # github.token can't write to another repository. This is a fine-grained
-          # token limited to RELEASES_REPO, with Contents: read and write.
-          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
-        run: |
-          if [[ -z "$GH_TOKEN" ]]; then echo "::error::Repository secret RELEASES_TOKEN is not set"; exit 1; fi
-          if [[ "$(gh api "repos/$RELEASES_REPO" --jq .private)" != "false" ]]; then
-            echo "::error::$RELEASES_REPO is missing or private, so users couldn't download gx"
-            exit 1
-          fi
-          # GitHub can't create a release tag in a repository without commits.
-          if ! gh api "repos/$RELEASES_REPO/commits?per_page=1" --silent; then
-            echo "::error::$RELEASES_REPO has no commits yet; push its README first"
-            exit 1
-          fi
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: |
@@ -153,7 +133,8 @@ jobs:
           path: artifacts
       - name: Publish release
         env:
-          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASES_REPO: ${{ github.repository }}
         run: |
           shopt -s nullglob
           tag="$GITHUB_REF_NAME"
@@ -168,3 +149,18 @@ jobs:
           done
           downloads=(artifacts/*/*.dmg artifacts/*/*.deb artifacts/*/*.tar.gz artifacts/*/SHA256SUMS-*.txt)
           gh release upload "$tag" "${downloads[@]}" --clobber -R "$RELEASES_REPO"
+
+      - name: Publish transition release for existing installations
+        if: github.ref == 'refs/tags/v0.2.5'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then echo "::error::RELEASES_TOKEN is required for the one-time migration"; exit 1; fi
+          shopt -s nullglob
+          for feed in artifacts/*/velopack/releases.*.json; do
+            channel="$(basename "$feed" .json)"
+            channel="${channel#releases.}"
+            vpk upload github --repoUrl "https://github.com/govijr/gx-releases" --token "$GH_TOKEN" \
+              --channel "$channel" --outputDir "$(dirname "$feed")" \
+              --tag "$GITHUB_REF_NAME" --releaseName "gx ${GITHUB_REF_NAME#v}" --merge --publish
+          done

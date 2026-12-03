@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import Waitlist from './Waitlist'
 import Invite from './Invite'
 
-// gx is closed source; only its extension catalog is public.
+// The app and extension catalog are open source.
 const EXTENSIONS = 'https://github.com/govijr/gx-extensions'
 
 type Theme = 'light' | 'dark' | null

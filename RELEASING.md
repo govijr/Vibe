@@ -1,14 +1,13 @@
 # Releasing gx
 
-gx is closed source. This repository is private, and everything users download
-comes from [`govijr/gx-releases`](https://github.com/govijr/gx-releases), a public
-repository that holds only a README and releases. **Never push source there.**
+gx is open source under the MIT License. Installers and update feeds are published
+in this repository’s GitHub Releases.
 
 ## Updates
 
 gx updates itself on macOS, Windows and Linux (AppImage) through
 [Velopack](https://velopack.io). Installed builds check the GitHub Releases of
-`govijr/gx-releases` when gx opens and every 6 hours. If a check fails, gx tries
+`govijr/agent-phone-v2` when gx opens and every 6 hours. If a check fails, gx tries
 again 5 minutes later. A newer version shows a notice in the window's bottom right
 corner: **Update** downloads it, then **Restart** installs it. A downloaded update
 is otherwise applied the next time gx starts. Closing the notice hides that version
@@ -32,21 +31,17 @@ and must be reinstalled once. So must copies of 0.2.1, which look for updates in
 private repository and can't find them.
 
 The repository is named in `src/updates.rs`, `.github/workflows/desktop.yml` and
-`site/api/invite.ts`. Installed copies keep using the one they were built with, so
-don't rename it, delete it or make it private.
+`site/api/invite.ts`. Existing installations keep their original update URL. To
+migrate them, the one-time v0.2.5 workflow publishes the same Velopack channels to the old
+release repository after publishing them here. It requires the existing
+`RELEASES_TOKEN` secret. Retain that transition release until users have updated. Then future releases can be published here. Deleting or
+privatizing the old repository before that prevents those copies from updating.
 
 ## One-time setup
 
-1. Create the **public** repository `govijr/gx-releases` and push its README.
-   GitHub can't create releases in a repository without commits.
-2. Create a fine-grained personal access token limited to `govijr/gx-releases`,
-   with **Contents: Read and write**. Note when it expires.
-3. Add it to **this** repository as the secret `RELEASES_TOKEN`. This asks for the
-   token, so it stays out of your shell history:
-
-   ```sh
-   gh secret set RELEASES_TOKEN -R govijr/agent-phone-v2
-   ```
+Make `govijr/agent-phone-v2` public before publishing a release. The workflow uses
+the built-in `GITHUB_TOKEN` with `contents: write` for the release job; no separate
+release repository token is needed. Configure the macOS signing secrets below.
 
 ## Publishing a release
 
@@ -65,10 +60,8 @@ The **Desktop builds** workflow then:
   signs and notarizes the app through `vpk pack`, then signs, notarizes and
   staples the DMG and checks it with Gatekeeper (`spctl`);
 - downloads the previous release per channel so `vpk` can build delta updates;
-- in the `release` job, checks that `RELEASES_TOKEN` is set and that
-  `govijr/gx-releases` is public and has a commit;
 - runs `vpk upload github --merge --publish` for every channel into one
-  **published** release in `govijr/gx-releases`, then attaches the DMGs, `.deb`,
+  **published** release in `govijr/agent-phone-v2`, then attaches the DMGs, `.deb`,
   tarballs and checksums.
 
 Every desktop job must pass for the release job to run.
@@ -114,7 +107,7 @@ The website's `/invite` page works only with a personal signed link.
 before sending an installer. It relies on the installer names in its `FILES` list,
 so update that list if they change.
 
-**This protects the website, not the files.** Anyone who finds `gx-releases` can
+**This protects the website, not the files.** Anyone who visits the app repository can
 still download gx from GitHub. A link also works for anyone it's forwarded to.
 
 Set up once, from `site/`. This saves a new secret to `.env`, which Git ignores,
@@ -208,9 +201,7 @@ the `.deb` and tarball. Packaging fails if a dependency's license isn't in
 
 MPL-2.0 crates must stay unmodified, or the modified source has to be published.
 
-`packaging/EULA.draft.md` is a draft that doesn't ship. Once it's filled in and
-reviewed, save the final text as `packaging/EULA.txt` and every package includes it.
-gx doesn't ask users to accept it.
+Every package also includes the project’s MIT `LICENSE`.
 
 ## Local packaging
 

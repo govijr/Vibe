@@ -22,9 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 APP_ID = "dev.gx.app"
 # Velopack identifies the install by this id (e.g. %LocalAppData%\gx on Windows).
 PACK_ID = "gx"
-# The finished license agreement. Until it exists (EULA.draft.md is only a draft
-# to review), packages ship the third-party notices alone.
-EULA = ROOT / "packaging/EULA.txt"
+
 
 
 def run(*args):
@@ -37,7 +35,7 @@ def copy(source, destination):
 
 
 def legal_files(output):
-    """The notices, and the license agreement once there is one, for every package.
+    """The project license and third-party notices for every package.
 
     The notices are zipped: they're 2.4 MB of very repetitive text, and 0.1 MB zipped.
     """
@@ -50,12 +48,7 @@ def legal_files(output):
             entry.compress_type = zipfile.ZIP_DEFLATED
             entry.external_attr = 0o644 << 16
             file.writestr(entry, path.read_bytes(), compresslevel=9)
-    files = [archive]
-    if EULA.is_file():
-        files.append(EULA)
-    else:
-        print(f"{EULA.relative_to(ROOT)} doesn't exist; packaging without a license agreement")
-    return files
+    return [archive, ROOT / "LICENSE"]
 
 
 def velopack(system, arch, version, pack_dir, main_exe, output, icon=None, extra=()):
