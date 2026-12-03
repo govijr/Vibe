@@ -93,14 +93,25 @@ mod tests {
 
     #[test]
     fn discovers_external_checkouts_and_preserves_detached_heads_and_paths() {
-        let root = std::env::temp_dir().join(format!("gx-external-worktrees-{}", std::process::id()));
+        check_discovery("project with ü spaces", "portable");
+    }
+
+    // Newlines are legal in Unix filenames, but Windows rejects them.
+    #[cfg(unix)]
+    #[test]
+    fn discovers_worktrees_with_newlines_in_the_path() {
+        check_discovery("project with ü\nnewline", "newline");
+    }
+
+    fn check_discovery(name: &str, case: &str) {
+        let root = std::env::temp_dir().join(format!("gx-external-worktrees-{case}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let project = root.join("project");
         std::fs::create_dir_all(&project).unwrap();
         git(&project, &["init", "-q", "-b", "main"]).unwrap();
         git(&project, &["-c", "user.name=Test", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", "init"]).unwrap();
         let codex_root = root.join("codex/worktrees");
-        let codex = codex_root.join("abcd/project with ü\nnewline");
+        let codex = codex_root.join("abcd").join(name);
         let claude = project.join(".claude/worktrees/feature");
         for path in [&codex, &claude] {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -123,7 +134,8 @@ mod tests {
         std::fs::remove_dir_all(&claude).unwrap();
         assert_eq!(discover_at(&[project.clone()], &roots).len(), 1);
         let registry = git(&project, &["worktree", "list", "--porcelain", "-z"]).unwrap();
-        assert!(registry.contains(&claude.to_string_lossy().to_string()), "discovery must not prune stale registrations");
+        assert_eq!(registry.split("\0\0").filter(|record| record.starts_with("worktree ")).count(), 3,
+            "discovery must retain the main checkout and both worktree registrations, including the deleted folder");
         std::fs::remove_dir_all(root).unwrap();
     }
 }
