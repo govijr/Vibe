@@ -516,11 +516,11 @@ impl Gx {
 
     fn render_catalog(&self, cx: &mut Context<Self>) -> AnyElement {
         let note = if self.exts.loading {
-            "Checking the gx catalog…".to_string()
+            "Checking the Vibe catalog…".to_string()
         } else if self.exts.online {
-            "From the gx catalog. Extensions run on your Mac with your permissions, so install ones you trust.".to_string()
+            "From the Vibe catalog. Extensions run on your Mac with your permissions, so install ones you trust.".to_string()
         } else {
-            "Showing the list built into gx; the online catalog couldn't be reached.".to_string()
+            "Showing the list built into Vibe; the online catalog couldn't be reached.".to_string()
         };
         let mut col = div().flex().flex_col().child(
             div().pb_2().text_size(px(11.)).line_height(relative(1.45)).text_color(rgb(FAINT)).child(note),
@@ -665,7 +665,7 @@ impl Gx {
                     .text_size(px(11.))
                     .line_height(relative(1.45))
                     .text_color(rgb(FAINT))
-                    .child("An extension is a small program (an MCP server) that gives every agent in gx new tools."),
+                    .child("An extension is a small program (an MCP server) that gives every agent in Vibe new tools."),
             )
             .child(option(
                 "Build it with the agent",

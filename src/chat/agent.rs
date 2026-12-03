@@ -55,7 +55,7 @@ impl Gx {
                             // gx can run a login command in its terminal panel.
                             "auth": {"terminal": true}
                         },
-                        "clientInfo": {"name": "gx", "version": env!("CARGO_PKG_VERSION")}
+                        "clientInfo": {"name": "Vibe", "version": env!("CARGO_PKG_VERSION")}
                     }),
                     Pending::Init,
                 );

@@ -304,7 +304,7 @@ pub fn remove(id: &str) -> Result<(), String> {
 /// Install an entry, replacing any other version of it. Returns the receipt.
 pub fn install(entry: &Entry) -> Result<Receipt, String> {
     if !valid_part(&entry.id) || !valid_part(&entry.version) {
-        return Err(format!("\"{}\" has an id or version gx can't use", entry.name));
+        return Err(format!("\"{}\" has an id or version Vibe can't use", entry.name));
     }
     let method = entry.method().ok_or_else(|| entry.missing().unwrap_or_default())?;
     let root = agents_dir().ok_or("No home folder")?.join(&entry.id);
@@ -788,7 +788,7 @@ impl Gx {
             }
             let detail = match &missing {
                 Some(m) => div().text_color(rgb(DANGER)).child(m.clone()),
-                None if built_in.is_some() => div().text_color(rgb(FAINT)).child("Comes with gx"),
+                None if built_in.is_some() => div().text_color(rgb(FAINT)).child("Comes with Vibe"),
                 None => div()
                     .font_family(crate::platform::MONO_FONT)
                     .text_size(px(10.5))

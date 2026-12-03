@@ -123,7 +123,7 @@ pub(super) fn new_window(url: String, features: NewWindowFeatures, opener: &Even
             opener.push(Event::NewWindow(Box::new(tab)));
             return NewWindowResponse::Create { webview };
         }
-        Err(e) => push_log(&mut tab, "warning", "gx", format!("Opened without a link to the page that opened it: {e}")),
+        Err(e) => push_log(&mut tab, "warning", "Vibe", format!("Opened without a link to the page that opened it: {e}")),
     }
     #[cfg(not(target_os = "macos"))]
     let _ = features;

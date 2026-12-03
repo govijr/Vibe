@@ -161,7 +161,7 @@ impl Gx {
                     .and_then(|p| std::fs::read_to_string(p).ok())
                     .or_else(|| compose::claude_transcript(&chat.id));
                 if text.is_none() {
-                    self.show_flash("gx hasn't seen this chat's messages yet. Open it from history once to make them available.");
+                    self.show_flash("Vibe hasn't seen this chat's messages yet. Open it from history once to make them available.");
                 }
                 let name = format!("@{}", chat.title.chars().take(40).collect::<String>().trim().replace(' ', "\u{a0}"));
                 self.insert_mention(range, &name, &name, Kind::Chat, chat.title.clone(), text);

@@ -247,7 +247,7 @@ impl Gx {
         let note = |text: &'static str| div().text_size(px(11.)).line_height(relative(1.5)).text_color(rgb(MUTED)).child(text);
         let mut list = div().id("cookie-browsers").flex().flex_col().min_h_0().overflow_y_scroll();
         if d.profiles.is_empty() {
-            list = list.child(div().py_2().text_color(rgb(MUTED)).child("gx didn't find a browser it can import from."));
+            list = list.child(div().py_2().text_color(rgb(MUTED)).child("Vibe didn't find a browser it can import from."));
         }
         for (i, profile) in d.profiles.iter().enumerate() {
             let pick = profile.clone();
@@ -278,9 +278,9 @@ impl Gx {
             .flex()
             .flex_col()
             .gap_3()
-            .child(note("Use sites you're already signed in to. Pick a browser, then the sites to bring into gx. gx reads only site names until you import."))
+            .child(note("Use sites you're already signed in to. Pick a browser, then the sites to bring into Vibe. Vibe reads only site names until you import."))
             .child(list)
-            .child(note("Works with Chrome, Arc, Brave, Edge, Vivaldi, Chromium and Firefox. Safari's cookies are protected by macOS, so gx doesn't read them."))
+            .child(note("Works with Chrome, Arc, Brave, Edge, Vivaldi, Chromium and Firefox. Safari's cookies are protected by macOS, so Vibe doesn't read them."))
             .child(
                 div()
                     .flex()
@@ -288,9 +288,9 @@ impl Gx {
                     .justify_between()
                     .gap_3()
                     .child(note(if d.confirm_clear {
-                        "This signs you out of every site in gx's browser, not in your other browsers. It can't be undone."
+                        "This signs you out of every site in Vibe's browser, not in your other browsers. It can't be undone."
                     } else {
-                        "Changed your mind about sites in gx?"
+                        "Changed your mind about sites in Vibe?"
                     })
                     // Wraps, so it never pushes the button out of the dialog.
                     .flex_1()
@@ -368,9 +368,9 @@ impl Gx {
         } else if total > LISTED {
             list = list.child(div().flex_none().p_2().text_color(rgb(MUTED)).child(format!("{} more. Type to narrow the list.", total - LISTED)));
         }
-        let mut warning = "Agents in every gx workspace share these sign-ins and can act as you on these sites, unless browser access is off or paused there. Import only what you need.".to_string();
+        let mut warning = "Agents in every Vibe workspace share these sign-ins and can act as you on these sites, unless browser access is off or paused there. Import only what you need.".to_string();
         if let Some(item) = d.profile.as_ref().and_then(Profile::keychain_item) {
-            warning.push_str(&format!(" macOS will ask to let gx use \"{item}\". Choose Allow, not Always Allow, so it asks every time."));
+            warning.push_str(&format!(" macOS will ask to let Vibe use \"{item}\". Choose Allow, not Always Allow, so it asks every time."));
         }
         let ready = d.busy.is_none() && !d.picked.is_empty();
         div()

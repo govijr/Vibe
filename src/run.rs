@@ -394,7 +394,7 @@ impl Gx {
         self.run.menu = false;
         self.send(
             "Set up the Run button for this project".into(),
-            "Make this project runnable with one click from gx's Run button. Work out everything in it \
+            "Make this project runnable with one click from Vibe's Run button. Work out everything in it \
              that can be run (a web dev server, a desktop or mobile app, an API, a CLI…) by reading its \
              README, package.json, Cargo.toml, Makefile, Xcode project and so on, and add anything missing \
              that they need to start. Call run_configure once per target with a short name, the single \
@@ -423,7 +423,7 @@ impl Gx {
                             Ok(format!("Removed \"{}\".", t.name))
                         }
                         None if self.run.targets.iter().any(|t| same_name(&t.name, &name)) => {
-                            Err(format!("\"{name}\" was detected by gx, not saved, so there is nothing to remove. Save a target that runs the same command to replace it."))
+                            Err(format!("\"{name}\" was detected by Vibe, not saved, so there is nothing to remove. Save a target that runs the same command to replace it."))
                         }
                         None => Err(format!("No run target named \"{name}\".")),
                     }

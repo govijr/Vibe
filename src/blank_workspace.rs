@@ -98,12 +98,12 @@ fn handle(root: &Path, msg: &Value) -> Option<Value> {
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "The user started with No folder. Build in the gx-managed workspace that is already your cwd. Use workspace_info to find it and workspace_setup to create project directories. Use your normal coding tools to write files and install or run the project.",
+                "instructions": "The user started with No folder. Build in the Vibe-managed workspace that is already your cwd. Use workspace_info to find it and workspace_setup to create project directories. Use your normal coding tools to write files and install or run the project.",
             })
         }
         "ping" => json!({}),
         "tools/list" => json!({"tools": [
-            {"name": "workspace_info", "description": "Find the persistent root of this No folder workspace. It is already the agent and gx tools' working directory.",
+            {"name": "workspace_info", "description": "Find the persistent root of this No folder workspace. It is already the agent and Vibe tools' working directory.",
              "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}},
             {"name": "workspace_setup", "description": "Create the directory layout for the user's project inside this workspace. Existing directories are kept; this does not write files or run commands.",
              "inputSchema": {"type": "object", "properties": {"directories": {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build native gx packages into target/packages without installing the app."""
+"""Build native Vibe packages into target/packages without installing the app."""
 
 import argparse
 import hashlib
@@ -73,7 +73,7 @@ def velopack(system, arch, version, pack_dir, main_exe, output, icon=None, extra
     releases.mkdir(parents=True, exist_ok=True)
     command = [
         vpk, "pack",
-        "--packId", PACK_ID, "--packVersion", version, "--packTitle", "gx",
+        "--packId", PACK_ID, "--packVersion", version, "--packTitle", "Vibe",
         "--packAuthors", "gx",
         "--packDir", pack_dir, "--mainExe", main_exe,
         "--channel", channel, "--runtime", channel,
@@ -119,7 +119,7 @@ def mac_architectures(path):
 def thin_updater(vpk, arch):
     """Keep only this Mac's half of vpk's universal UpdateMac (about 5 MB less).
 
-    `vpk pack` copies UpdateMac from its own vendor folder into gx.app and signs it
+    `vpk pack` copies UpdateMac from its own vendor folder into Vibe.app and signs it
     there, so it has to be thinned in that folder first. There's no option for it.
     """
     store = Path(vpk).resolve().parent / ".store/vpk"
@@ -149,13 +149,13 @@ def report_size(app, arch):
             raise SystemExit(f"{name} should only contain {want}, not {mac_architectures(program)}")
     files = [path for path in app.rglob("*") if path.is_file() and not path.is_symlink()]
     files.sort(key=lambda path: path.stat().st_size, reverse=True)
-    print(f"gx.app is {sum(path.stat().st_size for path in files) / 1e6:.1f} MB installed:")
+    print(f"Vibe.app is {sum(path.stat().st_size for path in files) / 1e6:.1f} MB installed:")
     for path in files[:5]:
         print(f"  {path.stat().st_size / 1e6:5.1f} MB  {path.relative_to(app)}")
 
 
 def macos(binary, output, version, arch, legal, *, strip_symbols, with_updater=True):
-    app = output / "gx.app"
+    app = output / "Vibe.app"
     if app.exists():
         shutil.rmtree(app)
     contents = app / "Contents"
@@ -167,7 +167,7 @@ def macos(binary, output, version, arch, legal, *, strip_symbols, with_updater=T
     resources.mkdir(parents=True)
     for path in legal:
         copy(path, resources / path.name)
-    icon = resources / "gx.icns"
+    icon = resources / "Vibe.icns"
     with tempfile.TemporaryDirectory(suffix=".iconset", dir=output) as temp:
         iconset = Path(temp)
         for size in [16, 32, 128, 256, 512]:
@@ -176,9 +176,9 @@ def macos(binary, output, version, arch, legal, *, strip_symbols, with_updater=T
                 run("sips", "-z", size * scale, size * scale, ROOT / "packaging/icon-1024.png", "--out", iconset / f"icon_{size}x{size}{suffix}.png")
         run("iconutil", "-c", "icns", iconset, "-o", icon)
     info = {
-        "CFBundleName": "gx", "CFBundleDisplayName": "gx",
+        "CFBundleName": "Vibe", "CFBundleDisplayName": "Vibe",
         "CFBundleIdentifier": APP_ID, "CFBundleExecutable": "gx",
-        "CFBundleIconFile": "gx.icns", "CFBundlePackageType": "APPL",
+        "CFBundleIconFile": "Vibe.icns", "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": version, "CFBundleVersion": version,
         "LSMinimumSystemVersion": "13.0", "NSHighResolutionCapable": True,
         "NSPrincipalClass": "NSApplication",
@@ -211,7 +211,7 @@ def macos(binary, output, version, arch, legal, *, strip_symbols, with_updater=T
         shutil.rmtree(app)
         run("ditto", "-x", "-k", portable, output)
         if not app.is_dir():
-            raise SystemExit(f"{portable.name} did not contain gx.app")
+            raise SystemExit(f"{portable.name} did not contain Vibe.app")
         if not os.environ.get("GX_MACOS_SIGN_APP_IDENTITY"):
             # Unsigned vpk adds UpdateMac after our ad-hoc seal, breaking it; seal again.
             # (Its Portable.zip and update package keep the broken seal: real
@@ -221,15 +221,15 @@ def macos(binary, output, version, arch, legal, *, strip_symbols, with_updater=T
     else:
         archive = output / f"gx-{version}-macos-{arch}.tar.gz"
         with tarfile.open(archive, "w:gz") as file:
-            file.add(app, arcname="gx.app")
+            file.add(app, arcname="Vibe.app")
         packages.append(archive)
     report_size(app, arch)
     dmg = output / f"gx-{version}-macos-{arch}.dmg"
     with tempfile.TemporaryDirectory(dir=output) as temp:
         stage = Path(temp)
-        shutil.copytree(app, stage / "gx.app", symlinks=True)
+        shutil.copytree(app, stage / "Vibe.app", symlinks=True)
         (stage / "Applications").symlink_to("/Applications")
-        run("hdiutil", "create", "-ov", "-volname", "gx", "-srcfolder", stage, "-format", "UDZO", dmg)
+        run("hdiutil", "create", "-ov", "-volname", "Vibe", "-srcfolder", stage, "-format", "UDZO", dmg)
     if with_updater:
         notarize_dmg(app, dmg)
     packages.append(dmg)
@@ -339,7 +339,8 @@ def windows(binary, output, version, arch, legal, *, with_updater=True):
         for path in legal:
             copy(path, stage / path.name)
         _, created = velopack("Windows", arch, version, stage, "gx.exe", output,
-                              extra=["--aumid", APP_ID, "--shortcuts", "StartMenuRoot", *signing])
+                              ROOT / "packaging/icon-1024.png",
+                              ["--aumid", APP_ID, "--shortcuts", "StartMenuRoot", *signing])
     return created
 
 

@@ -323,7 +323,7 @@ fn control_path(target: &str) -> Option<String> {
 fn profiles_path() -> Result<PathBuf, String> {
     crate::platform::gx_dir()
         .map(|dir| dir.join("remote-hosts"))
-        .ok_or_else(|| "GX couldn’t locate your home directory.".into())
+        .ok_or_else(|| "Vibe couldn’t locate your home directory.".into())
 }
 
 pub fn load_hosts() -> Result<Vec<Host>, String> {

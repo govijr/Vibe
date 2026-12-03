@@ -237,11 +237,14 @@ pub fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 pub fn notify(title: String, body: String) {
     std::thread::spawn(move || {
         let mut notification = notify_rust::Notification::new();
-        notification.appname("gx").summary(&title).body(&body);
+        notification.appname("Vibe").summary(&title).body(&body);
         #[cfg(windows)]
         if dirs::data_dir().is_some_and(|path| {
-            path.join("Microsoft/Windows/Start Menu/Programs/gx.lnk")
-                .is_file()
+            ["Vibe.lnk", "gx.lnk"].iter().any(|shortcut| {
+                path.join("Microsoft/Windows/Start Menu/Programs")
+                    .join(shortcut)
+                    .is_file()
+            })
         }) {
             notification.app_id("dev.gx.app");
         }

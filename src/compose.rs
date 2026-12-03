@@ -293,7 +293,7 @@ impl Kind {
         match self {
             Kind::Command => "Commands",
             Kind::Skill => "Skills",
-            Kind::Action => "gx",
+            Kind::Action => "Vibe",
             Kind::File => "Files",
             Kind::Folder => "Folders",
             Kind::Chat => "Past chats",

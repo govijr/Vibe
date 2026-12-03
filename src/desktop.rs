@@ -165,7 +165,7 @@ impl Desktop {
     pub fn catalog(&self) -> Result<Vec<Value>, String> {
         let mut s = self.state.lock().unwrap();
         if !s.enabled {
-            return Err("Computer use is off. The user can turn it on in gx Settings → Tools.".into());
+            return Err("Computer use is off. The user can turn it on in Vibe Settings → Tools.".into());
         }
         if let Some(tools) = &s.tools {
             return Ok(tools.clone());
@@ -189,7 +189,7 @@ impl Desktop {
     pub fn consent(&self, tool: &str, args: &Value) -> Result<Option<Consent>, String> {
         let s = self.state.lock().unwrap();
         if !s.enabled {
-            return Err("Computer use is off. The user can turn it on in gx Settings → Tools.".into());
+            return Err("Computer use is off. The user can turn it on in Vibe Settings → Tools.".into());
         }
         let scope = scope_of(tool).ok_or_else(|| format!("{tool} isn't available. Find tools with gx_search_tools."))?;
         let screen = Consent { key: SCREEN.into(), ask: "see and control your whole screen".into() };
@@ -202,7 +202,7 @@ impl Desktop {
                 for r in refs(args) {
                     let id = snapshot_id(&r).ok_or_else(|| format!("{r} isn't a ref from desktop_snapshot (@<snapshot>:eN)"))?;
                     let app = s.snapshots.get(id).ok_or_else(|| {
-                        format!("gx doesn't know the snapshot {r} came from. Take a new desktop_snapshot with app set, then use its refs.")
+                        format!("Vibe doesn't know the snapshot {r} came from. Take a new desktop_snapshot with app set, then use its refs.")
                     })?;
                     if app == WHOLE_SCREEN {
                         let granted = s.grants.contains(SCREEN);
@@ -359,7 +359,7 @@ impl Client {
             json!({
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "gx", "version": env!("CARGO_PKG_VERSION")}
+                "clientInfo": {"name": "Vibe", "version": env!("CARGO_PKG_VERSION")}
             }),
         )?;
         c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;

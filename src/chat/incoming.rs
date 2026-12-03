@@ -462,7 +462,7 @@ impl Gx {
             self.pending_notice = Some(("Needs your OK".into(), format!("{} wants to {title}", self.conv.agent.label())));
             self.conv.current_turn().items.push(Item::Ask { request_id: id, title, options, chosen: None, auto: false });
         } else if let Some(acp) = self.conv.acp.as_mut() {
-            acp.respond_error(id, -32601, "gx doesn't support this method");
+            acp.respond_error(id, -32601, "Vibe doesn't support this method");
         }
     }
 }

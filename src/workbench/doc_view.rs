@@ -338,7 +338,7 @@ impl Gx {
         let play_in_browser = matches!(media, MediaPreview::External { kind: MediaKind::Audio | MediaKind::Video });
         let open_button = || {
             let path = path.to_string();
-            let label = if play_in_browser { "Play in gx Browser" } else { "Open in system viewer" };
+            let label = if play_in_browser { "Play in Vibe Browser" } else { "Open in system viewer" };
             text_button("media-open-external", label).on_click(cx.listener(move |this, _, _, cx| {
                 if this.remote_host.is_some() {
                     this.set_notice("Open this media file on its remote host.");

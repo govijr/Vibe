@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! gx: one window for building software with coding agents.
+//! Vibe: one window for building software with coding agents.
 //!
 //! `main` starts the app and opens windows. The window's root is
 //! `shell::Shell`; each conversation in it is a `chat::Gx`. Shared look lives
@@ -132,7 +132,7 @@ fn main() {
     });
 }
 
-/// A gx window on a folder.
+/// A Vibe window on a folder.
 pub fn open_main_window(workspace: PathBuf, restore: bool, cx: &mut App) {
         let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
         cx.open_window(
@@ -140,7 +140,7 @@ pub fn open_main_window(workspace: PathBuf, restore: bool, cx: &mut App) {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 app_id: Some("dev.gx.app".into()),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("gx".into()),
+                    title: Some("Vibe".into()),
                     appears_transparent: cfg!(target_os = "macos"),
                     traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.), px(12.))),
                 }),

@@ -44,7 +44,7 @@ impl Browser {
                     // Opened behind too, so nothing pushes aside the page you're on.
                     Event::NewWindow(t) => behind.extend(t.web.is_some().then_some(*t)),
                     Event::Closed => tab.closed = tab.opener.is_some(),
-                    Event::TabsFull => push_log(tab, "warning", "gx", TABS_FULL.into()),
+                    Event::TabsFull => push_log(tab, "warning", "Vibe", TABS_FULL.into()),
                     Event::Focused => {}
                 }
             }
@@ -102,7 +102,7 @@ impl Browser {
                 Event::NewWindow(t) => in_front.push(*t),
                 Event::Closed => self.tab.closed = self.tab.opener.is_some(),
                 Event::TabsFull => {
-                    push_log(&mut self.tab, "warning", "gx", TABS_FULL.into());
+                    push_log(&mut self.tab, "warning", "Vibe", TABS_FULL.into());
                     self.notice = Some(TABS_FULL.into());
                 }
                 // Focus the agent's input moved doesn't take the keyboard from the user.

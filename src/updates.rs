@@ -349,14 +349,14 @@ pub fn render_notice(window: (f32, f32), pages: &[Rect], cx: &App) -> Option<Any
     let (title, detail, action): (String, String, Option<(&'static str, Click)>) = match &updates.stage {
         Stage::Idle => return None,
         Stage::Checking => ("Checking for updates…".into(), "This takes a few seconds".into(), None),
-        Stage::UpToDate(v) => ("gx is up to date".into(), format!("Version {v} is the newest"), None),
+        Stage::UpToDate(v) => ("Vibe is up to date".into(), format!("Version {v} is the newest"), None),
         Stage::Available => {
             let size = updates.info.as_ref().map_or(0, |i| i.TargetFullRelease.Size);
             let size = if size > 0 { format!(" · up to {:.0} MB", (size as f64 / 1e6).max(1.)) } else { String::new() };
-            ("An update is available".into(), format!("gx {version}{size}"), Some(("Update", download)))
+            ("An update is available".into(), format!("Vibe {version}{size}"), Some(("Update", download)))
         }
-        Stage::Downloading(p) => (format!("Downloading gx {version}"), format!("{p}%"), None),
-        Stage::Ready => (format!("gx {version} is ready"), "Restart to finish updating".into(), Some(("Restart", restart))),
+        Stage::Downloading(p) => (format!("Downloading Vibe {version}"), format!("{p}%"), None),
+        Stage::Ready => (format!("Vibe {version} is ready"), "Restart to finish updating".into(), Some(("Restart", restart))),
         Stage::Failed { title, detail, retry } => {
             let action: Option<(&'static str, Click)> = retry.map(|r| match r {
                 Retry::Check => ("Try again", check as Click),

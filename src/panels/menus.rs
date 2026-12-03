@@ -11,14 +11,14 @@ pub fn menus() -> Vec<Menu> {
     use crate::actions::*;
     vec![
         Menu {
-            name: "gx".into(),
+            name: "Vibe".into(),
             items: vec![
                 MenuItem::action("Check for Updates…", CheckForUpdates),
                 MenuItem::separator(),
                 MenuItem::action("Settings…", OpenSettings),
                 MenuItem::action("Keyboard Shortcuts…", OpenShortcuts),
                 MenuItem::separator(),
-                MenuItem::action("Quit gx", Quit),
+                MenuItem::action("Quit Vibe", Quit),
             ],
         },
         Menu {

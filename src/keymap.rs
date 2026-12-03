@@ -77,7 +77,7 @@ commands! {
         (OpenShortcuts, "Keyboard shortcuts", App, []),
         (CloseWindow, "Close window", App, ["cmd-w"]),
         (Minimize, "Minimize window", App, ["cmd-m"]),
-        (Quit, "Quit gx", App, ["cmd-q"]),
+        (Quit, "Quit Vibe", App, ["cmd-q"]),
     ],
     "Panels" => [
         (ToggleHistory, "Conversation history", App, ["cmd-shift-h"]),

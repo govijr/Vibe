@@ -141,7 +141,7 @@ impl Browser {
             (JobKind::Click, _, _) => {
                 let mut text = format!("Clicked {}", job.desc);
                 if a.as_str() == Some("fallback") {
-                    text.push_str(" (the page didn't take a real click, so gx sent script events instead)");
+                    text.push_str(" (the page didn't take a real click, so Vibe sent script events instead)");
                 }
                 self.settle(reply, text, job.before.clone(), now);
             }
@@ -167,7 +167,7 @@ impl Browser {
                 let mut text = format!("Typed into {}", job.desc);
                 match a.as_str() {
                     Some("ok") | None => {}
-                    Some("fallback") => text.push_str(" (real key presses didn't reach it, so gx set the text by script)"),
+                    Some("fallback") => text.push_str(" (real key presses didn't reach it, so Vibe set the text by script)"),
                     Some(note) => text = format!("{text}. {note}"),
                 }
                 if job.args["submit"].as_bool() == Some(true) {

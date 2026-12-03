@@ -146,7 +146,7 @@ impl Copy {
         builder.create(&dir).map_err(|e| format!("Couldn't make a private folder: {e}"))?;
         let copy = Copy { dir };
         std::fs::copy(db, copy.db()).map_err(|e| match e.kind() {
-            std::io::ErrorKind::PermissionDenied => "macOS didn't let gx read that browser's cookies. Check System Settings → Privacy & Security.".to_string(),
+            std::io::ErrorKind::PermissionDenied => "macOS didn't let Vibe read that browser's cookies. Check System Settings → Privacy & Security.".to_string(),
             _ => format!("Couldn't read that browser's cookies: {e}"),
         })?;
         // Changes the browser hasn't folded into the database yet.
@@ -336,7 +336,7 @@ fn read_with(profile: &Profile, sites: &[Site], key: impl FnOnce(&str, &str) -> 
         })
         .collect();
     if cookies.is_empty() && total > 0 {
-        return Err(format!("gx couldn't unlock {}'s cookies. It may have changed how it stores them.", profile.browser));
+        return Err(format!("Vibe couldn't unlock {}'s cookies. It may have changed how it stores them.", profile.browser));
     }
     Ok(Found { skipped: total - cookies.len(), cookies })
 }
@@ -374,9 +374,9 @@ fn open(sealed: &[u8], key: &[u8; 16], host: Option<&str>) -> Option<String> {
 fn keychain_key(service: &str, account: &str) -> Result<Vec<u8>, String> {
     security_framework::passwords::get_generic_password(service, account).map_err(|e| match e.code() {
         // Cancelled, or denied.
-        -128 | -25293 => "You didn't allow gx to use the key, so nothing was imported.".into(),
-        -25300 => format!("The Keychain has no \"{service}\" key, so gx can't unlock these cookies."),
-        code => format!("The Keychain couldn't give gx the \"{service}\" key (error {code})."),
+        -128 | -25293 => "You didn't allow Vibe to use the key, so nothing was imported.".into(),
+        -25300 => format!("The Keychain has no \"{service}\" key, so Vibe can't unlock these cookies."),
+        code => format!("The Keychain couldn't give Vibe the \"{service}\" key (error {code})."),
     })
 }
 

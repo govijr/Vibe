@@ -132,8 +132,54 @@ Keep that secret: changing it cancels every link and session. After updating
 python3 scripts/make_invites.py --site https://YOUR-DOMAIN
 ```
 
-This writes `invites.csv`, which Git ignores. Email each person only their own
-link. Links last 60 days unless you pass `--days`.
+This writes `invites.csv`, which Git ignores. Links last 60 days unless you pass
+`--days`.
+
+To email them, edit `scripts/invite_email.txt`, then:
+
+```sh
+python3 scripts/send_invites.py                                # preview only
+python3 scripts/send_invites.py --only you@example.com --send  # yourself first
+python3 scripts/send_invites.py --limit 10 --send              # the next 10 people
+```
+
+`invite_email.txt` makes both the HTML and plain-text versions. Use `# ` for the
+headline (its `**bold**` part is orange), `## ` for headings, `- ` for numbered lists,
+`**bold**`, and `---` before the footer, with a blank line between blocks. `{link}` goes
+on its own and becomes the download card. The colours in `send_invites.py` copy the
+landing page's dark theme, so change both together. The logo loads from the live
+website's `/icon.png`, so keep that file. Update the app sizes for each release. Don't edit the email while an invite is unconfirmed, and send yourself a test
+after every change.
+
+**Invites are sent from `hello@govvi.fun`**, an AgentMail inbox on our own domain
+(`INBOX` in `send_invites.py`). `agentmail.to` shares its reputation with other
+senders, and a test invite from it went to spam. Keep the inbox's display name and
+the email's sign-off consistent, and keep AgentMail's DNS records for `govvi.fun`.
+All email to `@govvi.fun` addresses goes to AgentMail.
+
+Sign-ups still go to the old `agentmail.to` inbox, which the website and
+`export_waitlist.py` use, so keep it. Check `hello@govvi.fun` for replies and
+unsubscribes.
+
+Test on yourself first. `--again` with `--only` sends to someone already marked sent.
+In Gmail, **Show original** should say PASS for SPF, DKIM and DMARC. Start with 10-20
+emails a day, to the people most likely to open and reply, and increase slowly.
+
+Before sending, the script checks that the live page is locked and accepts every
+link in the batch, then asks you to type a confirmation. To send to yourself, join
+the waitlist on the website before you export it and make the links.
+
+- **Keep `invites-sent.csv`.** It's how the script knows who not to email again.
+  Git ignores it, so back it up.
+- If AgentMail doesn't confirm an email, run the script again within 20 hours without
+  changing the email or `invites.csv`. After that, it holds that person: check
+  AgentMail's sent messages, then add a row for them to the log with the status
+  `sent` or `failed` (which sends again).
+- When someone replies to unsubscribe, add them to `invites-skip.csv`, whose first
+  line is `email`. The script also skips anyone AgentMail rejects, such as people on
+  its block list.
+- Check for bounces and complaints between batches. Pause above 2% bounces or 0.1%
+  spam complaints. AgentMail's free plan allows 100 emails a day.
 
 To block someone, run `npx wrangler secret put INVITE_BLOCKED` and enter their
 `id` from `invites.csv`. Each time, enter every blocked id, separated by commas.

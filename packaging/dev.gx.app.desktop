@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=gx
+Name=Vibe
 Comment=Native workspace for coding agents
 Exec=gx %f
 Icon=dev.gx.app

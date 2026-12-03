@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 const STDERR_LINES: usize = 40;
 
 /// How a remote install announces itself on stderr (see [`RemoteInstall`]).
-const INSTALLING: &str = "gx is installing ";
+const INSTALLING: &str = "Vibe is installing ";
 
 pub enum Incoming {
     /// A JSON-RPC message from the agent (response, notification or request).
@@ -296,7 +296,7 @@ impl RemoteInstall {
                      Install Node.js, or install the package yourself: {manual}"
                 ));
                 let failed = fail(format!(
-                    "gx couldn't install {package} on the remote host (npm's error is above). Install it yourself with: {manual}"
+                    "Vibe couldn't install {package} on the remote host (npm's error is above). Install it yourself with: {manual}"
                 ));
                 let installing = q(&format!("{INSTALLING}{package} on this host…"));
                 let args = join(&mut args.iter().chain(extra));
@@ -335,9 +335,9 @@ impl RemoteInstall {
                     ));
                 }
                 let no_build = format!("{} \"($os-$arch).\"", q(&format!("The ACP registry has no {label} build for this remote host")));
-                let no_download = fail(format!("gx couldn't download {label} on the remote host. It needs curl or wget, and internet access."));
+                let no_download = fail(format!("Vibe couldn't download {label} on the remote host. It needs curl or wget, and internet access."));
                 let mismatch = fail(format!("The {label} download on the remote host didn't match its published checksum, so it wasn't installed."));
-                let unpack = fail(format!("gx couldn't unpack {label} on the remote host. It needs tar, or unzip (or python3) for a .zip."));
+                let unpack = fail(format!("Vibe couldn't unpack {label} on the remote host. It needs tar, or unzip (or python3) for a .zip."));
                 let missing = fail(format!("The {label} download doesn't contain its program."));
                 let installing = q(&format!("{INSTALLING}{label} on this host…"));
                 format!(
@@ -595,14 +595,14 @@ impl Agent {
                     .find(|l| !self.local_launches && l.bin != "npx")
                     .map(|l| l.bin.rsplit('/').next().unwrap_or(&l.bin).to_string());
                 let hint = self.install_hint.trim_end_matches('.');
-                let action = if hint.starts_with("gx couldn't find") { "Install it there".into() } else { format!("{hint} (on the remote host)") };
+                let action = if hint.starts_with("Vibe couldn't find") { "Install it there".into() } else { format!("{hint} (on the remote host)") };
                 let error = quote_posix(&match program {
                     Some(program) => format!(
-                        "{} isn't installed on the remote host (gx looked for `{program}` on its PATH). {action}, then retry.",
+                        "{} isn't installed on the remote host (Vibe looked for `{program}` on its PATH). {action}, then retry.",
                         self.label(),
                     ),
                     None => format!(
-                        "gx can't set up {} on the remote host: open Browse agents… once so gx has its registry entry, then retry.",
+                        "Vibe can't set up {} on the remote host: open Browse agents… once so Vibe has its registry entry, then retry.",
                         self.label(),
                     ),
                 });
@@ -719,7 +719,7 @@ pub fn parse_agents(text: &str) -> Result<Vec<Agent>, String> {
             launches: vec![Launch { bin: command.to_string(), args }],
             bin_env: None,
             env,
-            install_hint: cfg["installHint"].as_str().map(str::to_string).unwrap_or_else(|| format!("gx couldn't find `{command}`.")),
+            install_hint: cfg["installHint"].as_str().map(str::to_string).unwrap_or_else(|| format!("Vibe couldn't find `{command}`.")),
             notices: vec![],
             startup_noise: vec![],
             cli: None,

@@ -372,7 +372,7 @@ mod unix {
                 let pty = match tty::new(&opts, ws, spawn.id) {
                     Ok(p) => p,
                     Err(e) => {
-                        let _ = conn.write_all(format!("\r\ngx couldn't start {}: {e}\r\n", spawn.program).as_bytes());
+                        let _ = conn.write_all(format!("\r\nVibe couldn't start {}: {e}\r\n", spawn.program).as_bytes());
                         return Err(e);
                     }
                 };

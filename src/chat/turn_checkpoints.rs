@@ -339,7 +339,7 @@ impl Gx {
                         t.checkpoint.undone = Some(safety);
                     }
                     self.checkpoints.note = Some(format!(
-                        "(Note from gx: I undid the file changes from my message \"{prompt}\" and everything after it, so the project's \
+                        "(Note from Vibe: I undid the file changes from my message \"{prompt}\" and everything after it, so the project's \
                          files are back to how they were before that message. Read files again before relying on edits made since then.)"
                     ));
                     self.files_changed_on_disk(cx);
@@ -353,7 +353,7 @@ impl Gx {
                         t.checkpoint.undone = None;
                     }
                     self.checkpoints.note = Some(
-                        "(Note from gx: I redid the file changes I had undone, so the project's files are back to how they were just before the undo.)".into(),
+                        "(Note from Vibe: I redid the file changes I had undone, so the project's files are back to how they were just before the undo.)".into(),
                     );
                     self.files_changed_on_disk(cx);
                     self.show_flash("Changes are back");
