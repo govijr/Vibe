@@ -293,7 +293,7 @@ impl Gx {
         match t {
             Tool::Workbench => self.render_workbench(w, inset, cx),
             Tool::Browser => {
-                self.browser.ensure(window);
+                self.browser.ensure(window, cx);
                 self.render_browser(w, inset, cx)
             }
             Tool::Terminal => {

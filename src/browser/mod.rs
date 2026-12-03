@@ -135,6 +135,8 @@ pub struct Failure {
 #[derive(Default)]
 pub struct Tab {
     web: Option<WebView>,
+    #[cfg(windows)]
+    pending: Option<crate::windows_host::Pending>,
     events: Events,
     /// Where a tab that has no view yet (a popup, except on macOS) starts.
     start: Option<String>,

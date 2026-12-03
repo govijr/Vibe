@@ -20,6 +20,7 @@ pub(super) struct View {
 }
 
 /// A web view for the browser panel, reporting into `events`.
+#[cfg(not(windows))]
 pub(super) fn build_view(window: &Window, events: &Events, count: &Rc<()>, start: &str) -> Result<View, String> {
     let view = attach(view_builder(events, count), window, events)?;
     // The page loads once everything that listens to it is in place.
@@ -29,10 +30,14 @@ pub(super) fn build_view(window: &Window, events: &Events, count: &Rc<()>, start
 
 /// How every tab's web view is set up, popups included.
 pub(super) fn view_builder(events: &Events, count: &Rc<()>) -> WebViewBuilder<'static> {
+    configure_view(WebViewBuilder::new(), events, count)
+}
+
+pub(super) fn configure_view<'a>(builder: WebViewBuilder<'a>, events: &Events, count: &Rc<()>) -> WebViewBuilder<'a> {
     let (e1, e2, e3) = (events.clone(), events.clone(), events.clone());
     // Views mustn't count themselves as tabs.
     let count = Rc::downgrade(count);
-    WebViewBuilder::new()
+    builder
         .with_bounds(Rect { position: dpi::LogicalPosition::new(0, 0).into(), size: dpi::LogicalSize::new(1, 1).into() })
         .with_accept_first_mouse(true)
         .with_focused(false)

@@ -2,6 +2,16 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn navigation_before_view_creation_uses_the_latest_address() {
+    let mut browser = Browser::default();
+    browser.tab.start = Some("https://example.com/popup".into());
+    browser.go("https://example.com/new");
+    assert!(browser.tab.start.is_none());
+    assert_eq!(browser.tab.url, "https://example.com/new");
+    assert!(browser.tab.loading);
+}
+
+#[test]
 fn addresses() {
     assert_eq!(normalize("example.com"), "https://example.com");
     assert_eq!(normalize("localhost:3000/x"), "http://localhost:3000/x");

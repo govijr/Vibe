@@ -2850,6 +2850,7 @@ dependencies = [
  "block2",
  "core-graphics 0.24.0",
  "dirs 5.0.1",
+ "embed-resource",
  "flate2",
  "gpui",
  "gtk",
