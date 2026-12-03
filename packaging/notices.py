@@ -21,7 +21,7 @@ TEXTS = ROOT / "packaging/licenses"
 NOTICES = "THIRD-PARTY-NOTICES.txt"
 RUST_NOTICES = "RUST-STANDARD-LIBRARY-NOTICES.html"
 
-# Licenses that let a closed-source app include the code. Where a crate offers a
+# Licenses allowed for bundled dependencies. Where a crate offers a
 # choice, one allowed option is enough.
 ALLOWED = {
     "0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0",
@@ -206,7 +206,7 @@ def write_notices(output):
     rule = "\n\n" + "=" * 78 + "\n\n"
     intro = (
         f"Third-party software in gx ({host})\n\n"
-        "gx itself is closed source. It includes the software below, whose licenses\n"
+        "gx is licensed under the MIT License. It includes the software below, whose licenses\n"
         "apply to those components only. Where a component offers a choice that\n"
         "includes MIT or Apache-2.0, gx uses it under that license. \"[text N]\" refers\n"
         "to the numbered license texts at the end."

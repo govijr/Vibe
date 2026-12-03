@@ -20,9 +20,8 @@ use crate::{
     ui::{ACCENT, DANGER, HOVER_BG, INK, MUTED, line_icon},
 };
 
-/// The public, downloads-only repository whose GitHub Releases carry the Velopack
-/// feed. gx's source repository is private, so installed copies can't read it.
-const RELEASES_REPO: &str = "https://github.com/govijr/gx-releases";
+/// The app repository whose GitHub Releases carry the Velopack feed.
+const RELEASES_REPO: &str = "https://github.com/govijr/agent-phone-v2";
 /// How often a long-running gx looks for a newer release.
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// How soon it looks again when it couldn't (offline at launch, say).

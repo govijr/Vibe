@@ -253,6 +253,8 @@ pub struct Running {
     /// The port the process serves its page on, once it's listening.
     port: Option<u16>,
     web: Option<WebView>,
+    #[cfg(windows)]
+    pending: Option<crate::windows_host::Pending>,
     starting: Option<mpsc::Receiver<Started>>,
     placed: Option<Bounds<Pixels>>,
     visible: bool,
@@ -262,6 +264,24 @@ pub struct Running {
     theme: Option<String>,
     /// The page took keyboard focus; set from the page, read by gx.
     clicked: Rc<Cell<bool>>,
+}
+
+fn panel_builder<'a>(builder: WebViewBuilder<'a>, port: u16, css: &str, clicked: Rc<Cell<bool>>) -> WebViewBuilder<'a> {
+    builder
+        .with_url(format!("http://127.0.0.1:{port}/"))
+        .with_bounds(Rect { position: dpi::LogicalPosition::new(0, 0).into(), size: dpi::LogicalSize::new(1, 1).into() })
+        .with_incognito(true)
+        .with_accept_first_mouse(true)
+        .with_focused(false)
+        .with_devtools(true)
+        .with_initialization_script(theme_script(css))
+        .with_initialization_script(
+            "addEventListener('mousedown', () => window.ipc.postMessage('focus'), true);\
+             addEventListener('focusin', () => window.ipc.postMessage('focus'), true);",
+        )
+        .with_ipc_handler(move |req| {
+            if req.body() == "focus" { clicked.set(true); }
+        })
 }
 
 impl Running {
@@ -274,6 +294,8 @@ impl Running {
             key: None,
             port: None,
             web: None,
+            #[cfg(windows)]
+            pending: None,
             starting: None,
             placed: None,
             visible: false,
@@ -286,30 +308,35 @@ impl Running {
 
     /// Start the process the first time the panel shows, and the page's
     /// view once it's listening (the view needs the window).
-    fn ensure(&mut self, window: &Window, css: &str) {
+    fn ensure(&mut self, window: &Window, css: &str, cx: &mut gpui::App) {
         if self.error.is_some() || self.web.is_some() {
             return;
         }
         if let Some(port) = self.port {
-            let clicked = self.clicked.clone();
-            let built = WebViewBuilder::new()
-                .with_url(format!("http://127.0.0.1:{port}/"))
-                .with_bounds(Rect { position: dpi::LogicalPosition::new(0, 0).into(), size: dpi::LogicalSize::new(1, 1).into() })
-                .with_incognito(true)
-                .with_accept_first_mouse(true)
-                .with_focused(false)
-                .with_devtools(true)
-                .with_initialization_script(theme_script(css))
-                .with_initialization_script(
-                    "addEventListener('mousedown', () => window.ipc.postMessage('focus'), true);\
-                     addEventListener('focusin', () => window.ipc.postMessage('focus'), true);",
-                )
-                .with_ipc_handler(move |req| {
-                    if req.body() == "focus" {
-                        clicked.set(true);
+            #[cfg(windows)]
+            let built = {
+                if let Some(pending) = &self.pending {
+                    let Some(built) = pending.take() else { return };
+                    self.pending = None;
+                    built
+                } else {
+                    let (clicked, css) = (self.clicked.clone(), css.to_string());
+                    match crate::windows_host::Pending::start(window, cx, move |parent, context| {
+                        panel_builder(WebViewBuilder::new_with_web_context(context), port, &css, clicked)
+                            .with_visible(false).build_as_child(parent).map_err(|e| e.to_string())
+                    }) {
+                        Ok(pending) => self.pending = Some(pending),
+                        Err(e) => self.error = Some(format!("Couldn't open the panel: {e}")),
                     }
-                })
-                .build_as_child(window);
+                    return;
+                }
+            };
+            #[cfg(not(windows))]
+            let built = {
+                let _ = cx;
+                panel_builder(WebViewBuilder::new(), port, css, self.clicked.clone())
+                    .build_as_child(window).map_err(|e| e.to_string())
+            };
             match built {
                 Ok(w) => {
                     #[cfg(target_os = "macos")]
@@ -319,8 +346,8 @@ impl Running {
                         crate::native_input::set_dark(&view, css.contains("color-scheme:dark"));
                     }
                     self.web = Some(w);
-                    self.theme = Some(css.to_string());
-                    self.visible = true;
+                    self.theme = if cfg!(windows) { None } else { Some(css.to_string()) };
+                    self.visible = !cfg!(windows);
                     self.placed = None;
                 }
                 Err(e) => self.error = Some(format!("Couldn't open the panel: {e}")),
@@ -357,6 +384,8 @@ impl Running {
     }
 
     fn stop(&mut self) {
+        #[cfg(windows)]
+        { self.pending = None; }
         self.theme = None;
         if let Some(w) = self.web.take() {
             let _ = w.set_visible(false);
@@ -589,7 +618,7 @@ impl Gx {
     pub fn render_ext_panel(&mut self, width: f32, inset: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let css = theme_css();
         if let Some(r) = self.ext_panels.current_mut() {
-            r.ensure(window, &css);
+            r.ensure(window, &css, cx);
             r.apply_theme(&css);
         }
         let p = &self.ext_panels;
