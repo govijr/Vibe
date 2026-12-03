@@ -288,6 +288,7 @@ pub enum CodeCmd {
 
 /// What the main pane shows instead of the conversation.
 pub enum Doc {
+    Tool(crate::docks::Tool),
     Diff { change: Change, lines: Vec<DiffLine> },
     File,
     /// What one agent turn changed, from its checkpoints.

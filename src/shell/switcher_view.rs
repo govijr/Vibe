@@ -88,10 +88,12 @@ impl Shell {
             list = list.child(self.render_folder_row(index, path, active_path == Some(path), cx));
         }
 
-        if self.machine.is_none() && folders.iter().any(|path| self.tasks.get(path).is_some_and(|tasks| !tasks.is_empty())) {
+        let external = |wt: &Worktree| self.external_worktrees.iter().any(|w| w.tree.path == wt.path);
+        if self.machine.is_none() && folders.iter().any(|path| self.tasks.get(path).is_some_and(|tasks| tasks.iter().any(|wt| !external(wt)))) {
             list = list.child(switcher_label("Worktrees").mt_2());
             for (pi, project) in folders.iter().enumerate() {
                 for (ti, wt) in self.tasks.get(project).into_iter().flatten().enumerate() {
+                    if external(wt) { continue; }
                     let detail = if wt.uncommitted > 0 {
                         format!("{} changed file{}", wt.uncommitted, plural(wt.uncommitted))
                     } else if wt.unapplied > 0 {
@@ -108,6 +110,43 @@ impl Shell {
                         cx,
                     ));
                 }
+            }
+        }
+
+        if self.machine.is_none() {
+            for source in [WorktreeSource::Codex, WorktreeSource::Claude] {
+                let entries: Vec<_> = self.external_worktrees.iter().filter(|w| w.source == source).collect();
+                if entries.is_empty() { continue; }
+                list = list.child(switcher_label(source.label()).mt_2());
+                for (index, entry) in entries.into_iter().enumerate() {
+                    let path = entry.tree.path.clone();
+                    let name = if source == WorktreeSource::Codex {
+                        format!("{}/{}", path.parent().map(folder_name).unwrap_or_default(), folder_name(&path))
+                    } else { folder_name(&path) };
+                    let title = format!("{} › {name}", folder_name(&entry.project));
+                    let branch = if entry.tree.branch == "detached" { "Detached HEAD" } else { &entry.tree.branch };
+                    list = list.child(menu_row(ElementId::Name(format!("external-{source:?}-{index}").into()), active_path == Some(&path))
+                        .flex().items_center().gap_2p5()
+                        .child(line_icon("icons/branch.svg", MUTED))
+                        .child(div().flex_1().min_w_0().flex().flex_col()
+                            .child(div().text_color(rgb(INK)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+                            .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(branch.to_string()))
+                            .child(div().text_size(px(10.)).text_color(rgb(FAINT)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                                .child(path.to_string_lossy().to_string())))
+                        .child(div().flex_none().text_size(px(11.)).text_color(rgb(ACCENT)).child("Open"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if path.is_dir() {
+                                this.activate_path(path.clone(), window, cx);
+                            } else {
+                                this.error = Some("This worktree no longer exists.".into());
+                                this.refresh_tasks(cx);
+                                cx.notify();
+                            }
+                        })));
+                }
+            }
+            if self.external_loading {
+                list = list.child(div().px_2().py_1().text_size(px(11.)).text_color(rgb(MUTED)).child("Looking for Codex and Claude worktrees…"));
             }
         }
 
@@ -301,6 +340,12 @@ impl Shell {
                     ),
             );
         let confirming = self.confirm_remove.as_ref() == Some(&wt.path);
+        // Worktrees owned by other apps are Open targets. GX's apply/discard
+        // actions remain scoped to the task checkouts GX creates itself.
+        if !wt.managed() {
+            return row.on_click(cx.listener(move |this, _, window, cx| this.activate_path(path.clone(), window, cx)))
+                .into_any_element();
+        }
         let into = wt.base.clone().or_else(|| self.branches.get(project).cloned()).unwrap_or_else(|| "project".into());
         // What Discard would lose, said on the second click.
         let discard = match (confirming, wt.uncommitted, wt.unapplied) {

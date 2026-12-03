@@ -37,6 +37,9 @@ impl Render for Gx {
         }
         let (pane_x, pane_y, pane_w, pane_h) = self.pane_rect(window);
         let z = self.zoom;
+        if let Some(t) = self.active_tool_tab().filter(|t| !self.tool_open(*t)) {
+            self.dismiss_tool_tab(t);
+        }
 
         // The docks around the chat area (a split-off chat has none).
         let host = !self.chat_only;
@@ -60,6 +63,8 @@ impl Render for Gx {
             leaves.push((0, shell::Rect { x: 0., y: 0., w: chat_w, h: chat_h }));
         }
         let own_w = leaves.iter().find(|l| l.0 == 0).map(|l| l.1.w).unwrap_or(chat_w);
+        let own_rect = leaves.iter().find(|l| l.0 == 0).map(|l| l.1)
+            .unwrap_or(shell::Rect { x: 0., y: 0., w: chat_w, h: chat_h });
         // A narrow pane narrows the column, and drops the notes margin once
         // it can't hang beside the column.
         let pane = own_w / z;
@@ -81,12 +86,17 @@ impl Render for Gx {
         };
         let top_pad = if self.conv.turns.is_empty() { 180. } else { 96. };
 
+        let doc = if let Some(t) = self.active_tool_tab() {
+            Some(self.render_tool_tab(t, own_w / z, own_rect.h / z, window, cx))
+        } else {
+            self.render_doc(own_w / z, cx)
+        };
         let main = div()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(match self.render_doc(own_w / z, cx) {
+            .child(match doc {
                 Some(doc) => doc,
                 None => div()
                     .id("page")
@@ -120,8 +130,8 @@ impl Render for Gx {
             ))))
             .when(self.bench.doc.is_none(), |d| d.children(self.render_selection_bar(cx)))
             // Run lives bottom left, opposite the pickers.
-            .when(host, |d| d.child(div().absolute().left(px(14.)).bottom(px(12.)).child(self.render_run_controls(cx))))
-            .child(
+            .when(host && self.active_tool_tab().is_none(), |d| d.child(div().absolute().left(px(14.)).bottom(px(12.)).child(self.render_run_controls(cx))))
+            .when(self.active_tool_tab().is_none(), |d| d.child(
                 div()
                     .absolute()
                     .right(px(14.))
@@ -133,7 +143,7 @@ impl Render for Gx {
                     .children(self.render_mode_picker(cx))
                     .children(self.render_access_picker(cx))
                     .child(self.render_model_picker(cx)),
-            );
+            ));
         let main = div().size_full().flex().flex_col().child(main).into_any_element();
 
         // The chat area: one pane, or the split panes with dividers.
@@ -245,11 +255,17 @@ impl Render for Gx {
             _ => None,
         };
         // The browser's page only streams while it's showing.
-        if self.browser.open && !(left == Some(docks::Tool::Browser) || right == Some(docks::Tool::Browser) || bottom == Some(docks::Tool::Browser)) {
+        if !self.tool_visible(docks::Tool::Browser) {
             self.browser.hide();
+            self.browser.editing_address = false;
+            if self.browser.page_focused { self.browser.release_focus(); }
         }
-        if !(left == Some(docks::Tool::Extension) || right == Some(docks::Tool::Extension) || bottom == Some(docks::Tool::Extension)) {
+        if !self.tool_visible(docks::Tool::Extension) {
             self.ext_panels.hide();
+            if self.ext_panels.focused { self.ext_panels.release_focus(); }
+        }
+        if !self.tool_visible(docks::Tool::Terminal) {
+            self.term.focused = false;
         }
         let center = div().flex_1().min_w_0().h_full().flex().flex_col().child(chat_area).children(bottom_el);
 
@@ -340,7 +356,7 @@ impl Render for Gx {
             .children(right_el)
             .when(host, |d| d.child(self.render_topbar((chat_x, chat_w), cx)))
             .children(pane_controls)
-            .when(host && cx.has_active_drag(), |d| d.child(self.render_drop_zones(38., cx)))
+            .when(host && cx.has_active_drag(), |d| d.child(self.render_drop_zones(38., ((chat_x + own_rect.x) / z, own_rect.y / z + 38., own_w / z), cx)))
             .when(self.sidebar, |d| d.child(self.render_sidebar(cx)))
             .when(self.palette.is_some(), |d| d.child(self.render_palette(cx)))
             .when(self.settings, |d| d.child(self.render_settings(cx)))

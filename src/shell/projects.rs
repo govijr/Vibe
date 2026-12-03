@@ -13,7 +13,7 @@ impl Shell {
 
     /// Read each project's worktrees and branch from git. A worktree whose chat has
     /// a title gets a branch named after it, in place of gx/task-k3x9a.
-    pub(super) fn refresh_tasks(&mut self, cx: &gpui::App) {
+    pub(super) fn refresh_tasks(&mut self, cx: &mut Context<Self>) {
         self.tasks.clear();
         self.branches.clear();
         let titles: HashMap<PathBuf, String> = self
@@ -27,6 +27,7 @@ impl Shell {
                 self.branches.insert(p.clone(), branch.trim().to_string());
                 let mut copies = list_worktrees(p);
                 for wt in &mut copies {
+                    if !wt.managed() { continue; }
                     if let Some(new) = titles.get(&wt.path).and_then(|t| rename_task_branch(p, &wt.branch, t)) {
                         wt.branch = new;
                     }
@@ -34,6 +35,22 @@ impl Shell {
                 self.tasks.insert(p.clone(), copies);
             }
         }
+        self.worktree_scan += 1;
+        let scan = self.worktree_scan;
+        self.external_loading = true;
+        let mut projects = self.projects.clone();
+        projects.extend(self.views.iter().filter(|v| v.machine.is_none()).map(|v| v.path.clone()));
+        let background = cx.background_executor().spawn(async move { external_worktrees::discover(&projects) });
+        cx.spawn(async move |this, cx| {
+            let found = background.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.worktree_scan == scan {
+                    this.external_worktrees = found;
+                    this.external_loading = false;
+                    cx.notify();
+                }
+            });
+        }).detach();
     }
 
     /// Whether a chat is working (or saving edits) in this folder right now.

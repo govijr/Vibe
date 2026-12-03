@@ -7,6 +7,7 @@ impl Gx {
     pub fn render_doc(&self, width: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let b = &self.bench;
         let (path, staged_note) = match b.doc.as_ref()? {
+            Doc::Tool(_) => return None,
             Doc::Diff { change, .. } => (change.path.clone(), Some(change.staged)),
             Doc::File => (b.file.viewing.as_ref()?.path.clone(), None),
             Doc::TurnDiff(diff) => return Some(self.render_turn_diff(diff, width, cx)),
@@ -113,13 +114,13 @@ impl Gx {
                 }
                 self.render_file_body(v, width, cx)
             }
-            Doc::TurnDiff(_) => return None,
+            Doc::TurnDiff(_) | Doc::Tool(_) => return None,
         };
         if staged_note.is_some() {
             header = header.child(close);
         }
         let mut col = div().size_full().flex().flex_col().pt(px(38.)).bg(rgb(0xffffff))
-            .when(staged_note.is_some() && b.files().next().is_some(), |d| d.child(
+            .when(staged_note.is_some() && (b.files().next().is_some() || self.docks.tabbed.iter().any(|t| self.tool_open(*t))), |d| d.child(
                 div().h(px(36.)).flex().flex_none().border_b_1().border_color(rgba(0x0000000d))
                     .child(self.render_file_tabs(false, cx)),
             ))
@@ -140,7 +141,7 @@ impl Gx {
         Some(col.into_any_element())
     }
 
-    pub(super) fn render_file_tabs(&self, showing_file: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_file_tabs(&self, showing_file: bool, cx: &mut Context<Self>) -> AnyElement {
         let b = &self.bench;
         let mut names = HashMap::new();
         for path in b.files().filter_map(FileBuffer::path) {
@@ -212,13 +213,40 @@ impl Gx {
                     })),
             );
         }
+        for t in self.docks.tabbed.iter().copied().filter(|t| self.tool_open(*t)) {
+            let active = self.active_tool_tab() == Some(t);
+            let icon = match t {
+                crate::docks::Tool::Browser => "icons/globe.svg",
+                crate::docks::Tool::Terminal => "icons/terminal.svg",
+                _ => "icons/extensions.svg",
+            };
+            strip = strip.child(div().id(SharedString::from(format!("editor-tool-{}", t.id())))
+                .flex().flex_none().items_center().gap_1p5().h(px(27.)).pl_2().pr_1()
+                .rounded_md().cursor_pointer()
+                .when(active, |d| d.bg(rgb(0xf0f0f2)))
+                .hover(|s| s.bg(rgb(HOVER_BG)))
+                .child(gpui::svg().path(icon).size(px(13.)).text_color(rgb(MUTED)))
+                .child(div().text_size(px(11.5)).text_color(rgb(if active { INK } else { MUTED })).child(t.label()))
+                .child(tab_close(SharedString::from(format!("editor-tool-close-{}", t.id())).into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_tool(t);
+                        cx.notify();
+                    })))
+                .on_drag(t.dragged(), |d, _, _, cx| cx.new(|_| d.clone()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus);
+                    this.activate_tool_tab(t);
+                    cx.notify();
+                })));
+        }
         div().flex().flex_1().min_w_0().h_full().items_center().pl_1p5()
             .child(agent_tab).child(strip)
             .child(crate::swipe::keep_for(b.file_tab_scroll.clone())).into_any_element()
     }
 
     pub fn render_conversation_file_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        (self.bench.doc.is_none() && self.bench.files().next().is_some()).then(|| {
+        (self.bench.doc.is_none() && (self.bench.files().next().is_some() || self.docks.tabbed.iter().any(|t| self.tool_open(*t)))).then(|| {
             div().absolute().top(px(38.)).left_0().right_0().h(px(36.))
                 .flex().pr(px(66.)).border_b_1().border_color(rgba(0x0000000d)).bg(rgb(0xffffff))
                 .child(self.render_file_tabs(false, cx)).into_any_element()

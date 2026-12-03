@@ -5,14 +5,12 @@ use super::*;
 impl Gx {
     /// ⌃`: open the drawer, focus it, or close it when it already has focus.
     pub fn toggle_terminal(&mut self) {
-        let t = &mut self.term;
-        if !t.open {
+        if !self.tool_visible(crate::docks::Tool::Terminal) {
             self.open_terminal();
-        } else if t.focused {
-            t.open = false;
-            t.focused = false;
+        } else if self.term.focused {
+            self.close_tool(crate::docks::Tool::Terminal);
         } else {
-            t.focused = true;
+            self.term.focused = true;
         }
     }
 
@@ -143,6 +141,7 @@ impl Gx {
             self.term.open = false;
             self.term.focused = false;
             self.term.active = 0;
+            self.dismiss_tool_tab(crate::docks::Tool::Terminal);
         } else {
             self.term.active = self.term.active.min(self.term.tabs.len() - 1);
         }
@@ -194,7 +193,7 @@ impl Gx {
 
     /// Tell programs that asked (vim, tmux, TUIs) when the terminal gains or loses the keyboard.
     pub(super) fn report_terminal_focus(&mut self) {
-        let want = self.term.open && self.term.focused && self.has_focus && self.window_active;
+        let want = self.terminal_has_focus() && self.has_focus && self.window_active;
         let active = self.term.active;
         for (i, s) in self.term.tabs.iter_mut().enumerate() {
             let f = want && i == active;
@@ -211,7 +210,7 @@ impl Gx {
 
     /// Root key handler: while the terminal has focus, keys go to the shell.
     pub fn terminal_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !(self.term.open && self.term.focused) {
+        if !self.terminal_has_focus() {
             return;
         }
         let ks = &ev.keystroke;
@@ -282,7 +281,7 @@ impl Gx {
     /// Text from the platform input handler (typing, IME commits). True if
     /// the terminal took it.
     pub fn terminal_insert_text(&mut self, text: &str) -> bool {
-        if !(self.term.open && self.term.focused) {
+        if !self.terminal_has_focus() {
             return false;
         }
         if !text.is_empty() {
@@ -292,7 +291,7 @@ impl Gx {
     }
 
     pub fn terminal_has_focus(&self) -> bool {
-        self.term.open && self.term.focused
+        self.tool_visible(crate::docks::Tool::Terminal) && self.term.focused
     }
 
     pub(super) fn send_to_terminal(&mut self, bytes: impl Into<Cow<'static, [u8]>>) {
