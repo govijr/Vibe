@@ -3,6 +3,20 @@
 use super::*;
 
 impl Gx {
+    pub(crate) fn activate_tool_tab(&mut self, t: crate::docks::Tool) {
+        if !t.can_tab() || self.bench.file_busy { return; }
+        self.save_on_tab_switch();
+        self.bench.file_request += 1;
+        self.bench.blur();
+        self.bench.find_open = false;
+        self.bench.replace_open = false;
+        self.bench.doc = Some(Doc::Tool(t));
+        self.term.focused = t == crate::docks::Tool::Terminal;
+        let index = self.docks.tabbed.iter().copied().filter(|tool| *tool == t || self.tool_open(*tool))
+            .position(|tool| tool == t).unwrap_or(0);
+        self.bench.file_tab_scroll.scroll_to_item(self.bench.files().count() + index);
+    }
+
     pub fn schedule_editor_save(&mut self) {
         self.bench.schedule_save(self.editor_settings.auto_save, Instant::now());
     }
@@ -53,7 +67,11 @@ impl Gx {
         }
     }
 
-    pub(super) fn save_on_tab_switch(&mut self) {
+    pub(crate) fn save_on_tab_switch(&mut self) {
+        self.browser.editing_address = false;
+        self.browser.release_focus();
+        self.ext_panels.release_focus();
+        self.term.focused = false;
         self.bench.file.code.ime_unmark();
         if self.bench.file.remote_save.is_some() && self.bench.file.dirty() {
             self.bench.file.save_due = Some(Instant::now());
@@ -169,6 +187,10 @@ impl Gx {
                 self.bench.file.id
             } else if let Some(file) = self.bench.files().next() {
                 file.id
+            } else if let Some(t) = self.docks.tabbed.iter().copied().find(|t| self.tool_open(*t)) {
+                self.activate_tool_tab(t);
+                self.bench.agent_tab_closed = true;
+                return;
             } else {
                 return;
             };

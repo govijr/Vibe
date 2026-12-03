@@ -1,7 +1,7 @@
 //! Where the workspace's tools sit: Changes & Files, the browser and the
-//! terminal each live in the left, right or bottom dock.
+//! terminal each live in the left, right or bottom dock, or in a main tab.
 //!
-//! The terminal starts at the bottom and everything else on the left. A dock
+//! The terminal starts at the bottom, extensions on the right. A dock
 //! shows one tool at a time: opening a tool closes whatever else was in its
 //! dock. Dragging a tool by the grip in its header onto another dock moves
 //! it there, and that dock is where it opens from then on (saved in
@@ -17,6 +17,7 @@ use crate::{
     app_state::{load_state, save_state},
     chat::Gx,
     ui::{ACCENT, FAINT, INK, MUTED},
+    workbench::Doc,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -32,7 +33,7 @@ pub enum Tool {
 impl Tool {
     pub const ALL: [Tool; 4] = [Tool::Workbench, Tool::Browser, Tool::Terminal, Tool::Extension];
 
-    fn id(self) -> &'static str {
+    pub(crate) fn id(self) -> &'static str {
         match self {
             Tool::Workbench => "workbench",
             Tool::Browser => "browser",
@@ -41,13 +42,21 @@ impl Tool {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Tool::Workbench => "Changes & Files",
             Tool::Browser => "Browser",
             Tool::Terminal => "Terminal",
             Tool::Extension => "Extensions",
         }
+    }
+
+    pub(crate) fn can_tab(self) -> bool {
+        self != Tool::Workbench
+    }
+
+    pub(crate) fn dragged(self) -> DraggedTool {
+        DraggedTool { tool: self, label: self.label().into() }
     }
 
     fn default_side(self) -> Side {
@@ -82,8 +91,12 @@ impl Side {
     }
 }
 
+#[derive(Default)]
 pub struct Docks {
     place: HashMap<Tool, Side>,
+    /// Tools in the main tab strip, in the order they were added. Their dock
+    /// positions stay available if they are dragged back out.
+    pub tabbed: Vec<Tool>,
     /// Widths of the left and right docks and height of the bottom one, in
     /// points; None is the default size.
     pub left_w: Option<f32>,
@@ -95,15 +108,32 @@ pub struct Docks {
 
 impl Docks {
     pub fn load() -> Docks {
-        let mut place = HashMap::new();
         let saved: Value = load_state("docks").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+        let mut docks = Self::from_saved(&saved);
+        let num = |k: &str| load_state(k).and_then(|w| w.parse().ok());
+        docks.left_w = num("panel_width");
+        docks.right_w = num("panel_width_right");
+        docks.bottom_h = num("bottom_height");
+        docks
+    }
+
+    fn from_saved(saved: &Value) -> Docks {
+        let mut place = HashMap::new();
         for t in Tool::ALL {
             if let Some(side) = saved[t.id()].as_str().and_then(Side::from_id) {
                 place.insert(t, side);
             }
         }
-        let num = |k: &str| load_state(k).and_then(|w| w.parse().ok());
-        Docks { place, left_w: num("panel_width"), right_w: num("panel_width_right"), bottom_h: num("bottom_height"), resizing: None }
+        let tabbed = saved["tabs"].as_array().map(|ids| {
+            let mut tabs = Vec::new();
+            for id in ids {
+                if let Some(t) = Tool::ALL.into_iter().find(|t| t.can_tab() && Some(t.id()) == id.as_str()) {
+                    if !tabs.contains(&t) { tabs.push(t); }
+                }
+            }
+            tabs
+        }).unwrap_or_default();
+        Docks { place, tabbed, ..Default::default() }
     }
 
     pub fn side(&self, t: Tool) -> Side {
@@ -111,8 +141,28 @@ impl Docks {
     }
 
     fn save_place(&self) {
-        let map: serde_json::Map<String, Value> = self.place.iter().map(|(t, s)| (t.id().to_string(), json!(s.id()))).collect();
-        save_state("docks", &Value::Object(map).to_string());
+        save_state("docks", &self.saved_place().to_string());
+    }
+
+    fn saved_place(&self) -> Value {
+        let mut map: serde_json::Map<String, Value> = self.place.iter().map(|(t, s)| (t.id().to_string(), json!(s.id()))).collect();
+        map.insert("tabs".into(), json!(self.tabbed.iter().map(|t| t.id()).collect::<Vec<_>>()));
+        Value::Object(map)
+    }
+
+    fn tab(&mut self, t: Tool) {
+        if t.can_tab() && !self.tabbed.contains(&t) {
+            self.tabbed.push(t);
+        }
+    }
+
+    fn dock(&mut self, t: Tool, side: Side) {
+        self.tabbed.retain(|tool| *tool != t);
+        self.place.insert(t, side);
+    }
+
+    fn occupies(&self, t: Tool, side: Side) -> bool {
+        !self.tabbed.contains(&t) && self.side(t) == side
     }
 
     pub fn save_sizes(&self) {
@@ -147,6 +197,33 @@ impl Render for DraggedTool {
 }
 
 impl Gx {
+    pub(crate) fn active_tool_tab(&self) -> Option<Tool> {
+        match self.bench.doc {
+            Some(Doc::Tool(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn tool_visible(&self, t: Tool) -> bool {
+        self.tool_open(t) && (!self.docks.tabbed.contains(&t) || self.active_tool_tab() == Some(t))
+    }
+
+    pub(crate) fn dismiss_tool_tab(&mut self, t: Tool) {
+        if self.active_tool_tab() == Some(t) {
+            // Closing a tool must always leave a usable main tab, even while
+            // a background file operation is finishing.
+            self.bench.doc = None;
+            self.show_conversation_with_tabs();
+        }
+    }
+
+    pub(crate) fn move_tool_to_tab(&mut self, t: Tool) {
+        if !t.can_tab() || self.bench.file_busy { return; }
+        self.docks.tab(t);
+        self.docks.save_place();
+        self.activate_tool_tab(t);
+    }
+
     pub fn tool_open(&self, t: Tool) -> bool {
         match t {
             Tool::Workbench => self.bench.open,
@@ -157,6 +234,7 @@ impl Gx {
     }
 
     pub fn close_tool(&mut self, t: Tool) {
+        self.dismiss_tool_tab(t);
         match t {
             Tool::Workbench => self.close_workbench(),
             Tool::Browser => self.close_browser(),
@@ -170,9 +248,13 @@ impl Gx {
 
     /// Before opening `t`: close whatever else is open in its dock.
     pub fn make_room(&mut self, t: Tool) {
+        if self.docks.tabbed.contains(&t) {
+            self.activate_tool_tab(t);
+            return;
+        }
         let side = self.docks.side(t);
         for other in Tool::ALL {
-            if other != t && self.docks.side(other) == side && self.tool_open(other) {
+            if other != t && self.docks.occupies(other, side) && self.tool_open(other) {
                 self.close_tool(other);
             }
         }
@@ -180,11 +262,12 @@ impl Gx {
 
     /// The tool showing in a dock.
     pub fn tool_at(&self, side: Side) -> Option<Tool> {
-        Tool::ALL.into_iter().find(|t| self.tool_open(*t) && self.docks.side(*t) == side)
+        Tool::ALL.into_iter().find(|t| self.tool_open(*t) && self.docks.occupies(*t, side))
     }
 
     fn move_tool(&mut self, t: Tool, side: Side) {
-        self.docks.place.insert(t, side);
+        self.docks.dock(t, side);
+        self.dismiss_tool_tab(t);
         self.docks.save_place();
         if self.tool_open(t) {
             self.make_room(t);
@@ -207,11 +290,11 @@ impl Gx {
             .hover(|s| s.text_color(rgb(MUTED)))
             .cursor(CursorStyle::OpenHand)
             .child("⠿")
-            .on_drag(DraggedTool { tool: t, label: t.label().into() }, |d, _, _, cx| cx.new(|_| d.clone()))
+            .on_drag(t.dragged(), |d, _, _, cx| cx.new(|_| d.clone()))
     }
 
-    /// While a tool is dragged: the three docks to drop it on.
-    pub fn render_drop_zones(&self, top: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// While a tool is dragged: the three docks and the main tab strip.
+    pub fn render_drop_zones(&self, top: f32, tabs: (f32, f32, f32), cx: &mut Context<Self>) -> AnyElement {
         let zone = |side: Side| {
             let label = match side {
                 Side::Left => "Left",
@@ -251,6 +334,28 @@ impl Gx {
             .child(zone(Side::Left))
             .child(zone(Side::Right))
             .child(zone(Side::Bottom))
+            .child(div().id("drop-main-tabs").absolute()
+                .left(px(tabs.0)).top(px(tabs.1)).w(px(tabs.2)).h(px(36.))
+                .flex().items_center().justify_center().rounded_md()
+                .border_1().border_color(rgba(0x4a6cf766)).bg(rgba(0x4a6cf71a))
+                .text_size(px(12.)).text_color(rgb(ACCENT))
+                .can_drop(|d, _, _| d.downcast_ref::<DraggedTool>().is_some_and(|d| d.tool.can_tab()))
+                .drag_over::<DraggedTool>(|s, _, _, _| s.bg(rgba(0x4a6cf733)).border_color(rgb(ACCENT)))
+                .on_drop(cx.listener(|this, d: &DraggedTool, window, cx| {
+                    this.move_tool_to_tab(d.tool);
+                    window.focus(&this.focus);
+                    cx.notify();
+                }))
+                .child("Open as tab"))
+            .into_any_element()
+    }
+
+    pub(crate) fn render_tool_tab(&mut self, t: Tool, w: f32, h: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let tabs = self.render_file_tabs(false, cx);
+        let body = self.render_tool(t, Side::Bottom, w, (h - 74.).max(1.), window, cx);
+        div().size_full().flex().flex_col().pt(px(38.)).bg(rgb(0xffffff))
+            .child(div().h(px(36.)).flex().flex_none().border_b_1().border_color(rgba(0x0000000d)).child(tabs))
+            .child(div().flex_1().min_h_0().overflow_hidden().child(body))
             .into_any_element()
     }
 
@@ -302,5 +407,59 @@ impl Gx {
             }
             Tool::Extension => self.render_ext_panel(w, inset, window, cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabbing_multiple_tools_frees_their_docks_without_duplicates() {
+        let mut docks = Docks::default();
+        docks.dock(Tool::Browser, Side::Right);
+        for tool in [Tool::Browser, Tool::Terminal, Tool::Extension, Tool::Browser, Tool::Workbench] {
+            docks.tab(tool);
+        }
+        assert_eq!(docks.tabbed, [Tool::Browser, Tool::Terminal, Tool::Extension]);
+        for tool in [Tool::Browser, Tool::Terminal, Tool::Extension] {
+            assert!(Side::ALL.into_iter().all(|side| !docks.occupies(tool, side)));
+        }
+        assert!(docks.occupies(Tool::Workbench, Side::Left));
+        assert_eq!(docks.side(Tool::Browser), Side::Right);
+    }
+
+    #[test]
+    fn dragging_back_to_a_dock_keeps_the_other_tabs() {
+        let mut docks = Docks::default();
+        docks.tab(Tool::Browser);
+        docks.tab(Tool::Terminal);
+        docks.dock(Tool::Browser, Side::Bottom);
+        assert_eq!(docks.tabbed, [Tool::Terminal]);
+        assert!(docks.occupies(Tool::Browser, Side::Bottom));
+        assert!(!docks.occupies(Tool::Browser, Side::Left));
+        assert!(!docks.occupies(Tool::Terminal, Side::Bottom));
+    }
+
+    #[test]
+    fn saved_layout_restores_tabs_and_accepts_existing_dock_settings() {
+        let old = json!({"browser": "right", "terminal": "left"});
+        let mut docks = Docks::from_saved(&old);
+        assert!(docks.tabbed.is_empty());
+        assert!(docks.occupies(Tool::Browser, Side::Right));
+        docks.tab(Tool::Terminal);
+        docks.tab(Tool::Browser);
+        let restored = Docks::from_saved(&docks.saved_place());
+        assert_eq!(restored.tabbed, [Tool::Terminal, Tool::Browser]);
+        assert_eq!(restored.side(Tool::Browser), Side::Right);
+        assert_eq!(restored.side(Tool::Terminal), Side::Left);
+    }
+
+    #[test]
+    fn saved_tabs_ignore_unknown_tools_duplicates_and_the_file_tree() {
+        let docks = Docks::from_saved(&json!({"tabs": ["browser", "workbench", "unknown", "browser", null, "extension"]}));
+        assert_eq!(docks.tabbed, [Tool::Browser, Tool::Extension]);
+        assert!(docks.occupies(Tool::Workbench, Side::Left));
+        assert!(Docks::from_saved(&Value::Null).tabbed.is_empty());
     }
 }

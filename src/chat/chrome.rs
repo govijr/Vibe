@@ -518,9 +518,8 @@ impl Gx {
                     )
                     .child(self.topbar_icon("top-terminal", "icons/terminal.svg", self.term.open, false).on_click(cx.listener(
                         |this, _, _, cx| {
-                            if this.term.open {
-                                this.term.open = false;
-                                this.term.focused = false;
+                            if this.tool_visible(docks::Tool::Terminal) {
+                                this.close_tool(docks::Tool::Terminal);
                             } else {
                                 this.open_terminal();
                             }

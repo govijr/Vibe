@@ -22,7 +22,7 @@ impl Gx {
     }
 
     pub fn toggle_browser(&mut self) {
-        if self.browser.open {
+        if self.tool_visible(crate::docks::Tool::Browser) {
             self.close_browser();
         } else {
             self.open_browser(None);
@@ -43,6 +43,7 @@ impl Gx {
     }
 
     pub fn close_browser(&mut self) {
+        self.dismiss_tool_tab(crate::docks::Tool::Browser);
         self.browser.open = false;
         self.browser.editing_address = false;
         self.browser.hide();
@@ -52,7 +53,7 @@ impl Gx {
     /// Whether the page has the keyboard. The web view takes typing itself;
     /// gx only steps its editing keys aside and handles its shortcuts.
     pub fn browser_has_focus(&self) -> bool {
-        self.palette.is_none() && !self.settings && self.browser.open && self.browser.page_focused && self.browser.tab.web.is_some()
+        self.palette.is_none() && !self.settings && self.tool_visible(crate::docks::Tool::Browser) && self.browser.page_focused && self.browser.tab.web.is_some()
     }
 
     /// Something gx draws that would sit over the page: the native view

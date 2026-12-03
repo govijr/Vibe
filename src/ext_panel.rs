@@ -535,10 +535,12 @@ impl Gx {
         if p.list.is_empty() {
             p.open = false;
             p.focused = false;
+            self.dismiss_tool_tab(Tool::Extension);
         }
     }
 
     pub fn close_ext_panels(&mut self) {
+        self.dismiss_tool_tab(Tool::Extension);
         self.ext_panels.open = false;
         self.ext_panels.focused = false;
         self.ext_panels.hide();
@@ -547,7 +549,7 @@ impl Gx {
     pub fn ext_has_focus(&self) -> bool {
         self.palette.is_none()
             && !self.settings
-            && self.ext_panels.showing()
+            && self.tool_visible(Tool::Extension)
             && self.ext_panels.focused
             && self.ext_panels.current().is_some_and(|r| r.web.is_some())
     }

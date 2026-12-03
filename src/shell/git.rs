@@ -62,14 +62,21 @@ pub(super) fn inspect_worktree(project: &Path, wt: &mut Worktree) {
 
 /// A project's worktrees other than its main checkout.
 pub(super) fn list_worktrees(project: &Path) -> Vec<Worktree> {
-    // Forget copies whose folders were deleted outside gx.
-    let _ = git(project, &["worktree", "prune"]);
-    let Ok(out) = git(project, &["worktree", "list", "--porcelain"]) else { return Vec::new() };
+    let mut copies = registered_worktrees(project);
+    for wt in &mut copies {
+        inspect_worktree(project, wt);
+    }
+    copies
+}
+
+/// Read Git's registry without pruning or modifying another app's worktrees.
+pub(super) fn registered_worktrees(project: &Path) -> Vec<Worktree> {
+    let Ok(out) = git(project, &["worktree", "list", "--porcelain", "-z"]) else { return Vec::new() };
     let mut all = Vec::new();
-    for block in out.split("\n\n") {
+    for block in out.split("\0\0") {
         let mut path = None;
         let mut branch = None;
-        for line in block.lines() {
+        for line in block.split('\0') {
             if let Some(p) = line.strip_prefix("worktree ") {
                 path = Some(PathBuf::from(p));
             } else if let Some(b) = line.strip_prefix("branch refs/heads/") {
@@ -81,11 +88,7 @@ pub(super) fn list_worktrees(project: &Path) -> Vec<Worktree> {
             all.push(Worktree { branch: branch.unwrap_or_else(|| "detached".into()), path, ..Default::default() });
         }
     }
-    let mut copies: Vec<Worktree> = all.into_iter().skip(1).filter(|w| w.path.is_dir()).collect();
-    for wt in &mut copies {
-        inspect_worktree(project, wt);
-    }
-    copies
+    all.into_iter().skip(1).filter(|w| w.path.is_dir()).collect()
 }
 
 /// A branch name from a chat title: "Fix the login redirect!" → "fix-the-login-redirect".

@@ -31,6 +31,7 @@ mod projects;
 mod switcher_view;
 mod view;
 mod workspaces;
+mod external_worktrees;
 
 #[cfg(test)]
 mod tests;
@@ -58,6 +59,7 @@ use crate::{
 use git::*;
 pub(crate) use git::project_of;
 use helpers::*;
+use external_worktrees::{ExternalWorktree, WorktreeSource};
 pub(crate) use helpers::workspace_label;
 
 /// What a `Gx` asks of the window around it.
@@ -118,6 +120,10 @@ struct Worktree {
 }
 
 impl Worktree {
+    fn managed(&self) -> bool {
+        worktrees_root().is_some_and(|root| self.path.starts_with(root.canonicalize().unwrap_or(root)))
+    }
+
     fn has_work(&self) -> bool {
         self.uncommitted > 0 || self.unapplied > 0
     }
@@ -274,6 +280,9 @@ pub struct Shell {
     projects: Vec<PathBuf>,
     /// Each git project's task worktrees, read when the switcher opens.
     tasks: HashMap<PathBuf, Vec<Worktree>>,
+    external_worktrees: Vec<ExternalWorktree>,
+    worktree_scan: u64,
+    external_loading: bool,
     /// Each git project's current branch.
     branches: HashMap<PathBuf, String>,
     /// A task whose Remove was clicked once and waits for the second click.

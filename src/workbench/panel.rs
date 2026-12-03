@@ -583,6 +583,10 @@ impl Gx {
 
     /// Close the diff or active file.
     pub fn close_doc(&mut self) {
+        if let Some(t) = self.active_tool_tab() {
+            self.close_tool(t);
+            return;
+        }
         if self.bench.file_busy {
             return;
         }
