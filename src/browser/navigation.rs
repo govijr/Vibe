@@ -17,6 +17,9 @@ impl Browser {
     }
 
     pub(super) fn load(&mut self, url: &str) {
+        // A navigation while a native view is starting supersedes a popup's
+        // original start address too.
+        self.tab.start = None;
         self.tab.url = url.to_string();
         self.address.set_text(url);
         self.editing_address = false;
@@ -146,21 +149,57 @@ impl Browser {
 
     /// Create the current tab's web view the first time it shows. It needs
     /// the native window, which only a render pass has.
-    pub fn ensure(&mut self, window: &Window) {
+    pub fn ensure(&mut self, window: &Window, cx: &mut gpui::App) {
         if self.tab.web.is_some() || !self.open || self.error.is_some() {
             return;
         }
-        let start = self.tab.start.take().or_else(|| (!self.tab.url.is_empty()).then(|| self.tab.url.clone()));
-        match build_view(window, &self.tab.events, &self.tab_count, start.as_deref().unwrap_or("about:blank")) {
-            Ok(view) => {
-                self.tab.set_view(view, &self.tab_count);
-                // A new web view starts out showing.
-                self.visible = true;
-                self.tab.loading = start.is_some();
+        #[cfg(windows)]
+        {
+            if let Some(pending) = &self.tab.pending {
+                let Some(built) = pending.take() else { return };
+                self.tab.pending = None;
+                match built {
+                    Ok(web) => {
+                        // Navigation may have changed while WebView2 pumped messages.
+                        let start = self.tab.start.take().unwrap_or_else(|| self.tab.url.clone());
+                        if !start.is_empty() {
+                            if let Err(e) = web.load_url(&start) {
+                                self.error = Some(format!("Couldn't load the page: {e}"));
+                            }
+                        }
+                        self.tab.set_view(View { web }, &self.tab_count);
+                        self.visible = false;
+                        self.tab.loading = !start.is_empty();
+                    }
+                    Err(e) => self.error = Some(format!("Couldn't start the browser: {e}. Check that Microsoft Edge WebView2 Runtime is installed.")),
+                }
+                self.placed = None;
+            } else {
+                let (events, count) = (self.tab.events.clone(), self.tab_count.clone());
+                match crate::windows_host::Pending::start(window, cx, move |parent, context| {
+                    attach(configure_view(WebViewBuilder::new_with_web_context(context), &events, &count).with_visible(false), parent, &events).map(|view| view.web)
+                }) {
+                    Ok(pending) => self.tab.pending = Some(pending),
+                    Err(e) => self.error = Some(format!("Couldn't start the browser: {e}")),
+                }
             }
-            Err(e) => self.error = Some(format!("Couldn't start the browser: {e}")),
+            return;
         }
-        self.placed = None;
+        #[cfg(not(windows))]
+        {
+            let _ = cx;
+            let start = self.tab.start.take().or_else(|| (!self.tab.url.is_empty()).then(|| self.tab.url.clone()));
+            match build_view(window, &self.tab.events, &self.tab_count, start.as_deref().unwrap_or("about:blank")) {
+                Ok(view) => {
+                    self.tab.set_view(view, &self.tab_count);
+                    // A new web view starts out showing.
+                    self.visible = true;
+                    self.tab.loading = start.is_some();
+                }
+                Err(e) => self.error = Some(format!("Couldn't start the browser: {e}")),
+            }
+            self.placed = None;
+        }
     }
 
     /// Move the web view onto the area the panel reserved, and hide it while

@@ -339,7 +339,7 @@ def windows(binary, output, version, arch, legal, *, with_updater=True):
         for path in legal:
             copy(path, stage / path.name)
         _, created = velopack("Windows", arch, version, stage, "gx.exe", output,
-                              ROOT / "packaging/icon-1024.png",
+                              ROOT / "packaging/gx.ico",
                               ["--aumid", APP_ID, "--shortcuts", "StartMenuRoot", *signing])
     return created
 

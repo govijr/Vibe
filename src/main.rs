@@ -54,6 +54,8 @@ mod ui;
 mod updates;
 mod wake;
 mod workbench;
+#[cfg(windows)]
+mod windows_host;
 
 use std::{borrow::Cow, path::PathBuf};
 
@@ -140,13 +142,17 @@ pub fn open_main_window(workspace: PathBuf, restore: bool, cx: &mut App) {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 app_id: Some("dev.gx.app".into()),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Vibe".into()),
+                    title: Some("GX".into()),
                     appears_transparent: cfg!(target_os = "macos"),
                     traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.), px(12.))),
                 }),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| shell::Shell::new(workspace.clone(), restore, window, cx)),
+            |window, cx| {
+                #[cfg(windows)]
+                windows_host::enable_native_caption(window);
+                cx.new(|cx| shell::Shell::new(workspace.clone(), restore, window, cx))
+            },
         )
         .unwrap();
 }
