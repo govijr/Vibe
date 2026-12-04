@@ -1,7 +1,7 @@
 // Cloudflare Worker for the gx site: serves the built site from dist/ and
 // handles the waitlist and invite APIs. wrangler.jsonc routes /api/* here first; every
 // other path goes straight to the static assets.
-import { handleInvite } from '../api/invite'
+import { handleInvite, handlePublicDownload } from '../api/invite'
 import { handleWaitlist } from '../api/waitlist'
 
 interface Env {
@@ -20,6 +20,7 @@ export default {
       const cf = ((req as Request & { cf?: Cf }).cf ?? {}) as Cf
       return handleWaitlist(req, env.AGENTMAIL_API_KEY, { city: cf.city, region: cf.region, country: cf.country, timezone: cf.timezone })
     }
+    if (pathname === '/api/download' || pathname.startsWith('/api/download/')) return handlePublicDownload(req)
     if (pathname === '/api/invite' || pathname.startsWith('/api/invite/')) {
       return handleInvite(req, { secret: env.INVITE_SECRET, blocked: env.INVITE_BLOCKED })
     }

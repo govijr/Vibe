@@ -1,7 +1,7 @@
 import { defineConfig, loadEnv, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
-import { handleInvite } from './api/invite'
+import { handleInvite, handlePublicDownload } from './api/invite'
 import { handleWaitlist } from './api/waitlist'
 
 type Handler = (req: Request) => Promise<Response>
@@ -39,6 +39,7 @@ export default defineConfig(({ mode }) => {
   // loadEnv prefers the shell's values over site/.env.
   const api = siteApi({
     '/api/waitlist': (req) => handleWaitlist(req, env.AGENTMAIL_API_KEY),
+    '/api/download': handlePublicDownload,
     '/api/invite': (req) => handleInvite(req, { secret: env.INVITE_SECRET, blocked: env.INVITE_BLOCKED }),
   })
   return {

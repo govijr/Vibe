@@ -153,6 +153,31 @@ async function download(req: Request, platform: string): Promise<Response> {
   }
 }
 
+// Public downloads follow the current stable release without requiring a session.
+export async function handlePublicDownload(req: Request): Promise<Response> {
+  const { pathname } = new URL(req.url)
+  if (pathname === '/api/download') {
+    if (req.method !== 'GET') return json(405, { error: 'method not allowed' })
+    try {
+      const version = await latestVersion()
+      return json(200, { version, sizes: await fileSizes(version) })
+    } catch (error) {
+      console.error('[download] release metadata unavailable', error)
+      return json(502, { error: 'downloads unavailable' })
+    }
+  }
+  const platform = pathname.match(/^\/api\/download\/([a-z-]+)$/)?.[1]
+  if (!platform || !Object.hasOwn(FILES, platform)) return json(404, { error: 'not found' })
+  if (req.method !== 'GET') return json(405, { error: 'method not allowed' })
+  try {
+    const version = await latestVersion()
+    return redirect(`${RELEASES}/download/v${version}/${FILES[platform](version)}`)
+  } catch (error) {
+    console.error('[download] version check failed', error)
+    return redirect('/?error=download#downloads')
+  }
+}
+
 export async function handleInvite(req: Request, config: InviteConfig): Promise<Response> {
   const { pathname } = new URL(req.url)
   const secret = config.secret?.trim() ?? ''

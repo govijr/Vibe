@@ -1,11 +1,19 @@
 @import 'tailwindcss';
 
+@font-face {
+  font-family: 'Vibe Display';
+  src: url('/fonts/vibe-Medium.ttf') format('truetype');
+  font-weight: 500;
+  font-display: swap;
+}
+
+
 /* Tailwind theme for the gx site. Everything else is utilities in the components;
    this file only holds the design tokens, keyframes and a few element defaults. */
 
 @theme {
-  --font-sans: 'Geist Variable', -apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif;
-  --font-mono: 'Geist Mono Variable', ui-monospace, Menlo, monospace;
+  --font-sans: 'Inter', -apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  --font-mono: 'Inter', -apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif;
   --breakpoint-wide: 56.25rem; /* 900px */
 }
 
@@ -50,13 +58,13 @@
     color-scheme: dark;
   }
   :root[data-theme='light'] {
-    --paper: #f3f2ec;
-    --ink: #161814;
-    --muted: #6c7468;
-    --faint: #a9ada3;
-    --rule: #dddcd3;
-    --well: #e9e8e0;
-    --accent: #d0602c;
+    --paper: #fff;
+    --ink: #111;
+    --muted: #777;
+    --faint: #aaa;
+    --rule: #e5e5e5;
+    --well: #f6f6f6;
+    --accent: #111;
     --mark-filter: none;
     --mark-blend: multiply;
     color-scheme: light;
@@ -67,7 +75,7 @@
     -webkit-text-size-adjust: 100%;
   }
   body {
-    @apply bg-paper font-sans text-[17px] leading-[1.4] font-[330] tracking-[-0.01em] text-ink antialiased transition-colors duration-250 sm:text-[19px];
+    @apply bg-paper font-sans text-[17px] leading-[1.4] font-light tracking-[-0.01em] text-ink antialiased transition-colors duration-250 sm:text-[19px];
   }
   /* Tailwind's preflight gives buttons the default cursor; this page wants the hand. */
   button:not(:disabled),
@@ -136,3 +144,46 @@
     transform: scale(0.6);
   }
 }
+
+.landing {
+  font-size: 17px;
+  line-height: 1.5;
+}
+
+.wordmark {
+  font-family: 'Vibe Display', sans-serif;
+  font-size: clamp(76px, 16vw, 120px);
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: -0.04em;
+}
+
+.landing-link {
+  border-bottom: 1px solid #aaa;
+  padding-bottom: 3px;
+}
+
+.landing-link:hover {
+  border-color: #111;
+}
+
+.download-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 42px;
+  padding: 0 14px;
+  border: 1px solid #e0e0e0;
+  border-radius: 8px;
+  color: #111;
+  font-size: 13px;
+  text-decoration: none;
+  transition: background-color 150ms, border-color 150ms;
+}
+.platform-icon { width: 16px; height: 16px; flex: none; }
+.download-button .download-detail { color: #777; }
+.download-button:hover { background: #f5f5f5; border-color: #bbb; }
+.download-button-primary { background: #111; border-color: #111; color: #fff; }
+.download-button-primary .download-detail { color: #bcbcbc; }
+.download-button-primary:hover { background: #333; border-color: #333; }
+.download-button:focus-visible { outline: 2px solid #777; outline-offset: 3px; }

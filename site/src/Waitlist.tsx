@@ -70,7 +70,7 @@ export default function Waitlist() {
 
   return (
     <section className="mt-[110px] scroll-mt-20" id="waitlist">
-      <h2 className="m-0 font-normal text-ink">Sign up to secure your place in the waitlist</h2>
+      <h2 className="m-0 font-medium text-ink">Join the waitlist</h2>
       <form className="relative" onSubmit={submit} noValidate>
         <div className={`relative mt-[30px] flex w-full max-w-[460px] items-center gap-6 pb-3 ${fieldRow} ${state === 'error' ? 'border-accent hover:border-accent' : ''}`}>
           <label className="sr-only" htmlFor="waitlist-email">
