@@ -62,6 +62,12 @@ impl Render for Gx {
         } else {
             leaves.push((0, shell::Rect { x: 0., y: 0., w: chat_w, h: chat_h }));
         }
+        // Each pane's place within this view, for dragging one onto another.
+        if host {
+            self.chat_pane_rects = leaves.iter().map(|(id, r)| (*id, shell::Rect { x: chat_x + r.x, ..*r })).collect();
+        } else {
+            self.chat_pane_rects.clear();
+        }
         let own_w = leaves.iter().find(|l| l.0 == 0).map(|l| l.1.w).unwrap_or(chat_w);
         let own_rect = leaves.iter().find(|l| l.0 == 0).map(|l| l.1)
             .unwrap_or(shell::Rect { x: 0., y: 0., w: chat_w, h: chat_h });
@@ -129,9 +135,12 @@ impl Render for Gx {
                 linear_color_stop(page_alpha(1.), 0.62),
             ))))
             .when(self.bench.doc.is_none(), |d| d.children(self.render_selection_bar(cx)))
-            // Run lives bottom left, opposite the pickers.
-            .when(host && self.active_tool_tab().is_none(), |d| d.child(div().absolute().left(px(14.)).bottom(px(12.)).child(self.render_run_controls(cx))))
-            .when(self.active_tool_tab().is_none(), |d| d.child(
+            // Run lives bottom left, opposite the pickers. A split chat has
+            // its own folder and Run targets, and an open file its own tools.
+            .when(self.active_tool_tab().is_none() && self.bench.doc.is_none(), |d| {
+                d.child(div().absolute().left(px(14.)).bottom(px(12.)).child(self.render_run_controls(cx)))
+            })
+            .when(self.active_tool_tab().is_none() && self.bench.doc.is_none(), |d| d.child(
                 div()
                     .absolute()
                     .right(px(14.))
@@ -290,6 +299,22 @@ impl Render for Gx {
                         this.split_chat(axis, window, cx);
                     }))
                 };
+                let grip = self
+                    .topbar_icon("pane-drag", "icons/grip.svg", false, false)
+                    .cursor(CursorStyle::OpenHand)
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.chat_focus = id;
+                        match this.split_chats.iter().find(|(c, _)| *c == id) {
+                            Some((_, g)) => {
+                                let f = g.read(cx).focus.clone();
+                                window.focus(&f);
+                            }
+                            None => window.focus(&this.focus),
+                        }
+                        this.chat_pane_drag = Some(ChatPaneDrag { id, start: ev.position, target: None, active: false });
+                        cx.stop_propagation();
+                        cx.notify();
+                    }));
                 let mut el = div()
                     .id(ElementId::NamedInteger("pane-controls".into(), id))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -306,14 +331,18 @@ impl Render for Gx {
                             cx.notify();
                         }
                     }))
+                    .child(grip)
                     .child(split(self, "pane-split-right", "icons/split-right.svg", shell::Axis::Row))
                     .child(split(self, "pane-split-down", "icons/split-down.svg", shell::Axis::Column));
-                if id != 0 {
-                    el = el.child(self.topbar_icon("pane-close", "icons/close.svg", false, false).on_click(cx.listener(move |this, _, _, cx| {
+                el = el.child(self.topbar_icon("pane-close", "icons/close.svg", false, false).on_click(cx.listener(move |this, _, _, cx| {
+                    if id == 0 {
+                        // The first pane is the workspace itself.
+                        cx.emit(shell::ShellEvent::ClosePane);
+                    } else {
                         this.close_chat(id);
-                        cx.notify();
-                    })));
-                }
+                    }
+                    cx.notify();
+                })));
                 pane_controls.push(el.into_any_element());
             }
         }
@@ -367,7 +396,9 @@ impl Render for Gx {
             .child(center)
             .children(right_el)
             .when(host, |d| d.child(self.render_topbar((chat_x, chat_w), cx)))
+            .when(host, |d| d.children(self.render_chat_pane_drag()))
             .children(pane_controls)
+            .children(self.render_link_menu(cx))
             .when(host && cx.has_active_drag(), |d| d.child(self.render_drop_zones(38., ((chat_x + own_rect.x) / z, own_rect.y / z + 38., own_w / z), cx)))
             .when(self.sidebar, |d| d.child(self.render_sidebar(cx)))
             .when(self.palette.is_some(), |d| d.child(self.render_palette(cx)))

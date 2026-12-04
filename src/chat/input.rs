@@ -482,6 +482,9 @@ impl Gx {
     }
 
     pub(crate) fn escape(&mut self) {
+        if self.link_menu.take().is_some() {
+            return;
+        }
         if self.model_menu || (self.sidebar && !self.history_docked()) || self.mode_menu || self.access_menu || self.run.menu {
             self.run.menu = false;
             self.access_menu = false;
@@ -568,6 +571,21 @@ impl Gx {
             cx.notify();
             return;
         }
+        if let Some(drag) = self.chat_pane_drag.clone() {
+            if ev.dragging() {
+                let dx = f32::from(ev.position.x) - f32::from(drag.start.x);
+                let dy = f32::from(ev.position.y) - f32::from(drag.start.y);
+                let active = drag.active || dx * dx + dy * dy >= 16.;
+                let target = if active { self.chat_pane_at(ev.position) } else { None };
+                if let Some(drag) = self.chat_pane_drag.as_mut() {
+                    drag.active = active;
+                    drag.target = target;
+                }
+                cx.notify();
+                return;
+            }
+            self.chat_pane_drag = None;
+        }
         if let Some((path, axis, area)) = self.chat_drag.clone() {
             if ev.dragging() {
                 let r = match axis {
@@ -603,7 +621,16 @@ impl Gx {
         }
     }
 
-    pub(crate) fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_mouse_up(&mut self, ev: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(drag) = self.chat_pane_drag.take() {
+            if drag.active {
+                let target = drag.target.or_else(|| self.chat_pane_at(ev.position));
+                if let Some(target) = target.filter(|target| *target != drag.id) {
+                    self.chat_tree.swap(drag.id, target);
+                    cx.notify();
+                }
+            }
+        }
         self.editor.selecting = false;
         if std::mem::take(&mut self.selection.dragging) {
             // The selection's buttons appear once the drag ends.

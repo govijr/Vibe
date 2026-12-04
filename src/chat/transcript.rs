@@ -204,10 +204,11 @@ impl Gx {
         let view = cx.entity().downgrade();
         let paragraph = InteractiveText::new(ElementId::Name(format!("p-{t}-{item}-{b}").into()), styled).on_click(ranges, move |ix, window, cx| {
             let external = window.modifiers().secondary();
+            let position = window.mouse_position();
             view.update(cx, |this, cx| {
                 // The end of a drag over the link, not a click on it.
                 if this.selection.span().is_none() {
-                    this.open_link(&targets[ix], external, cx);
+                    this.open_link(&targets[ix], external, position, cx);
                 }
             })
             .ok();
@@ -225,14 +226,61 @@ impl Gx {
         row(el, None)
     }
 
-    /// Web pages open in gx's browser, or outside it with `external`.
-    pub(crate) fn open_link(&mut self, url: &str, external: bool, cx: &mut Context<Self>) {
-        if external || !url.starts_with("http") {
+    /// A link opens a small menu: in gx's browser, in the default browser,
+    /// or copied. ⌘-click keeps the old shortcut to the default browser.
+    pub(crate) fn open_link(&mut self, url: &str, external: bool, position: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        if external {
             cx.open_url(url);
-        } else {
-            self.show_in_browser(url, cx);
+            cx.notify();
+            return;
+        }
+        self.model_menu = false;
+        self.mode_menu = false;
+        self.access_menu = false;
+        self.run.menu = false;
+        let menu = LinkMenu { url: url.to_string(), position };
+        if !self.on_host(cx, |host, _| host.link_menu = Some(menu.clone())) {
+            self.link_menu = Some(menu);
         }
         cx.notify();
+    }
+
+    /// The link menu itself, opened where the link was clicked.
+    pub(crate) fn render_link_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.link_menu.as_ref()?;
+        let web = menu.url.starts_with("http://") || menu.url.starts_with("https://");
+        let mut panel = menu_panel()
+            .id("link-menu")
+            .w(px(190.))
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.link_menu = None;
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+        if web {
+            panel = panel.child(menu_row("link-open-app".into(), false).child("Open in app").on_click(cx.listener(|this, _, _, cx| {
+                if let Some(menu) = this.link_menu.take() {
+                    this.show_in_browser(&menu.url, cx);
+                }
+                cx.notify();
+            })));
+        }
+        panel = panel
+            .child(menu_row("link-open-browser".into(), false).child(if web { "Open in Browser" } else { "Open" }).on_click(cx.listener(|this, _, _, cx| {
+                if let Some(menu) = this.link_menu.take() {
+                    cx.open_url(&menu.url);
+                }
+                cx.notify();
+            })))
+            .child(menu_row("link-copy".into(), false).child("Copy link").on_click(cx.listener(|this, _, _, cx| {
+                if let Some(menu) = this.link_menu.take() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(menu.url));
+                    this.flash = Some(("Link copied".into(), Instant::now()));
+                }
+                cx.notify();
+            })));
+        Some(gpui::deferred(gpui::anchored().position(menu.position).snap_to_window().child(panel)).with_priority(2).into_any_element())
     }
 
     /// Open `url` in the browser panel; a split-off chat uses its workspace's.

@@ -182,4 +182,34 @@ impl Gx {
                 d.child(div().absolute().top(px(4.)).right(px(4.)).size(px(5.)).rounded_full().bg(rgb(ACCENT)))
             })
     }
+
+    /// The chat pane under a point in the window, while one is dragged.
+    pub(crate) fn chat_pane_at(&self, position: gpui::Point<gpui::Pixels>) -> Option<u64> {
+        let x = f32::from(position.x) - f32::from(self.pane.origin.x);
+        let y = f32::from(position.y) - f32::from(self.pane.origin.y);
+        self.chat_pane_rects
+            .iter()
+            .find(|(_, r)| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
+            .map(|(id, _)| *id)
+    }
+
+    /// A tinted border where a dragged chat pane would land.
+    pub(crate) fn render_chat_pane_drag(&self) -> Option<AnyElement> {
+        let drag = self.chat_pane_drag.as_ref().filter(|drag| drag.active)?;
+        let target = drag.target.filter(|target| *target != drag.id)?;
+        let r = self.chat_pane_rects.iter().find(|(id, _)| *id == target).map(|(_, r)| *r)?;
+        Some(
+            div()
+                .absolute()
+                .left(px(r.x))
+                .top(px(r.y))
+                .w(px(r.w))
+                .h(px(r.h))
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(ACCENT))
+                .bg(rgba(0x4a6cf71f))
+                .into_any_element(),
+        )
+    }
 }
