@@ -17,7 +17,7 @@ impl Gx {
         self.tick_code_search(cx);
         self.tick_workbench(cx);
         self.tick_terminal(cx);
-        self.tick_run();
+        self.tick_run(cx);
         let mut changed = self.tick_auth() | self.tick_reconnect();
         let login_due = self.tick_remote_login(cx);
         let (checkpoints_changed, checkpoint_due) = self.tick_checkpoints(cx);

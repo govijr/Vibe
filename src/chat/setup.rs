@@ -150,6 +150,10 @@ impl Gx {
             side_task: None,
         };
         gx._subscriptions = vec![
+            cx.on_app_quit(|this, _| {
+                this.end_previews();
+                async {}
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_active = window.is_window_active();
                 // Catch up on what the background skipped (git status, say).
