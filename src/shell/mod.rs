@@ -23,6 +23,7 @@
 //! the switcher fills whichever pane has the keyboard.
 
 mod agent_inbox;
+mod automation;
 mod cycler;
 mod git;
 mod helpers;
@@ -70,6 +71,7 @@ pub enum ShellEvent {
     ToggleInbox,
     /// Something else is opening in the inbox's place.
     CloseInbox,
+    OpenHistoryChat { agent: String, session: String, cwd: String, split: Option<u64> },
     /// ⌃Tab / ⌃⇧Tab: step through the open workspaces.
     CycleWorkspace { back: bool },
     /// The workspace cards, with the current one picked (the button).
@@ -264,6 +266,11 @@ impl Node {
 
 /// Width of the line between panes.
 const GAP: f32 = 1.;
+
+/// Drawing order for window-wide overlays (the switcher, the workspace
+/// cards). Deferred draws paint after the normal tree, so the overlays are
+/// deferred too; above the sidebars and drag handles, so they cover them.
+const OVERLAY_PRIORITY: usize = 5;
 
 pub struct Shell {
     views: Vec<View>,

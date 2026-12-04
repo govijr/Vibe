@@ -55,9 +55,13 @@ impl Shell {
 
     /// Whether a chat is working (or saving edits) in this folder right now.
     pub(super) fn folder_busy(&self, path: &Path, cx: &gpui::App) -> bool {
-        self.views.iter().filter(|v| v.machine.is_none() && v.path == path).any(|v| {
+        self.views.iter().filter(|v| v.machine.is_none()).any(|v| {
             let g = v.gx.read(cx);
-            g.busy() || g.has_unsettled_file_edits()
+            (g.workspace == path && (g.busy() || g.has_unsettled_file_edits()))
+                || g.split_chats.iter().any(|(_, chat)| {
+                    let chat = chat.read(cx);
+                    chat.workspace == path && chat.busy()
+                })
         })
     }
 
@@ -82,7 +86,17 @@ impl Shell {
     /// `from` (a checkout of it) is on, or the project's own. `why` is shown
     /// in the new chat.
     pub(super) fn new_task(&mut self, project: PathBuf, from: Option<PathBuf>, why: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_task_with_reply(project, from, why, window, cx, None);
+    }
+
+    pub(super) fn new_task_with_reply(
+        &mut self, project: PathBuf, from: Option<PathBuf>, why: Option<String>,
+        window: &mut Window, cx: &mut Context<Self>, reply: Option<std::sync::mpsc::Sender<Result<serde_json::Value, String>>>,
+    ) {
         if self.working.is_some() {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err("A workspace operation is already in progress.".into()));
+            }
             return;
         }
         self.working = Some("Creating a worktree…".into());
@@ -92,9 +106,9 @@ impl Shell {
         let task = cx.background_executor().spawn(async move { create_worktree(&project, from.as_deref().unwrap_or(&project)) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            this.update_in(cx, |this, window, cx| {
+            let result = this.update_in(cx, |this, window, cx| {
                 this.working = None;
-                match result {
+                let outcome = match result {
                     Ok(path) => {
                         this.refresh_tasks(cx);
                         this.activate_path(path, window, cx);
@@ -104,6 +118,7 @@ impl Shell {
                                 cx.notify();
                             });
                         }
+                        Ok(serde_json::json!({"workspace": this.focused}))
                     }
                     Err(e) => {
                         // Started from a pane, the switcher isn't open to show it.
@@ -116,12 +131,16 @@ impl Shell {
                                 });
                             }
                         }
-                        this.error = Some(e);
+                        this.error = Some(e.clone());
+                        Err(e)
                     }
-                }
+                };
                 cx.notify();
-            })
-            .ok();
+                outcome
+            }).map_err(|e| e.to_string()).and_then(|result| result);
+            if let Some(reply) = reply {
+                let _ = reply.send(result);
+            }
         })
         .detach();
     }

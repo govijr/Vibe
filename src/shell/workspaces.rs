@@ -69,7 +69,7 @@ impl Shell {
         let real_folder = workspace.is_dir() && workspace != Path::new("/");
         if restored {
             // A folder named on the command line opens beside what came back.
-            let named = std::env::args().nth(1).is_some();
+            let named = crate::EXPLICIT_WORKSPACE.load(std::sync::atomic::Ordering::Relaxed);
             let open = shell.views.iter().any(|v| v.machine.is_none() && v.path == workspace);
             if named && real_folder && !open {
                 shell.activate_path(workspace.clone(), window, cx);
@@ -148,6 +148,9 @@ impl Shell {
                     // A pinned inbox stays open beside whatever else opens.
                     ShellEvent::CloseInbox if this.inbox.is_some() && !sidebar_pinned(Sidebar::Inbox) => this.close_inbox(window, cx),
                     ShellEvent::CloseInbox => {}
+                    ShellEvent::OpenHistoryChat { agent, session, cwd, split } => {
+                        this.open_history_chat(id, *split, (agent, session, cwd), window, cx);
+                    }
                     ShellEvent::OpenProject(path) => this.open_local_project(id, path.clone(), window, cx),
                     ShellEvent::NewBlankWorkspace => this.new_blank_workspace(id, window, cx),
                     ShellEvent::SelectMachine(host) => {
@@ -230,10 +233,11 @@ impl Shell {
     /// Stop drawing a view that left the layout; it keeps working.
     pub(super) fn hide(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(v) = self.view(id) {
-            v.gx.update(cx, |gx, _| {
-                gx.shown = false;
-                gx.browser.hide();
-                gx.browser.release_focus();
+            v.gx.update(cx, |gx, cx| {
+                gx.hide_chat_view();
+                for (_, chat) in &gx.split_chats {
+                    chat.update(cx, |chat, _| chat.hide_chat_view());
+                }
             });
         }
     }
@@ -290,7 +294,7 @@ impl Shell {
             .views
             .iter()
             .filter(|v| v.path == path && v.machine.is_none())
-            .max_by_key(|v| (shown.contains(&v.id), v.gx.read(cx).busy()))
+            .max_by_key(|v| (shown.contains(&v.id), v.gx.read(cx).has_busy_chat(cx)))
             .map(|v| v.id);
         let id = existing.unwrap_or_else(|| self.open_view(path, None, window, cx));
         self.show(id, window, cx);
@@ -330,7 +334,7 @@ impl Shell {
         let (path, machine, busy) = match self.view(id) {
             Some(v) => {
                 let view = v.gx.read(cx);
-                (v.path.clone(), v.machine.clone(), view.busy() || view.has_unsettled_file_edits())
+                (v.path.clone(), v.machine.clone(), view.has_busy_chat(cx) || view.has_unsettled_file_edits())
             }
             None => return,
         };
@@ -369,11 +373,14 @@ impl Shell {
         }
         self.hide(id, cx);
         if self.layout.contains(id) {
-            if let Some(other) = self.views.iter().rev().find(|v| v.id != id).map(|v| v.id) {
-                self.layout.replace(id, other);
-                if self.focused == id {
-                    self.set_focus(other, window, cx);
-                }
+            if let Some(layout) = self.layout.clone().remove(id) {
+                self.layout = layout;
+                self.zoomed = self.zoomed && self.shown_ids().len() > 1;
+            } else if let Some(other) = self.views.iter().rev().find(|v| v.id != id) {
+                self.layout = Node::Leaf(other.id);
+            }
+            if self.focused == id {
+                self.set_focus(self.shown_ids()[0], window, cx);
             }
         }
         self.views.retain(|v| v.id != id);
