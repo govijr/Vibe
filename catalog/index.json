@@ -8,6 +8,7 @@
       "reviewed": true,
       "needs": ["python3", "xcrun"],
       "files": ["extensions/ios-simulator/server.py"],
+      "icon": "extensions/ios-simulator/icon.svg",
       "server": { "command": "python3", "args": ["{dir}/server.py"] },
       "panel": { "command": "python3", "args": ["{dir}/server.py", "--panel", "{port}"] }
     },
