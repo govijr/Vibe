@@ -74,8 +74,24 @@ struct Live {
     /// Whether its page has been opened in the browser panel.
     opened: bool,
     last_probe: Option<Instant>,
+    /// A loopback HTTP(S) page Run discovered for this process.
+    local_url: Option<String>,
     /// A `run_app` call waiting for the first seconds of output.
     reply: Option<Reply>,
+}
+
+struct Sharing {
+    requested: Instant,
+    state: ShareState,
+    tunnel: Option<crate::share::TunnelHandle>,
+    url: Option<String>,
+}
+
+enum ShareState {
+    WaitingForServer(PathBuf),
+    Connecting,
+    Ready,
+    Failed(String),
 }
 
 #[derive(Default)]
@@ -88,6 +104,8 @@ pub struct Runner {
     targets: Vec<Target>,
     scanned: Option<Instant>,
     live: HashMap<String, Live>,
+    /// Public links explicitly started from the Run menu.
+    sharing: HashMap<String, Sharing>,
     /// Target name, exit code and last output, when a run crashed.
     failed: Option<(String, Option<i32>, String)>,
     /// How many page errors the user has already sent to the agent.
@@ -169,33 +187,50 @@ fn find_url(output: &str) -> Option<String> {
             }
         }
     }
-    let (i, _) = best?;
-    let url: String = output[i..]
+    let (i, prefix) = best?;
+    let suffix: String = output[i + prefix.len()..]
         .chars()
         .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
         .collect();
-    let url = url.trim_end_matches(['.', ';']).replace("0.0.0.0", "localhost");
+    let url = format!("{prefix}{}", suffix.trim_end_matches(['.', ';']));
+    let url = url.replacen("http://0.0.0.0:", "http://127.0.0.1:", 1);
     // Needs at least a digit of port.
-    url.split(':').nth(2).filter(|p| p.starts_with(|c: char| c.is_ascii_digit())).map(|_| url.clone())
+    suffix.starts_with(|c: char| c.is_ascii_digit()).then_some(url)
 }
 
 /// Whether something accepts connections at the URL's host and port.
 fn answers(url: &str) -> bool {
-    let rest = url.split("://").nth(1).unwrap_or(url);
-    let host_port = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) if !h.is_empty() && !h.ends_with(':') => (h, p.parse::<u16>().ok()),
-        _ => (host_port, None),
-    };
-    let port = port.unwrap_or(if url.starts_with("https") { 443 } else { 80 });
-    let addrs: Vec<SocketAddr> = match host.trim_matches(['[', ']']) {
-        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" => {
-            vec![SocketAddr::from(([127, 0, 0, 1], port)), SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], port))]
-        }
-        // Not a local server: nothing to wait for.
+    let Ok(url) = url::Url::parse(url) else { return false };
+    let Some(port) = url.port_or_known_default() else { return !is_loopback_url(url.as_str()) };
+    let ipv4 = SocketAddr::from(([127, 0, 0, 1], port));
+    let ipv6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+    let addrs: &[_] = match url.host_str() {
+        Some("localhost") => &[ipv4, ipv6],
+        Some("127.0.0.1" | "0.0.0.0") => &[ipv4],
+        Some("[::1]") => &[ipv6],
         _ => return true,
     };
     addrs.iter().any(|a| TcpStream::connect_timeout(a, Duration::from_millis(40)).is_ok())
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else { return false };
+    matches!(parsed.scheme(), "http" | "https")
+        && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "0.0.0.0" | "[::1]"))
+}
+
+fn may_share(target: &Target, live: Option<&Live>, sharing: Option<&Sharing>) -> bool {
+    if sharing.is_some() || live.is_some_and(|live| live.local_url.is_some())
+        || target.url.as_deref().is_some_and(is_loopback_url)
+    {
+        return true;
+    }
+    matches!(target.kind.as_deref(), Some(
+        "Vite" | "Next.js" | "Nuxt" | "Remix" | "SvelteKit" | "Astro" | "Angular" | "Gatsby"
+        | "Create React App" | "Express" | "Fastify" | "Hono" | "Koa" | "Django" | "FastAPI"
+        | "Flask" | "Gradio" | "Streamlit" | "Phoenix" | "Rails" | "Static site" | "Rust server"
+        | "Deno" | "Node" | "NestJS" | "Go" | "Python" | "Docker Compose"
+    ))
 }
 
 impl Gx {
@@ -216,7 +251,7 @@ impl Gx {
         };
         self.stop_target(&t.name);
         let tab = self.spawn_command_tab(&t.command)?;
-        self.run.live.insert(t.name.clone(), Live { tab, started: Instant::now(), opened: false, last_probe: None, reply: None });
+        self.run.live.insert(t.name.clone(), Live { tab, started: Instant::now(), opened: false, last_probe: None, local_url: None, reply: None });
         if self.run.failed.as_ref().is_some_and(|(n, ..)| *n == t.name) {
             self.run.failed = None;
         }
@@ -224,6 +259,7 @@ impl Gx {
     }
 
     fn stop_target(&mut self, name: &str) {
+        self.stop_sharing(name);
         if let Some(live) = self.run.live.remove(name) {
             self.interrupt_tab(live.tab);
             if let Some(reply) = live.reply {
@@ -246,6 +282,7 @@ impl Gx {
         for n in names {
             self.stop_target(&n);
         }
+        self.run.sharing.clear();
     }
 
     fn reload_run_config(&mut self) {
@@ -256,7 +293,7 @@ impl Gx {
     }
 
     /// Called every frame from `tick`.
-    pub fn tick_run(&mut self) {
+    pub fn tick_run(&mut self, cx: &mut Context<Self>) {
         if self.remote_host.is_some() {
             return;
         }
@@ -274,6 +311,7 @@ impl Gx {
         for name in names {
             self.tick_target(&name);
         }
+        self.tick_sharing(cx);
     }
 
     /// How soon `tick_run` has something to do: probing a starting server
@@ -301,6 +339,7 @@ impl Gx {
         };
         if exited {
             let live = self.run.live.remove(name).unwrap();
+            self.stop_sharing(name);
             // 130 is Ctrl-C: stopped on purpose, not a crash.
             if code != Some(0) && code != Some(130) {
                 self.run.failed = Some((name.to_string(), code, output.clone()));
@@ -315,11 +354,14 @@ impl Gx {
         let live = self.run.live.get_mut(name).unwrap();
         let elapsed = live.started.elapsed();
         let mut open = None;
-        if !live.opened && elapsed < URL_WAIT {
+        if !live.opened && (elapsed < URL_WAIT || self.run.sharing.contains_key(name)) {
             let due = live.last_probe.is_none_or(|t| t.elapsed() >= Duration::from_millis(400));
             if let Some(url) = url.or_else(|| find_url(&output)).filter(|_| due) {
                 live.last_probe = Some(Instant::now());
                 if answers(&url) {
+                    if is_loopback_url(&url) {
+                        live.local_url = Some(url.clone());
+                    }
                     live.opened = true;
                     open = Some(url);
                 }
@@ -403,6 +445,94 @@ impl Gx {
                 .into(),
             Vec::new(),
         );
+    }
+
+    /// Start a public preview for a local HTTP target, starting the target if
+    /// needed. The route is opt-in because anyone with its URL can reach it.
+    fn start_sharing(&mut self, name: &str) {
+        self.reload_run_config();
+        if !self.run.targets.iter().any(|target| same_name(&target.name, name)) {
+            self.show_flash(format!("No Run target named \"{name}\"."));
+            return;
+        }
+        let Some(cloudflared) = crate::platform::executable("cloudflared") else {
+            self.show_flash(if cfg!(target_os = "macos") {
+                "Install cloudflared with brew install cloudflared, then retry Share."
+            } else {
+                "Install cloudflared and add it to PATH, then retry Share."
+            });
+            return;
+        };
+        if !self.is_live(name) {
+            if let Err(error) = self.start_target(name) {
+                self.show_flash(error);
+                return;
+            }
+        }
+        self.run.sharing.insert(name.to_string(), Sharing {
+            requested: Instant::now(),
+            state: ShareState::WaitingForServer(cloudflared),
+            tunnel: None,
+            url: None,
+        });
+    }
+
+    fn stop_sharing(&mut self, name: &str) -> bool {
+        self.run.sharing.remove(name).is_some()
+    }
+
+    fn copy_share_link(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(url) = self.run.sharing.get(name).and_then(|share| share.url.clone()) else { return };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+        self.show_flash("Preview link copied".to_string());
+    }
+
+    fn activate_share_action(&mut self, name: &str, cx: &mut Context<Self>) {
+        match self.run.sharing.get(name).map(|share| &share.state) {
+            Some(ShareState::Ready) => self.copy_share_link(name, cx),
+            Some(ShareState::WaitingForServer(_) | ShareState::Connecting) => { self.stop_sharing(name); }
+            Some(ShareState::Failed(_)) | None => self.start_sharing(name),
+        }
+    }
+
+    /// Resolve requested shares once Run has found a responding loopback
+    /// server, then keep their tunnel workers' events reflected in the menu.
+    fn tick_sharing(&mut self, cx: &mut Context<Self>) {
+        for (name, share) in &mut self.run.sharing {
+            if let ShareState::WaitingForServer(cloudflared) = &share.state {
+                if let Some(url) = self.run.live.get(name).and_then(|live| live.local_url.as_deref()) {
+                    share.state = match crate::share::TunnelHandle::start(cloudflared, url) {
+                        Ok(tunnel) => {
+                            share.tunnel = Some(tunnel);
+                            ShareState::Connecting
+                        }
+                        Err(error) => ShareState::Failed(error),
+                    };
+                    cx.notify();
+                } else if share.requested.elapsed() >= URL_WAIT {
+                    share.state = ShareState::Failed("Couldn't find a responding local HTTP server. Set a local URL in the Run target and try again.".into());
+                    cx.notify();
+                }
+            }
+            if let Some(event) = share.tunnel.as_mut().and_then(crate::share::TunnelHandle::poll) {
+                match event {
+                    crate::share::Event::Ready(url) => {
+                        share.url = Some(url);
+                        share.state = ShareState::Ready;
+                    }
+                    crate::share::Event::Failed(error) => {
+                        share.tunnel = None;
+                        share.url = None;
+                        share.state = ShareState::Failed(error);
+                    }
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn end_previews(&mut self) {
+        self.run.sharing.clear();
     }
 
     /// `run_configure` and `run_app` from the agent.
@@ -591,50 +721,124 @@ impl Gx {
     }
 
     fn render_run_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut panel = menu_panel().w(px(290.)).on_mouse_down_out(cx.listener(|this, _, _, cx| {
+        let mut panel = menu_panel().w(px(370.)).on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.run.menu = false;
             cx.notify();
         }));
         for (i, t) in self.run.targets.iter().enumerate() {
             let live = self.is_live(&t.name);
-            let name = t.name.clone();
+            let live_state = self.run.live.get(&t.name);
+            let sharing = self.run.sharing.get(&t.name);
+            let can_share = may_share(t, live_state, sharing);
             let place = t.url.clone().unwrap_or_else(|| t.command.clone());
             let detail = match &t.kind {
                 Some(k) => format!("{k} · {place}"),
                 None => place,
             };
-            panel = panel.child(
-                menu_row(ElementId::NamedInteger("run-target".into(), i as u64), false)
-                    .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .child(div().w(px(10.)).flex().justify_center().child(if live { live_dot().into_any_element() } else { play_icon(FAINT).into_any_element() }))
-                    .child(
+            let mut details = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().text_color(rgb(INK)).font_weight(FontWeight::MEDIUM).child(t.name.clone()))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(detail),
+                );
+            if let Some(share) = sharing {
+                let status = match &share.state {
+                    ShareState::WaitingForServer(_) => "Waiting for the local server…".to_string(),
+                    ShareState::Connecting => "Connecting to Cloudflare…".to_string(),
+                    ShareState::Ready => share.url.clone().unwrap_or_else(|| "Shared".into()),
+                    ShareState::Failed(error) => format!("Share failed · {error}"),
+                };
+                details = details.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(if matches!(&share.state, ShareState::Ready) { 0x25834a } else { MUTED }))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(status),
+                );
+            }
+            let target_name = t.name.clone();
+            let mut row = menu_row(ElementId::NamedInteger("run-target".into(), i as u64), false)
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .child(div().w(px(10.)).flex().justify_center().child(if live { live_dot().into_any_element() } else { play_icon(FAINT).into_any_element() }))
+                .child(details)
+                .child(div().text_size(px(11.)).text_color(rgb(if live { INK } else { MUTED })).child(if live { "Stop" } else { "Run" }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.is_live(&target_name) {
+                        this.stop_target(&target_name);
+                    } else if let Err(e) = this.start_target(&target_name) {
+                        this.show_flash(e);
+                    }
+                    cx.notify();
+                }));
+            if can_share {
+                let button_label = match sharing.map(|share| &share.state) {
+                    None => "Share",
+                    Some(ShareState::WaitingForServer(_) | ShareState::Connecting) => "Cancel",
+                    Some(ShareState::Ready) => "Copy",
+                    Some(ShareState::Failed(_)) => "Retry",
+                };
+                let action_name = t.name.clone();
+                let action = cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.activate_share_action(&action_name, cx);
+                    cx.notify();
+                });
+                let button = div()
+                    .id(ElementId::NamedInteger("run-share".into(), i as u64))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_size(px(10.5))
+                    .text_color(rgb(if matches!(sharing.map(|share| &share.state), Some(ShareState::Ready)) { 0x25834a } else { INK }))
+                    .hover(|s| s.bg(rgb(HOVER_BG)))
+                    .cursor_pointer()
+                    .child(button_label)
+                    .on_click(action);
+                row = row.child(button);
+                if matches!(sharing.map(|share| &share.state), Some(ShareState::Ready)) {
+                    let stop_name = t.name.clone();
+                    row = row.child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_color(rgb(INK)).font_weight(FontWeight::MEDIUM).child(t.name.clone()))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(MUTED))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(detail),
-                            ),
-                    )
-                    .child(div().text_size(px(11.)).text_color(rgb(if live { INK } else { MUTED })).child(if live { "Stop" } else { "Run" }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.is_live(&name) {
-                            this.stop_target(&name);
-                        } else if let Err(e) = this.start_target(&name) {
-                            this.show_flash(e);
-                        }
-                        cx.notify();
-                    })),
+                            .id(ElementId::NamedInteger("run-share-stop".into(), i as u64))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .text_size(px(10.5))
+                            .text_color(rgb(MUTED))
+                            .hover(|s| s.bg(rgb(HOVER_BG)))
+                            .cursor_pointer()
+                            .child("End")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.stop_sharing(&stop_name);
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
+            panel = panel.child(row);
+        }
+        if !self.run.sharing.is_empty() {
+            panel = panel.child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_size(px(10.))
+                    .text_color(rgb(MUTED))
+                    .child("Anyone with the link can access this preview until you end it."),
             );
         }
         let all_live = self.run.live.len() == self.run.targets.len();
