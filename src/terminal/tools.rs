@@ -135,3 +135,64 @@ impl Gx {
         true
     }
 }
+
+impl Gx {
+    pub(crate) fn automation_terminal(&mut self, method: &str, args: &Value) -> crate::automation::Result<Value> {
+        use serde_json::json;
+
+        Ok(match method {
+            "terminal_list" => json!({
+                "active": self.term.active_id(),
+                "tabs": self.term.tabs.iter().map(|tab| json!({
+                    "id": tab.id, "title": tab.title, "command": tab.command, "exited": tab.exited,
+                    "exit_code": tab.exit_code, "remote": tab.remote.is_some()
+                })).collect::<Vec<_>>()
+            }),
+            "terminal_read" => {
+                let tab = self.term.pick(args)?;
+                let lines = args["lines"].as_u64().unwrap_or(200).clamp(1, 5000) as usize;
+                let output = tab.text(lines);
+                let mut start = output.len().saturating_sub(1_000_000);
+                while !output.is_char_boundary(start) {
+                    start += 1;
+                }
+                json!({"tab": tab.id, "exited": tab.exited, "exit_code": tab.exit_code,
+                       "text": &output[start..], "truncated": start > 0})
+            }
+            "terminal_open" | "terminal_split" => {
+                self.make_room(crate::docks::Tool::Terminal);
+                let axis = (method == "terminal_split").then(|| {
+                    if args["direction"] == "down" { crate::shell::Axis::Column } else { crate::shell::Axis::Row }
+                });
+                self.open_terminal_tab(rand::random(), axis);
+                if let Some(error) = &self.term.error {
+                    return Err(error.clone());
+                }
+                json!({"tab": self.term.active_id()})
+            }
+            "terminal_start" => {
+                let command = crate::automation::string(args, "command")?.trim();
+                if command.is_empty() {
+                    return Err("command is empty".into());
+                }
+                self.make_room(crate::docks::Tool::Terminal);
+                json!({"tab": self.spawn_command_tab(command)?})
+            }
+            "terminal_close" | "terminal_focus" | "terminal_interrupt" => {
+                let tab = self.term.pick(args)?.id;
+                match method {
+                    "terminal_close" => self.close_terminal_tab(self.term.index_of(tab).unwrap()),
+                    "terminal_interrupt" => self.interrupt_tab(tab),
+                    _ => {
+                        self.make_room(crate::docks::Tool::Terminal);
+                        self.term.open = true;
+                        self.term.focused = true;
+                        self.term.focus_session(tab);
+                    }
+                }
+                json!({"tab": tab})
+            }
+            _ => return Err(format!("Unknown terminal operation {method}")),
+        })
+    }
+}

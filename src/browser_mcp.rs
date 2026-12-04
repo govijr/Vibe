@@ -458,7 +458,7 @@ fn discover_with(query: &str, desktop: Option<&Desktop>) -> Value {
     out
 }
 
-fn catalog() -> Vec<Value> {
+pub(crate) fn catalog() -> Vec<Value> {
     let obj = |props: Value, required: &[&str]| json!({"type": "object", "properties": props, "required": required});
     vec![
         json!({

@@ -7,13 +7,30 @@
   font-display: swap;
 }
 
+@font-face {
+  font-family: "Serein";
+  src: url('/fonts/Serein-Regular.woff2') format('woff2');
+  font-weight: 600;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "mono";
+  src: url('/fonts/VibeMono.woff2') format('woff2');
+  font-weight: 600;
+  font-display: swap;
+}
+
+.ono {
+  font-family: "mono"
+}
 
 /* Tailwind theme for the gx site. Everything else is utilities in the components;
    this file only holds the design tokens, keyframes and a few element defaults. */
 
 @theme {
-  --font-sans: 'Inter', -apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif;
-  --font-mono: 'Inter', -apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  --font-sans: 'Serein', -apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  --font-mono: 'Serein', -apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif;
   --breakpoint-wide: 56.25rem; /* 900px */
 }
 
@@ -75,7 +92,7 @@
     -webkit-text-size-adjust: 100%;
   }
   body {
-    @apply bg-paper font-sans text-[17px] leading-[1.4] font-light tracking-[-0.01em] text-ink antialiased transition-colors duration-250 sm:text-[19px];
+    @apply bg-paper font-sans text-[17px] leading-[1.4] font-medium tracking-[-0.01em] text-ink antialiased transition-colors duration-250 sm:text-[19px];
   }
   /* Tailwind's preflight gives buttons the default cursor; this page wants the hand. */
   button:not(:disabled),

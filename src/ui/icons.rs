@@ -45,11 +45,14 @@ pub(crate) const STATE_IDLE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/sv
 
 pub(crate) const CHEVRON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg>"#;
 
+pub(crate) const FILTER_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M7 12h10"/><path d="M10 17h4"/></svg>"#;
+
 pub(crate) struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         Ok(match path {
+            "icons/filter.svg" => Some(Cow::Borrowed(FILTER_SVG.as_bytes())),
             "icons/clock.svg" => Some(Cow::Borrowed(CLOCK_SVG.as_bytes())),
             "icons/search.svg" => Some(Cow::Borrowed(SEARCH_SVG.as_bytes())),
             "icons/new-chat.svg" => Some(Cow::Borrowed(NEW_CHAT_SVG.as_bytes())),

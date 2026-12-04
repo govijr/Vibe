@@ -1,5 +1,6 @@
 //! A tiny Markdown reader: just enough for agent replies to read like prose.
 
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -22,6 +23,7 @@ pub type Spans = Vec<(Range<usize>, Span)>;
 /// Where each link sits in the plain text, and where it points.
 pub type Links = Vec<(Range<usize>, String)>;
 
+#[derive(Clone)]
 pub enum MdBlock {
     Para { text: String, spans: Spans, kind: ParaKind, links: Links },
     Code { text: String, lang: String },
@@ -30,6 +32,30 @@ pub enum MdBlock {
     /// `![alt](src)`, or an `<img>` or `<video>` tag.
     Media { alt: String, src: String },
     Rule,
+}
+
+/// How much Markdown source `parse_cached` keeps before starting over.
+const CACHE_BYTES: usize = 4 << 20;
+
+/// `parse`, remembered: a conversation on screen is drawn again on every
+/// frame of a scroll anywhere in the window.
+pub fn parse_cached(src: &str) -> Rc<Vec<MdBlock>> {
+    type Cache = (HashMap<String, Rc<Vec<MdBlock>>>, usize);
+    thread_local!(static CACHE: RefCell<Cache> = Default::default());
+    CACHE.with(|cache| {
+        let (parsed, bytes) = &mut *cache.borrow_mut();
+        if let Some(blocks) = parsed.get(src) {
+            return blocks.clone();
+        }
+        if *bytes + src.len() > CACHE_BYTES {
+            parsed.clear();
+            *bytes = 0;
+        }
+        let blocks = Rc::new(parse(src));
+        *bytes += src.len();
+        parsed.insert(src.to_string(), blocks.clone());
+        blocks
+    })
 }
 
 pub fn parse(src: &str) -> Vec<MdBlock> {

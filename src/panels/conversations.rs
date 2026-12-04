@@ -3,13 +3,13 @@
 use super::*;
 
 impl Gx {
-    pub fn start_rename(&mut self, id: String) {
-        let title = self.sessions.iter().find(|s| s.id == id).map(|s| s.title.clone()).or(self.conv.title.clone()).unwrap_or_default();
+    pub fn start_rename(&mut self, id: String, cx: &gpui::App) {
+        let title = self.history_rows(cx).iter().find(|s| s.id == id).map(|s| s.title.clone()).or(self.conv.title.clone()).unwrap_or_default();
         self.dismiss_sidebar();
         self.open_palette(PaletteMode::Rename { id }, &title);
     }
 
-    pub(super) fn rename(&mut self, id: &str, title: String) {
+    pub(super) fn rename(&mut self, id: &str, title: String, cx: &mut Context<Self>) {
         if title.is_empty() {
             self.titles.remove(id);
         } else {
@@ -21,14 +21,14 @@ impl Gx {
                 self.conv.title = Some(title);
             }
         }
-        save_state("titles", &serde_json::to_string(&self.titles).unwrap_or_default());
+        cx.global_mut::<crate::chat::history::History>().set_title(id, self.titles.get(id).cloned());
     }
 
     /// Delete with the agent when it supports that; otherwise just stop
     /// listing it here.
-    pub fn delete_session(&mut self, id: String) {
+    pub fn delete_session(&mut self, agent: &str, id: String, cx: &mut Context<Self>) {
         self.confirm_delete = None;
-        if self.conv.can_delete_sessions {
+        if self.conv.can_delete_sessions && agent == self.conv.agent.id() {
             self.cancel_session_refresh();
             self.conv.request("session/delete", json!({"sessionId": id}), Pending::Delete);
         } else {
@@ -37,6 +37,7 @@ impl Gx {
         }
         self.sessions.retain(|s| s.id != id);
         self.titles.remove(&id);
+        self.forget_history(&id, cx);
         crate::session::Choice::forget(&id);
         if self.conv.session_id.as_deref() == Some(id.as_str()) && !self.busy() {
             self.start_new_conversation();

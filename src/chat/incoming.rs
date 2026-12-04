@@ -26,7 +26,7 @@ impl Gx {
         for msg in incoming {
             changed = true;
             match msg {
-                Incoming::Message(v) => self.handle(v),
+                Incoming::Message(v) => self.handle(v, cx),
                 Incoming::Closed(why) => {
                     // OpenSSH exits with 255 when the connection itself dropped.
                     let dropped = self.remote_host.is_some()
@@ -80,7 +80,7 @@ impl Gx {
             }
         }
         if let Some((title, body)) = self.pending_notice.take() {
-            if self.notify && (!self.window_active || !self.shown) {
+            if self.notify && (!self.window_active || !self.shown || self.bench.doc.is_some()) {
                 panels::post_notification(&title, &body);
             }
         }
@@ -193,7 +193,32 @@ impl Gx {
         next.max(Duration::from_millis(8))
     }
 
-    pub(crate) fn handle(&mut self, v: Value) {
+    pub(crate) fn handle(&mut self, v: Value, cx: &mut Context<Self>) {
+        if v["method"] == "vibe/host_prompt" {
+            let params = &v["params"];
+            if params["sessionId"].as_str() == self.conv.session_id.as_deref() {
+                if let (Some(id), Some(text)) = (params["requestId"].as_u64(), params["text"].as_str()) {
+                    self.conv.pending.insert(id, Pending::Prompt);
+                    self.conv.turns.push(Turn::new(text.into(), true));
+                    self.active = self.conv.turns.len() - 1;
+                    self.follow = true;
+                }
+            }
+            return;
+        }
+        if v["method"] == "vibe/host_approval" {
+            let params = &v["params"];
+            if let Some(option) = params["option"].as_str() {
+                for item in self.conv.turns.iter_mut().flat_map(|turn| &mut turn.items) {
+                    if let Item::Ask { request_id, chosen, .. } = item {
+                        if *request_id == params["requestId"] {
+                            *chosen = Some(option.to_owned());
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let method = v.get("method").and_then(Value::as_str).map(str::to_string);
         let id = v.get("id").cloned();
         match (method, id) {
@@ -213,18 +238,18 @@ impl Gx {
                     }
                     // A subagent's settings aren't this conversation's.
                     let other = session.zip(self.conv.session_id.as_deref()).is_some_and(|(a, b)| a != b);
-                    if other && update.get("configOptions").is_some() {
+                    if other && (update.get("configOptions").is_some() || update["sessionUpdate"] == "session_info_update") {
                         return;
                     }
                     self.handle_update(update);
                 }
             }
-            (None, Some(id)) => self.handle_response(id.as_u64().unwrap_or(0), &v),
+            (None, Some(id)) => self.handle_response(id.as_u64().unwrap_or(0), &v, cx),
             _ => {}
         }
     }
 
-    pub(crate) fn handle_response(&mut self, id: u64, v: &Value) {
+    pub(crate) fn handle_response(&mut self, id: u64, v: &Value, cx: &mut Context<Self>) {
         let Some(kind) = self.conv.pending.remove(&id) else { return };
         let error = v.get("error").map(|e| e["message"].as_str().unwrap_or("The agent returned an error").to_string());
         let needs_auth = v["error"]["code"].as_i64() == Some(AUTH_REQUIRED);
@@ -248,6 +273,9 @@ impl Gx {
                     let restore = self.restore_session.take();
                     // Kept even if it can't reopen: the fresh one uses the same model.
                     self.wanted = restore.as_deref().and_then(|id| session::Choice::load(id, self.conv.agent.id()));
+                    if restore.is_some() && !self.conv.can_load_sessions && std::mem::take(&mut self.opening_chat) {
+                        self.show_flash(format!("{} can't reopen past conversations", self.conv.agent.label()));
+                    }
                     match restore.filter(|_| self.conv.can_load_sessions) {
                         Some(id) => {
                             self.restoring = true;
@@ -278,7 +306,7 @@ impl Gx {
                         // SAFETY: single-threaded at this point; clears the hook so it fires once.
                         unsafe { std::env::remove_var("GX_PROMPT") };
                         self.editor.set_text(&p);
-                        self.submit();
+                        self.submit(cx);
                     }
                     match std::env::var("GX_SHOW").as_deref() {
                         Ok("models") => self.model_menu = true,
@@ -301,43 +329,42 @@ impl Gx {
                 if cursors.is_empty() {
                     self.sessions.clear();
                 }
-                let mut seen: HashSet<_> = self.sessions.iter().map(|s| s.id.as_str()).collect();
-                let mut rows = Vec::new();
-                for s in result["sessions"].as_array().into_iter().flatten() {
-                    let Some(id) = s["sessionId"].as_str() else { continue };
-                    let cwd = s["cwd"].as_str().unwrap_or_default();
-                    if (self.remote_host.is_some() && std::path::Path::new(cwd) != self.workspace)
-                        || self.hidden.iter().any(|hidden| hidden == id)
-                        || s["title"].as_str().is_some_and(|t| t.trim_start().starts_with(SIDE_MARK))
-                        || !seen.insert(id)
-                    {
-                        continue;
-                    }
-                    let title = s["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("Untitled");
-                    rows.push(SessionRow {
-                        id: id.to_string(),
-                        title: self.titles.get(id).cloned().unwrap_or_else(|| title.to_string()),
-                        cwd: cwd.to_string(),
-                        updated: s["updatedAt"].as_str().map(str::to_string),
-                    });
-                }
+                let mut seen: HashSet<_> = self.sessions.iter().map(|s| s.id.clone()).collect();
+                let remote = self.remote_host.is_some();
+                let mut rows = history::listed_rows(self.conv.agent.id(), result, &self.titles);
+                rows.retain(|row| {
+                    !(remote && std::path::Path::new(&row.cwd) != self.workspace)
+                        && !self.hidden.contains(&row.id)
+                        && seen.insert(row.id.clone())
+                });
                 self.sessions.extend(rows);
                 self.sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
                 if let Some(cursor) = result["nextCursor"].as_str().filter(|c| cursors.insert(c.to_string())) {
                     self.sessions_loading = true;
                     self.conv.request("session/list", json!({"cursor": cursor}), Pending::List { cursors });
+                } else {
+                    let machine = self.remote_host.as_ref().map(remote::Host::target);
+                    let folder = remote.then_some(self.workspace.as_path());
+                    cx.global_mut::<history::History>().set_listed(self.conv.agent.id(), machine.as_deref(), folder, &self.sessions);
                 }
             }
             Pending::Load => {
                 self.conv.replaying = false;
                 for t in &mut self.conv.turns {
                     t.running = false;
+                    // An earlier chat sent as a text block is a chip again,
+                    // not the whole transcript spelled out in the prompt.
+                    compose::restore_prompt_attachments(&mut t.prompt, &mut t.attachments);
                     // A data URL in replay text can span several chunks.
                     compose::restore_prompt_images(&mut t.prompt, &mut t.attachments);
                 }
                 self.save_transcript();
                 self.active = self.conv.turns.len().saturating_sub(1);
                 let restoring = std::mem::take(&mut self.restoring);
+                // Picked from history, so say why it didn't open.
+                if let (true, Some(e)) = (std::mem::take(&mut self.opening_chat) && restoring, &error) {
+                    self.show_flash(format!("Couldn't reopen that conversation: {e}"));
+                }
                 match error {
                     // The saved conversation is gone: start afresh in its folder.
                     Some(_) if restoring => {
@@ -345,7 +372,9 @@ impl Gx {
                         self.conv.title = None;
                         self.conv.turns.clear();
                         self.selection.clear();
+                        let flash = self.flash.take();
                         self.new_session();
+                        self.flash = flash;
                     }
                     Some(e) => {
                         self.wanted = None;

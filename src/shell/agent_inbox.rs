@@ -69,13 +69,43 @@ impl Shell {
             return;
         }
         self.show(view, window, cx);
-        if let (Some(chat), Some(v)) = (chat, self.view(view)) {
+        if let Some(v) = self.view(view) {
             v.gx.clone().update(cx, |g, cx| {
-                g.focus_split_chat(chat, window, cx);
-                cx.notify();
+                g.show_chat(chat.unwrap_or(0), window, cx);
             });
         }
         cx.notify();
+    }
+
+    /// Focus a conversation already in this window, including a hidden pane.
+    /// Older conversations still load into the pane that opened history.
+    pub(super) fn open_history_chat(&mut self, view: u64, split: Option<u64>, (agent, session, cwd): (&str, &str, &str), window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.view(view) else { return };
+        let source = split.and_then(|id| view.gx.read(cx).split_chats.iter().find(|(c, _)| *c == id))
+            .map_or_else(|| view.gx.clone(), |(_, chat)| chat.clone());
+        let origin = source.read(cx);
+        let matches = |chat: &Gx| {
+            chat.conv.session_id.as_deref() == Some(session)
+                && chat.conv.agent.id() == agent
+                && same_machine(chat.remote_host.as_ref(), origin.remote_host.as_ref())
+        };
+        let live = self.views.iter().find_map(|view| {
+            let host = view.gx.read(cx);
+            if matches(host) {
+                return Some((view.id, None));
+            }
+            host.split_chats.iter().find(|(_, chat)| matches(chat.read(cx))).map(|(id, _)| (view.id, Some(*id)))
+        });
+        if let Some(target) = live {
+            self.inbox_open(target, window, cx);
+        } else {
+            source.update(cx, |chat, cx| {
+                let title = chat.titles.get(session).cloned()
+                    .or_else(|| chat.history_rows(cx).into_iter().find(|row| row.id == session).map(|row| row.title));
+                chat.open_chat(agent, session.into(), cwd.into(), title);
+                cx.notify();
+            });
+        }
     }
 
     pub(super) fn inbox_answer(&mut self, gx: &Entity<Gx>, turn: usize, item: usize, option: String, cx: &mut Context<Self>) {

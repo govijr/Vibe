@@ -126,6 +126,7 @@ pub struct Session {
     focus_in: Option<bool>,
     /// The terminal host's id for this shell, when it runs there.
     keep: Option<u64>,
+    host_id: Option<u64>,
     /// Where its pane was drawn last frame, for mapping mouse positions.
     origin: Rc<StdCell<Point<Pixels>>>,
 }

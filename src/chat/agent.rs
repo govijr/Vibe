@@ -51,13 +51,13 @@ impl Gx {
         self.completion = None;
         let agent = self.conv.agent.clone();
         let connection = if let Some(host) = &self.remote_host {
-            Acp::spawn_remote(host, &agent, &self.workspace)
+            Acp::connect_remote(host, &agent, &self.workspace)
         } else {
             let Some((bin, args)) = agent.find() else {
                 self.conv.status = Status::Failed(format!("{} isn't installed. {}", agent.label(), agent.install_hint()));
                 return;
             };
-            Acp::spawn(&bin, &args, &agent.env(), &self.workspace).map_err(|error| error.to_string())
+            Acp::connect(agent.id(), &bin, &args, &agent.env(), &self.workspace).map_err(|error| error.to_string())
         };
         match connection {
             Ok(acp) => {
@@ -90,6 +90,12 @@ impl Gx {
             self.show_flash(self.wait_message());
             return;
         }
+        self.reset_for_agent(agent);
+        self.connect();
+    }
+
+    /// Leave the current conversation behind and take up `agent`.
+    fn reset_for_agent(&mut self, agent: Agent) {
         save_state("agent", agent.id());
         self.conv.agent = agent;
         self.conv.turns.clear();
@@ -99,7 +105,42 @@ impl Gx {
         self.conv.session_id = None;
         self.quote = None;
         self.sessions.clear();
+        self.sessions_loading = false;
         self.checkpoints = Default::default();
+    }
+
+    /// Open a conversation from history, switching to its agent first.
+    pub(crate) fn open_chat(&mut self, agent: &str, id: String, cwd: String, title: Option<String>) {
+        if agent == self.conv.agent.id() {
+            self.load_session(id, cwd);
+            return;
+        }
+        if self.busy() {
+            self.show_flash(self.wait_message());
+            return;
+        }
+        let Some(agent) = Agent::from_id(agent) else {
+            self.show_flash("The agent for that conversation isn't installed anymore");
+            return;
+        };
+        let workspace_changed = !cwd.is_empty() && self.remote_host.is_none() && self.workspace != std::path::Path::new(&cwd);
+        if workspace_changed && !self.save_before_workspace_change() {
+            return;
+        }
+        self.save_transcript();
+        self.reset_for_agent(agent);
+        if workspace_changed {
+            self.workspace = PathBuf::from(&cwd);
+            self.reset_workbench();
+            save_workspace(&self.workspace);
+        } else {
+            self.show_conversation_with_tabs();
+        }
+        self.conv.title = title;
+        self.reconnect = None;
+        self.restore_session = Some(id);
+        self.opening_chat = true;
+        self.dismiss_sidebar();
         self.connect();
     }
 
@@ -370,6 +411,10 @@ impl Gx {
     }
 
     pub(crate) fn load_session(&mut self, id: String, cwd: String) {
+        if self.conv.session_id.as_deref() == Some(&id) && !self.restoring {
+            self.show_conversation_with_tabs();
+            return;
+        }
         if self.conv.running() {
             self.show_flash(self.wait_message());
             return;
@@ -402,9 +447,10 @@ impl Gx {
         } else {
             self.show_conversation_with_tabs();
         }
-        let listed = self.sessions.iter().find(|s| s.id == id).map(|s| s.title.clone());
+        let listed = self.sessions.iter().find(|s| s.id == id).map(|s| history::chat_title(&s.title));
+        let title = self.titles.get(&id).cloned().or(listed);
         // Reopening from the last launch keeps the title saved with it.
-        self.conv.title = if self.restoring { listed.or(self.conv.title.take()) } else { listed };
+        self.conv.title = if self.restoring { title.or(self.conv.title.take()) } else { title };
         self.dismiss_sidebar();
         let servers = self.session_mcp_servers();
         self.conv.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": servers}), Pending::Load);

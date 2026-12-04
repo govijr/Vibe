@@ -587,7 +587,18 @@ impl Gx {
 
     /// Run a git action off the main thread, then refresh.
     pub(super) fn git_action(&mut self, cx: &mut Context<Self>, work: impl FnOnce(&Directory) -> Result<String, String> + Send + 'static) {
+        self.git_action_with_reply(cx, work, None);
+    }
+
+    pub(super) fn git_action_with_reply(
+        &mut self, cx: &mut Context<Self>,
+        work: impl FnOnce(&Directory) -> Result<String, String> + Send + 'static,
+        reply: Option<mpsc::Sender<Result<serde_json::Value, String>>>,
+    ) {
         if self.bench.busy {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err("A Git operation is already in progress.".into()));
+            }
             return;
         }
         self.bench.busy = true;
@@ -596,6 +607,10 @@ impl Gx {
         let dir = Directory::from_view(self);
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { work(&dir) }).await;
+            let response = reply.map(|reply| {
+                let value = result.clone().map(|text| serde_json::json!({"text": text}));
+                (reply, value)
+            });
             this.update(cx, |this, cx| {
                 this.bench.busy = false;
                 match result {
@@ -615,6 +630,9 @@ impl Gx {
                 cx.notify();
             })
             .ok();
+            if let Some((reply, value)) = response {
+                let _ = reply.send(value);
+            }
         })
         .detach();
     }

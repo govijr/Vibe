@@ -50,6 +50,7 @@ impl Gx {
             restore_session: saved.session_id.clone(),
             wanted: None,
             restoring: false,
+            opening_chat: false,
             reconnect: None,
             reconnect_tries: 0,
             active: 0,
@@ -94,7 +95,7 @@ impl Gx {
             recording: None,
             shortcut_note: None,
             confirm_delete: None,
-            titles: load_state("titles").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+            titles: cx.global::<history::History>().titles.clone(),
             hidden: load_state("hidden").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
             mcp_servers: Vec::new(),
             mcp_errors: Vec::new(),
@@ -125,7 +126,8 @@ impl Gx {
             run: run::Runner::default(),
             browser_mcp,
             sidebar: false,
-            all_history_folders: false,
+            history_menu: false,
+            history_list: Default::default(),
             sessions: Vec::new(),
             sessions_loading: false,
             quote: None,
@@ -164,6 +166,17 @@ impl Gx {
                 cx.notify();
             }),
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            cx.observe_global::<history::History>(|this, cx| {
+                this.titles = cx.global::<history::History>().titles.clone();
+                let title = this.conv.session_id.as_ref().and_then(|id| this.titles.get(id));
+                let changed = title.is_some_and(|title| Some(title) != this.conv.title.as_ref());
+                if changed {
+                    this.conv.title = title.cloned();
+                }
+                if this.sidebar || changed {
+                    cx.notify();
+                }
+            }),
             cx.observe_global::<workbench::EditorSettings>(|this, cx| {
                 let settings = *cx.global::<workbench::EditorSettings>();
                 let save_mode_changed = this.editor_settings.auto_save != settings.auto_save;

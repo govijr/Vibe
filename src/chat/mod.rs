@@ -2,10 +2,12 @@
 //! to the agent over ACP, and how it draws.
 
 mod agent;
+mod automation;
 mod chrome;
 mod controls;
 pub(crate) mod format;
 mod incoming;
+pub(crate) mod history;
 mod input;
 mod keys;
 pub(crate) mod layout;
@@ -15,6 +17,7 @@ mod permissions;
 mod prompt;
 mod setup;
 mod side_task;
+mod sidebar;
 mod transcript;
 mod turn_checkpoints;
 mod view;
@@ -33,7 +36,7 @@ use std::{
 use gpui::{
     div, linear_color_stop, linear_gradient, point, prelude::*, relative, size, svg, Animation,
     AnimationExt as _, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
-    EntityInputHandler, ExternalPaths, FocusHandle, FontStyle, FontWeight, FutureExt as _,
+    EntityInputHandler, ExternalPaths, FocusHandle, FontStyle, FontWeight, FutureExt as _, ListAlignment, ListState,
     HighlightStyle, InteractiveText, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, ScrollHandle, SharedString, StrikethroughStyle, StyledText, Task, UTF16Selection, Window,
 };
@@ -104,6 +107,8 @@ pub(crate) struct Gx {
     pub(crate) wanted: Option<session::Choice>,
     /// That conversation is loading; if it can't, a fresh one starts instead.
     pub(crate) restoring: bool,
+    /// The one loading was picked from history, with another agent's.
+    pub(crate) opening_chat: bool,
     /// The SSH connection to a remote agent dropped: when to start it again
     /// and which conversation to reopen then.
     pub(crate) reconnect: Option<(Instant, String)>,
@@ -200,8 +205,9 @@ pub(crate) struct Gx {
     /// Whether a split-off chat's pane runs up under its host's top bar.
     pub(crate) under_bar: bool,
     pub(crate) host: Option<gpui::WeakEntity<Gx>>,
-    /// The chat area, split between this conversation (0) and `split_chats`.
+    /// Split-off conversations stay alive even when their panes are closed.
     pub(crate) split_chats: Vec<(u64, gpui::Entity<Gx>)>,
+    /// Visible panes in the Agent tab, including the workspace conversation (0).
     pub(crate) chat_tree: shell::Node,
     pub(crate) chat_focus: u64,
     pub(crate) next_chat: u64,
@@ -222,7 +228,9 @@ pub(crate) struct Gx {
     pub(crate) browser_mcp: Option<browser_mcp::Server>,
 
     pub(crate) sidebar: bool,
-    pub(crate) all_history_folders: bool,
+    /// The history's filter menu is open.
+    pub(crate) history_menu: bool,
+    pub(crate) history_list: sidebar::HistoryList,
     pub(crate) sessions: Vec<SessionRow>,
     pub(crate) sessions_loading: bool,
 

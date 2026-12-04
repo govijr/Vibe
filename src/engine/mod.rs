@@ -115,7 +115,11 @@ impl Conversation {
     /// nothing while the agent isn't running.
     pub fn request(&mut self, method: &str, params: Value, kind: Pending) {
         if let Some(acp) = self.acp.as_mut() {
-            let id = acp.request(method, params);
+            let id = if matches!(kind, Pending::NewSession | Pending::Load | Pending::Prompt) {
+                acp.conversation_request(method, params)
+            } else {
+                acp.request(method, params)
+            };
             self.pending.insert(id, kind);
         }
     }

@@ -252,7 +252,7 @@ impl Gx {
         }
     }
 
-    /// This view's conversation and the chats split off inside it.
+    /// This view's conversations, including closed split panes.
     pub(crate) fn inbox_entries(&self, me: &Entity<Gx>, view: u64, cx: &App) -> Vec<Entry> {
         let mut out = vec![self.inbox_entry(me.clone(), None)];
         for (id, chat) in &self.split_chats {
@@ -262,14 +262,6 @@ impl Gx {
             e.view = view;
         }
         out
-    }
-
-    /// Bring split chat `id` to the keyboard.
-    pub(crate) fn focus_split_chat(&mut self, id: u64, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
-        if let Some((_, g)) = self.split_chats.iter().find(|(c, _)| *c == id) {
-            self.chat_focus = id;
-            window.focus(&g.read(cx).focus);
-        }
     }
 }
 

@@ -159,7 +159,7 @@ impl Gx {
                 this.completion = None;
             }
             if !this.accept_completion(None, cx) {
-                this.submit();
+                this.submit(cx);
                 this.touch_caret();
             }
             cx.notify();
@@ -216,7 +216,7 @@ impl Gx {
             } else {
                 this.workspace.clone()
             };
-            cx.defer(move |cx| open_main_window(ws, false, cx));
+            cx.defer(move |cx| { open_main_window(ws, false, cx); });
         }))
         .on_action(cx.listener(|this, _: &OpenShortcuts, _, cx| {
             this.open_shortcuts();
@@ -234,12 +234,12 @@ impl Gx {
             }
         }))
         .on_action(cx.listener(|this, _: &ClosePane, _, cx| {
-            if this.pane_multi {
+            if this.chat_only || this.pane_multi {
                 cx.emit(shell::ShellEvent::ClosePane)
             }
         }))
         .on_action(cx.listener(|this, _: &RunApp, _, cx| {
-            this.run_shortcut();
+            this.run_shortcut(cx);
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &Find, _, cx| {

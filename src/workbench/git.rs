@@ -9,11 +9,19 @@ pub(super) fn git(dir: &Directory, args: &[&str]) -> Result<String, String> {
         let raw = dir.remote(&format!("GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 git {args}"), None)?;
         return Ok(String::from_utf8_lossy(&raw).into_owned());
     }
+    #[cfg(all(unix, not(test)))]
+    return crate::host::workspace::git(&dir.path, args, &[]);
+    #[cfg(any(not(unix), test))]
+    git_local_with_env(&dir.path, args, &[])
+}
+
+pub(crate) fn git_local_with_env(path: &Path, args: &[&str], env: &[(String, PathBuf)]) -> Result<String, String> {
     let out = crate::platform::background_command("git")
         .args(args)
-        .current_dir(&dir.path)
+        .current_dir(path)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(env.iter().map(|(key, value)| (key, value)))
         .output()
         .map_err(|e| format!("Couldn't run git: {e}"))?;
     if out.status.success() {
@@ -175,10 +183,9 @@ pub(super) fn read_diff(dir: &Directory, change: &Change) -> Vec<DiffLine> {
             dir.remote(&format!(r#"git diff --no-index --no-color -- /dev/null {path} || [ "$?" = 1 ]"#), None)
                 .map(|out| String::from_utf8_lossy(&out).into_owned()).unwrap_or_default()
         } else {
-            crate::platform::background_command("git")
+            crate::platform::desktop_command_output(crate::platform::background_command("git")
                 .args(["diff", "--no-index", "--no-color", "--", "/dev/null", &change.path])
-                .current_dir(&dir.path)
-                .output()
+                .current_dir(&dir.path), None)
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 .unwrap_or_default()
         }
@@ -351,11 +358,10 @@ pub(super) fn publish_to_github(dir: &Directory, name: &str, public: bool) -> Re
                 .map(|out| String::from_utf8_lossy(&out).into_owned());
         }
         let gh = gh_bin().ok_or("Publishing needs the GitHub CLI. Install it from cli.github.com, then run: gh auth login")?;
-        let out = crate::platform::background_command(&gh)
+        let out = crate::platform::desktop_command_output(crate::platform::background_command(&gh)
             .args(args)
             .current_dir(&dir.path)
-            .env("GH_PROMPT_DISABLED", "1")
-            .output()
+            .env("GH_PROMPT_DISABLED", "1"), None)
             .map_err(|e| format!("Couldn't run gh: {e}"))?;
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         if out.status.success() { Ok(text) } else { Err(text.trim().to_string()) }

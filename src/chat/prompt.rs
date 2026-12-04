@@ -3,7 +3,7 @@
 use super::*;
 
 impl Gx {
-    pub(crate) fn submit(&mut self) {
+    pub(crate) fn submit(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.text.trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
             return;
@@ -35,12 +35,12 @@ impl Gx {
             self.history.drain(..keep);
             save_state("history", &serde_json::to_string(&self.history).unwrap_or_default());
         }
-        self.send(text, prompt, attachments);
+        self.send(text, prompt, attachments, cx);
     }
 
     /// Send the prompt again as a new turn. ACP sessions can't be rewound,
     /// so the agent still sees the earlier attempt.
-    pub(crate) fn retry(&mut self, t: usize) {
+    pub(crate) fn retry(&mut self, t: usize, cx: &mut Context<Self>) {
         if self.busy() {
             self.show_flash(self.wait_message());
             return;
@@ -50,7 +50,7 @@ impl Gx {
         };
         if matches!(self.conv.status, Status::Ready) {
             let attachments = self.conv.turns[t].attachments.clone();
-            self.send(text.clone(), text, attachments);
+            self.send(text.clone(), text, attachments, cx);
         }
     }
 
@@ -68,7 +68,7 @@ impl Gx {
         self.touch_caret();
     }
 
-    pub(crate) fn send(&mut self, text: String, prompt: String, attachments: Vec<Attachment>) {
+    pub(crate) fn send(&mut self, text: String, prompt: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
         let Some(session) = self.conv.session_id.clone() else { return };
         let mut blocks = Vec::new();
         if let Some(note) = self.take_checkpoint_note() {
@@ -87,6 +87,7 @@ impl Gx {
         let mut turn = Turn::new(text, true);
         turn.attachments = attachments;
         self.conv.turns.push(turn);
+        self.publish_history(cx);
         self.active = self.conv.turns.len() - 1;
         self.selection.clear();
         self.follow = true;
@@ -95,14 +96,14 @@ impl Gx {
     }
 
     /// Pick up where a stopped reply left off.
-    pub(crate) fn resume(&mut self) {
+    pub(crate) fn resume(&mut self, cx: &mut Context<Self>) {
         if self.busy() || !matches!(self.conv.status, Status::Ready) {
             return;
         }
         if let Some(t) = self.conv.turns.last_mut() {
             t.stopped = None;
         }
-        self.send("Continue".into(), "Continue where you left off.".into(), Vec::new());
+        self.send("Continue".into(), "Continue where you left off.".into(), Vec::new(), cx);
     }
 
     pub(crate) fn cancel(&mut self) {

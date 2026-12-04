@@ -175,7 +175,11 @@ pub struct ModeOption {
     pub description: String,
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SessionRow {
+    /// The id of the agent that has this conversation.
+    #[serde(default)]
+    pub agent: String,
     pub id: String,
     pub title: String,
     pub cwd: String,

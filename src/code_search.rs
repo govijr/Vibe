@@ -121,7 +121,7 @@ pub fn search(
 }
 
 fn paths(root: &Path) -> Vec<String> {
-    let git = crate::platform::background_command("git")
+    let git = crate::platform::desktop_command_output(crate::platform::background_command("git")
         .current_dir(root)
         .args([
             "ls-files",
@@ -131,8 +131,7 @@ fn paths(root: &Path) -> Vec<String> {
             "--exclude-standard",
             "--",
             ".",
-        ])
-        .output();
+        ]), None);
     if let Ok(output) = git
         && output.status.success()
     {

@@ -1,28 +1,6 @@
-//! Shells that outlive gx.
-//!
-//! Interactive terminal tabs don't run their shell in gx itself: a small
-//! background copy of gx (`gx --pty-host`) holds the shells' terminals and
-//! keeps them running when gx quits. Next launch, each restored tab connects
-//! back to its shell by id, gets the recent output replayed (so the screen and
-//! scrollback come back) and carries on: a dev server, a build, an SSH
-//! session, vim are where you left them.
-//!
-//! Closing a tab or a workspace ends its shell; quitting gx doesn't. At
-//! launch gx tells the host which shells it reopened, and the host ends the
-//! rest. With no shells left, the host exits a minute later. A reboot or
-//! logout ends it, like any process.
-//!
-//! The host listens on ~/.gx/pty-1.sock. Every message is a frame:
-//! a kind byte, a little-endian u32 length, then that many bytes. A
-//! connection's first frame says what it is for:
-//!
-//! - `OPEN` (JSON `Spawn`): this connection then carries that shell's output,
-//!   unframed, from the replay onwards. The shell starts if it isn't running.
-//! - `WRITER` (u64 id): `INPUT` and `RESIZE` frames for that shell follow.
-//! - `KILL` (u64 id), `RETAIN` (JSON list of ids): one-off requests.
-//!
-//! Agent command tabs, and platforms other than macOS and Linux, don't use
-//! the host: their shells run directly in gx.
+//! Vibe Host's PTY service. A desktop tab attaches by ID, replays recent
+//! output, then streams new bytes. The host owns each shell until it exits or
+//! a client explicitly closes it.
 
 use std::{
     io::{self, Read, Write},
@@ -49,6 +27,7 @@ const INPUT: u8 = 3;
 const RESIZE: u8 = 4;
 const KILL: u8 = 5;
 const RETAIN: u8 = 6;
+const STATUS: u8 = 7;
 
 /// Output kept per shell to replay when a tab connects again.
 const REPLAY: usize = 1 << 20;
@@ -60,6 +39,8 @@ pub struct Spawn {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
+    #[serde(default)]
+    pub drain_on_exit: bool,
     pub env: Vec<(String, String)>,
     pub cols: u16,
     pub rows: u16,
@@ -67,13 +48,14 @@ pub struct Spawn {
     pub cell_h: u16,
 }
 
-fn socket_path() -> Option<PathBuf> {
-    crate::platform::gx_dir().map(|d| d.join("pty-1.sock"))
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn socket_path() -> io::Result<PathBuf> {
+    Ok(crate::host::host_dir().map_err(io::Error::other)?.join("pty-v1.sock"))
 }
 
-/// Whether tabs should use the host. GX_PTY_HOST=0 turns it off.
 pub fn enabled() -> bool {
-    cfg!(any(target_os = "macos", target_os = "linux")) && std::env::var("GX_PTY_HOST").as_deref() != Ok("0") && socket_path().is_some()
+    // Unit tests run in Cargo's test binary, which has no host subcommand.
+    cfg!(all(not(test), any(target_os = "macos", target_os = "linux")))
 }
 
 fn write_frame(w: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<()> {
@@ -107,7 +89,6 @@ pub use unix::*;
 mod fallback {
     use super::*;
 
-    pub fn serve() {}
     pub fn kill(_: u64) {}
     pub fn retain(_: &[u64]) {}
 }
@@ -135,38 +116,15 @@ mod unix {
 
     /// Connect to the host, starting it if it isn't running.
     fn connect() -> io::Result<UnixStream> {
-        let path = socket_path().ok_or_else(|| io::Error::other("no home folder"))?;
-        if let Ok(s) = UnixStream::connect(&path) {
-            return Ok(s);
-        }
-        // Inside an AppImage, current_exe is in a temporary mount that goes away
-        // when gx quits; start the host from the AppImage file itself instead.
-        let exe = match std::env::var_os("APPIMAGE") {
-            Some(appimage) if cfg!(target_os = "linux") => std::path::PathBuf::from(appimage),
-            _ => std::env::current_exe()?,
-        };
-        let mut cmd = std::process::Command::new(exe);
-        cmd.arg("--pty-host")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        // Its own process group: Ctrl-C or closing the terminal gx was
-        // started from doesn't reach the shells.
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        cmd.spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            match UnixStream::connect(&path) {
-                Ok(s) => return Ok(s),
-                Err(e) if Instant::now() > deadline => return Err(e),
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        }
+        let path = socket_path()?;
+        if let Ok(stream) = UnixStream::connect(&path) { return Ok(stream); }
+        crate::host::ipc::connect_host()?;
+        UnixStream::connect(path)
     }
 
     /// End a shell (its tab was closed).
     pub fn kill(id: u64) {
-        if let Some(path) = socket_path() {
+        if let Ok(path) = socket_path() {
             if let Ok(mut s) = UnixStream::connect(path) {
                 let _ = write_frame(&mut s, KILL, &id.to_le_bytes());
             }
@@ -175,7 +133,7 @@ mod unix {
 
     /// End every shell but these (the ones gx reopened).
     pub fn retain(ids: &[u64]) {
-        if let Some(path) = socket_path() {
+        if let Ok(path) = socket_path() {
             if let Ok(mut s) = UnixStream::connect(path) {
                 let _ = write_frame(&mut s, RETAIN, &serde_json::to_vec(ids).unwrap_or_default());
             }
@@ -221,40 +179,34 @@ mod unix {
         SHELLS.get_or_init(Default::default)
     }
 
-    /// `gx --pty-host`: hold shells until they exit or gx ends them.
-    pub fn serve() {
-        let Some(path) = socket_path() else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    pub(crate) fn listen(dir: &std::path::Path) -> io::Result<()> {
+        let path = dir.join("pty-v1.sock");
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
-        // Another host already answering: leave it be.
-        if UnixStream::connect(&path).is_ok() {
-            return;
-        }
-        let _ = std::fs::remove_file(&path);
-        let Ok(listener) = UnixListener::bind(&path) else { return };
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
-        // With no shells for a minute, go.
-        let idle_path = path.clone();
+        let listener = UnixListener::bind(path)?;
         std::thread::spawn(move || {
-            let mut idle = 0;
-            loop {
-                std::thread::sleep(Duration::from_secs(15));
-                idle = if shells().lock().unwrap().is_empty() { idle + 1 } else { 0 };
-                if idle >= 4 {
-                    let _ = std::fs::remove_file(&idle_path);
-                    std::process::exit(0);
-                }
+            for conn in listener.incoming().flatten() {
+                std::thread::spawn(move || { let _ = handle(conn); });
             }
         });
-        for conn in listener.incoming().flatten() {
-            std::thread::spawn(move || {
-                let _ = handle(conn);
-            });
-        }
+        Ok(())
+    }
+
+    fn exits() -> &'static Mutex<VecDeque<(u64, i32)>> {
+        static EXITS: OnceLock<Mutex<VecDeque<(u64, i32)>>> = OnceLock::new();
+        EXITS.get_or_init(Default::default)
+    }
+
+    pub(crate) fn exit_status(id: u64) -> Option<std::process::ExitStatus> {
+        use std::os::unix::process::ExitStatusExt;
+        let mut conn = UnixStream::connect(socket_path().ok()?).ok()?;
+        conn.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+        write_frame(&mut conn, STATUS, &id.to_le_bytes()).ok()?;
+        let (_, payload) = read_frame(&mut conn).ok()?;
+        Some(std::process::ExitStatus::from_raw(i32::from_le_bytes(payload.try_into().ok()?)))
     }
 
     fn handle(mut conn: UnixStream) -> io::Result<()> {
@@ -285,6 +237,11 @@ mod unix {
                         _ => {}
                     }
                 }
+            }
+            STATUS => {
+                let id = id_bytes(&payload).ok_or_else(|| io::Error::other("bad id"))?;
+                let code = exits().lock().unwrap().iter().rev().find(|(key, _)| *key == id).map(|(_, status)| *status);
+                write_frame(&mut conn, STATUS, &code.map(i32::to_le_bytes).map(|bytes| bytes.to_vec()).unwrap_or_default())
             }
             KILL => {
                 if let Some(id) = id_bytes(&payload) {
@@ -363,9 +320,11 @@ mod unix {
                 return Ok(());
             }
             None => {
+                exits().lock().unwrap().retain(|(id, _)| *id != spawn.id);
                 let opts = tty::Options {
                     shell: Some(tty::Shell::new(spawn.program.clone(), spawn.args.clone())),
                     working_directory: spawn.cwd.clone(),
+                    drain_on_exit: spawn.drain_on_exit,
                     env: spawn.env.iter().cloned().collect(),
                     ..Default::default()
                 };
@@ -414,6 +373,20 @@ mod unix {
         // The shell exited: the tab's connection closing tells gx.
         let same = shells().lock().unwrap().get(&id).is_some_and(|s| Arc::ptr_eq(s, &shell));
         if same {
+            use std::os::unix::process::ExitStatusExt;
+            use alacritty_terminal::tty::{ChildEvent, EventedPty};
+            let deadline = Instant::now() + Duration::from_millis(100);
+            loop {
+                let event = shell.pty.lock().unwrap().as_mut().and_then(EventedPty::next_child_event);
+                if let Some(ChildEvent::Exited(Some(status))) = event {
+                    let mut exits = exits().lock().unwrap();
+                    if exits.len() >= 512 { exits.pop_front(); }
+                    exits.push_back((id, status.into_raw()));
+                    break;
+                }
+                if Instant::now() >= deadline { break; }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             end(id);
         }
         Ok(())

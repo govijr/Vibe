@@ -3,13 +3,10 @@
 use super::*;
 
 pub(super) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = crate::platform::background_command("git").arg("-C").arg(dir).args(args).output().map_err(|e| format!("Couldn't run git: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() { format!("git {} failed", args.join(" ")) } else { err })
-    }
+    #[cfg(all(unix, not(test)))]
+    return crate::host::workspace::git(dir, args, &[]);
+    #[cfg(any(not(unix), test))]
+    git_env_local(dir, args, &[])
 }
 
 /// The project a folder belongs to: for a git worktree, the main checkout.
@@ -25,6 +22,14 @@ pub fn project_of(path: &Path) -> PathBuf {
 
 /// `git` with extra environment variables (used for a throwaway index).
 pub(super) fn git_env(dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String, String> {
+    #[cfg(all(unix, not(test)))]
+    return crate::host::workspace::git(dir, args, env);
+    #[cfg(any(not(unix), test))]
+    git_env_local(dir, args, env)
+}
+
+#[cfg(any(not(unix), test))]
+fn git_env_local(dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String, String> {
     let mut cmd = crate::platform::background_command("git");
     cmd.arg("-C").arg(dir).args(args);
     for (k, v) in env {

@@ -225,11 +225,14 @@ impl Render for Shell {
                 )
                 .children(crate::updates::render_notice((area.w, area.h), &self.pages, cx));
         }
+        // The switcher and cards are window-wide overlays. Deferred draws
+        // (the history sidebar, the inbox, pane drag handles) paint after the
+        // normal tree, so these too must be deferred to stay above them.
         if self.switcher {
-            root = root.child(self.render_switcher(window, cx));
+            root = root.child(gpui::deferred(self.render_switcher(window, cx)).with_priority(OVERLAY_PRIORITY));
         }
         if self.cycler.is_some() {
-            root = root.child(self.render_cycler(window, cx));
+            root = root.child(gpui::deferred(self.render_cycler(window, cx)).with_priority(OVERLAY_PRIORITY));
         }
         if self.inbox.is_some() {
             root = root.child(self.render_inbox(window, cx));

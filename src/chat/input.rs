@@ -390,10 +390,20 @@ impl Gx {
             Some((head, rest)) => format!("{head}\n<!-- cwd: {} -->{rest}", self.workspace.to_string_lossy()),
             None => body,
         };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        #[cfg(unix)]
+        if let Some(id) = &self.conv.session_id {
+            let _ = path;
+            if let Err(error) = crate::host::ipc::save_transcript(id.clone(), body) {
+                eprintln!("vibe: could not export desktop transcript: {error}");
+            }
         }
-        let _ = std::fs::write(path, body);
+        #[cfg(not(unix))]
+        {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, body);
+        }
     }
 
     pub(crate) fn add_attachments(&mut self, paths: &[PathBuf]) {
