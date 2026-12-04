@@ -107,10 +107,20 @@ impl Gx {
                         .gap_3()
                         .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(INK)).child(item.name.clone()))
                         .child(mark)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.bench.branch_menu = None;
                             if target != this.bench.status.branch {
-                                this.pick_branch(target.clone(), elsewhere.clone(), cx);
+                                if this.busy() && this.remote_host.is_none() {
+                                    let branch = target.clone();
+                                    let path = elsewhere.clone();
+                                    if !this.on_host(cx, |host, cx| {
+                                        host.open_branch_in_new_chat(branch, path, window, cx);
+                                    }) {
+                                        this.open_branch_in_new_chat(target.clone(), elsewhere.clone(), window, cx);
+                                    }
+                                } else {
+                                    this.pick_branch(target.clone(), elsewhere.clone(), cx);
+                                }
                             }
                             cx.notify();
                         })),
@@ -256,6 +266,24 @@ impl Gx {
             self.open_branch_worktree(branch, cx);
         } else {
             self.switch_branch(branch, cx);
+        }
+    }
+
+    /// Keep a running conversation in place and open the selected branch in
+    /// another pane, using an existing or newly created worktree.
+    fn open_branch_in_new_chat(&mut self, branch: String, elsewhere: Option<PathBuf>, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let id = self.add_chat(None, window, cx);
+        self.chat_tree.split(self.chat_focus, crate::shell::Axis::Row, id);
+        self.show_chat(id, window, cx);
+        if let Some((_, chat)) = self.split_chats.iter().find(|(chat_id, _)| *chat_id == id) {
+            chat.update(cx, |chat, cx| {
+                if let Some(path) = elsewhere {
+                    let folder = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    chat.move_to_checkout(path, format!("On {branch}, in {folder}"), cx);
+                } else {
+                    chat.open_branch_worktree(branch, cx);
+                }
+            });
         }
     }
 

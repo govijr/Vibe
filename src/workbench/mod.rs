@@ -4,14 +4,15 @@
 //! Git runs as the `git` command in the background; the panel polls it
 //! while it's open so the lists follow the agent's edits.
 
+mod automation;
 mod branches;
 mod code_edit;
 mod commit_message;
 mod diff;
 mod doc_view;
 mod find;
-mod fs;
-mod git;
+pub(crate) mod fs;
+pub(crate) mod git;
 mod panel;
 mod publish;
 mod tabs;
@@ -240,7 +241,8 @@ impl FileNameEdit {
     }
 }
 
-enum FileChange {
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum FileChange {
     Create { path: String, directory: bool },
     Rename { from: String, to: String },
     Delete(String),
@@ -447,7 +449,7 @@ impl FileBuffer {
         }
         let path = dir.path.join(&v.path);
         let name = file_name(&v.path);
-        match write_local_file(&path, self.saved.as_bytes(), self.code.text.as_bytes()) {
+        match save_local_file(&path, self.saved.as_bytes(), self.code.text.as_bytes()) {
             Ok(true) => {
                 self.save_conflict = false;
                 self.saved.clone_from(&self.code.text);

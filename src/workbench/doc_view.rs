@@ -248,7 +248,7 @@ impl Gx {
     pub fn render_conversation_file_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         (self.bench.doc.is_none() && (self.bench.files().next().is_some() || self.docks.tabbed.iter().any(|t| self.tool_open(*t)))).then(|| {
             div().absolute().top(px(38.)).left_0().right_0().h(px(36.))
-                .flex().pr(px(66.)).border_b_1().border_color(rgba(0x0000000d)).bg(rgb(0xffffff))
+                .flex().border_b_1().border_color(rgba(0x0000000d)).bg(rgb(0xffffff))
                 .child(self.render_file_tabs(false, cx)).into_any_element()
         })
     }

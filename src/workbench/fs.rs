@@ -3,7 +3,7 @@
 use super::*;
 
 /// Returns false if another writer has changed the file since it was opened or saved.
-pub(super) fn write_local_file(path: &Path, before: &[u8], after: &[u8]) -> std::io::Result<bool> {
+pub(crate) fn write_local_file(path: &Path, before: &[u8], after: &[u8]) -> std::io::Result<bool> {
     let mut current = Vec::with_capacity(before.len());
     std::fs::File::open(path)?.take(before.len() as u64 + 1).read_to_end(&mut current)?;
     if current != before {
@@ -13,10 +13,23 @@ pub(super) fn write_local_file(path: &Path, before: &[u8], after: &[u8]) -> std:
     Ok(true)
 }
 
+pub(super) fn save_local_file(path: &Path, before: &[u8], after: &[u8]) -> std::io::Result<bool> {
+    #[cfg(all(unix, not(test)))]
+    {
+        use crate::host::workspace::{Request, call};
+        let mut body = before.to_vec();
+        body.extend_from_slice(after);
+        return call(Request::Write { path: path.to_owned(), before: before.len(), after: after.len() },
+            &body, Duration::from_secs(5)).map(|reply| reply == [1]);
+    }
+    #[cfg(any(not(unix), test))]
+    write_local_file(path, before, after)
+}
+
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Directory {
-    pub(super) path: PathBuf,
-    pub(super) host: Option<crate::remote::Host>,
+pub(crate) struct Directory {
+    pub(crate) path: PathBuf,
+    pub(crate) host: Option<crate::remote::Host>,
 }
 
 impl Directory {
@@ -30,6 +43,14 @@ impl Directory {
 
     pub(super) fn remote_within(&self, shell: &str, input: Option<Vec<u8>>, timeout: Duration) -> Result<Vec<u8>, String> {
         let host = self.host.as_ref().expect("remote directory");
+        #[cfg(all(unix, not(test)))]
+        {
+            use crate::host::workspace::{Request, call};
+            return call(Request::Ssh { cwd: self.path.clone(), profile: host.profile(), command: shell.into(),
+                timeout_ms: timeout.as_millis().min(120_000) as u64 }, input.as_deref().unwrap_or_default(),
+                timeout + Duration::from_secs(3)).map_err(|e| e.to_string());
+        }
+        #[cfg(any(not(unix), test))]
         host.output_within(&crate::remote::in_folder(&self.path, shell), input, timeout, None)
     }
 
@@ -57,7 +78,7 @@ impl Directory {
         if self.host.is_some() {
             self.remote(&format!("head -c {} {}", EDIT_MAX_BYTES + 1, Self::safe_file(rel)?), None)
         } else {
-            std::fs::read(self.path.join(rel)).map_err(|error| error.to_string())
+            self.read_local(rel, None)
         }
     }
 
@@ -70,12 +91,20 @@ impl Directory {
         if self.host.is_some() {
             self.remote(&format!("head -c {} {}", limit + 1, Self::safe_file(rel)?), None)
         } else {
-            let mut bytes = Vec::with_capacity(limit.min(1024 * 1024));
-            std::fs::File::open(self.path.join(rel))
-                .map_err(|error| error.to_string())?
-                .take(limit as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|error| error.to_string())?;
+            self.read_local(rel, Some(limit + 1))
+        }
+    }
+
+    fn read_local(&self, rel: &str, limit: Option<usize>) -> Result<Vec<u8>, String> {
+        let path = self.path.join(rel);
+        #[cfg(all(unix, not(test)))]
+        return crate::host::workspace::call(crate::host::workspace::Request::Read { path, limit },
+            &[], Duration::from_secs(15)).map_err(|error| error.to_string());
+        #[cfg(any(not(unix), test))]
+        {
+            let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+            let mut bytes = Vec::new();
+            file.take(limit.map_or(u64::MAX, |limit| limit as u64)).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
             Ok(bytes)
         }
     }
@@ -90,6 +119,13 @@ impl Directory {
     /// Every file and folder (folders end in `/`), for quick open.
     pub(super) fn files(&self) -> Result<Vec<String>, String> {
         if self.host.is_none() {
+            #[cfg(all(unix, not(test)))]
+            {
+                let bytes = crate::host::workspace::call(crate::host::workspace::Request::Entries {root: self.path.clone()},
+                    &[], Duration::from_secs(30)).map_err(|error| error.to_string())?;
+                return serde_json::from_slice(&bytes).map_err(|error| error.to_string());
+            }
+            #[cfg(any(not(unix), test))]
             return Ok(compose::list_project_entries(&self.path, true));
         }
         self.remote_listing("", QUICK_OPEN_LIMIT).map(|listing| listing.paths)
@@ -119,6 +155,14 @@ impl Directory {
         if self.host.is_some() {
             return self.remote(&remote_file_change(change)?, None).map(|_| ());
         }
+        #[cfg(all(unix, not(test)))]
+        return crate::host::workspace::call(crate::host::workspace::Request::Change {root: self.path.clone(), change: change.clone()},
+            &[], Duration::from_secs(10)).map(|_| ()).map_err(|error| error.to_string());
+        #[cfg(any(not(unix), test))]
+        self.change_local(change)
+    }
+
+    pub(crate) fn change_local(&self, change: &FileChange) -> Result<(), String> {
         let local = |relative| self.local_entry(relative);
         match change {
             FileChange::Create { path, directory: true } => std::fs::create_dir(local(path)?),
