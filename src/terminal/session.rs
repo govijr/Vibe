@@ -37,9 +37,17 @@ pub(super) fn start_hosted(
         })
         .ok()?;
     let replies = tx.clone();
+    let host_id = spawn.id;
+    let tx_shutdown = tx.clone();
     std::thread::Builder::new()
         .name("gx-term-read".into())
-        .spawn(move || read_loop(out, term, listener, graphics, replies))
+        .spawn(move || {
+            read_loop(out, term, listener.clone(), graphics, replies);
+            if let Some(status) = crate::pty_host::exit_status(host_id) {
+                listener.send_event(Event::ChildExit(status));
+            }
+            let _ = tx_shutdown.send(IoMsg::Shutdown);
+        })
         .ok()?;
     Some(Tx::Own(tx))
 }
@@ -200,13 +208,14 @@ impl Session {
         let config = Config { scrolling_history: 10_000, ..Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &Size { cols, rows }, listener.clone())));
         let graphics: Arc<std::sync::Mutex<crate::kitty::Graphics>> = Default::default();
-        // In the terminal host when asked (and it can start); else right here.
-        let hosted = keep.filter(|_| crate::pty_host::enabled()).and_then(|keep| {
+        let host_id = crate::pty_host::enabled().then(|| keep.unwrap_or_else(rand::random));
+        let tx = if let Some(host_id) = host_id {
             let spawn = crate::pty_host::Spawn {
-                id: keep,
+                id: host_id,
                 program: launch.program.clone(),
                 args: launch.args.clone(),
                 cwd: launch.cwd.clone(),
+                drain_on_exit: launch.drain_on_exit,
                 env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
                 cols: cols as u16,
                 rows: rows as u16,
@@ -214,11 +223,8 @@ impl Session {
                 cell_h: 16,
             };
             start_hosted(&spawn, term.clone(), listener.clone(), graphics.clone())
-        });
-        let hosted_ok = hosted.is_some();
-        let tx = match hosted {
-            Some(tx) => tx,
-            None => {
+                .ok_or_else(|| format!("Couldn't connect {title} to Vibe Host."))?
+        } else {
                 let mut opts = tty::Options {
                     shell: Some(tty::Shell::new(launch.program, launch.args)),
                     working_directory: launch.cwd,
@@ -235,7 +241,6 @@ impl Session {
                 let tx = ev.channel();
                 ev.spawn();
                 Tx::Loop(tx)
-            }
         };
         Ok(Self {
             id,
@@ -258,7 +263,8 @@ impl Session {
             sel_last: None,
             mouse_last: None,
             focus_in: None,
-            keep: keep.filter(|_| hosted_ok),
+            keep: keep.filter(|_| host_id.is_some()),
+            host_id,
             origin: Default::default(),
         })
     }
@@ -434,7 +440,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.tx.shutdown();
         // A tab closed (or its workspace) ends its shell; quitting gx keeps it.
-        if let Some(id) = self.keep.filter(|_| !crate::pty_host::is_quitting()) {
+        if let Some(id) = self.host_id.filter(|_| self.keep.is_none() || !crate::pty_host::is_quitting()) {
             crate::pty_host::kill(id);
         }
     }
