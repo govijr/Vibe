@@ -2,6 +2,8 @@
 
 gx drives coding agents over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). Pick one from the model menu, the command palette (**Switch to …**) or **Settings → Agent**. gx remembers your choice.
 
+To continue a conversation with a different agent, open the model menu and choose an agent under **Continue conversation with**. gx starts a new session in the same workspace and prepares a selection of earlier turns as an editable prompt. The selection has a 48,000-byte limit and favors the original request and recent complete turns; it says when turns were omitted. Review and send it when ready. The original session remains in its agent's history when that agent supports history. Attachments are identified by name in the transcript; attach them again if the new agent needs their contents. The workspace and its uncommitted changes stay in place. Switching back starts another new session, so prompt cache reuse is not guaranteed.
+
 ## Start without a folder
 
 Choose **No folder** on the opening screen, in the workspace switcher, or in the command palette. You can also use **File → New Workspace (No Folder)**. Each one starts empty, next to any workspaces you already have open.

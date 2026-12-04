@@ -11,7 +11,7 @@ An extension can also have a [panel](#panels): a web page gx shows in a dock, ne
 Click the puzzle piece in the top bar (or press ⇧⌘X) to open it.
 
 - **Browse** lists the gx catalog. **Install** shows the command it will run, then adds the extension to `~/.gx/mcp.json` and puts any files it ships in `~/.gx/extensions/<id>/`. Start a new conversation to use it.
-- **Installed** is the same list as Settings → Tools, with an On/Off switch for each server and **Open** for each one with a panel. In Browse, installed extensions with a panel show **Open** too, and ones whose catalog entry gained a panel show **Update**, which refreshes their files and leaves your `mcp.json` entry alone.
+- **Installed** is the same list as Settings → Tools, with an On/Off switch for each server, and **Open** and **Pin** for each one with a panel. **Pin** puts a button for the panel in the top bar, beside the puzzle piece; it needs the extension to have an [icon](#panels). In Browse, installed extensions with a panel show **Open** too, and ones whose catalog entry gained a panel show **Update**, which refreshes their files and leaves your `mcp.json` entry alone.
 - **Create** either fills in the message box so the agent builds an extension for you, or copies the template to `~/.gx/extensions/my-extension/` and adds it to your tools.
 
 The catalog is `index.json` in the public [gx-extensions](https://github.com/govijr/gx-extensions) repository, read from GitHub. To list your extension, add an entry there with a pull request; its README describes the fields. [`catalog/index.json`](../catalog/index.json) here is the copy built into gx for when GitHub can't be reached: update it when releasing, along with `BUNDLED_FILES` in `src/extensions.rs` for any files an entry ships.
@@ -214,8 +214,10 @@ gx serves MCP over HTTP on `127.0.0.1`, on a random port, with a credential scop
 A panel is a web page the extension serves, shown in its own dock (the right one by default; drag its grip to move it). Declare it in `~/.gx/extensions/<id>/gx-extension.json`, where `<id>` is the extension's name in `mcp.json`:
 
 ```json
-{ "name": "iOS Simulator", "panel": { "command": "python3", "args": ["{dir}/server.py", "--panel", "{port}"] } }
+{ "name": "iOS Simulator", "icon": "icon.svg", "panel": { "command": "python3", "args": ["{dir}/server.py", "--panel", "{port}"] } }
 ```
+
+- `icon` names an `.svg` or `.png` in the extension's folder. An extension needs one to be pinned to the top bar. Draw SVGs as black lines on a 24×24 `viewBox`, like gx's own icons: gx draws them in the top bar's colour, so they suit light and dark themes. PNGs show as they are, at 16 points.
 
 - gx runs the command when you press **Open**, in the extension's folder, with `{dir}` and `{port}` filled in and the port also in `GX_PANEL_PORT`. Serve the page on `127.0.0.1` at that port; gx waits up to 20 seconds for it to listen.
 - The page runs in a web view of its own with a private, in-memory data store, so it never sees the browser panel's sign-ins. Clicks, scrolling and typing go to it directly, as in the browser panel.
@@ -224,7 +226,7 @@ A panel is a web page the extension serves, shown in its own dock (the right one
 - Closing the panel with × stops the process, and so does quitting gx. Opening another tool in the same dock only hides it.
 - The panel and the agent's MCP server are separate processes. Keep shared state somewhere both can see it (the simulator itself, a file, a local database).
 
-In a catalog entry, `panel` has the same shape, and installing writes the manifest for you.
+In a catalog entry, `panel` has the same shape, and installing writes the manifest for you. A catalog entry's `icon` is a path in the repository, like `files`; installing copies it into the folder and names it in the manifest.
 
 ## Example: iOS Simulator
 
@@ -278,3 +280,4 @@ Then ask: *"Make a gx extension that converts currencies."*
 | --- | --- |
 | `~/.gx/mcp.json` | Your servers |
 | `~/.gx/mcp-state.json` | Which servers you turned off, and which project servers you allowed |
+| `~/.gx/pinned_extensions` | The extensions pinned to the top bar, one id a line |
