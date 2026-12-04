@@ -124,3 +124,7 @@ gx reads these from the agent when it starts, so features appear only where the 
 - Reasoning effort (a `thought_level` option, such as Claude's `effort` or Codex's `reasoning_effort`), shown under **Reasoning** in the model menu.
 
 The history sidebar lists conversations from the selected agent. On a local project, use **All folders** to see that agent's history across folders, or **This folder** for the current project. Opening a conversation uses the folder where it was started.
+
+## Control Vibe from an external agent
+
+The [automation guide](automation.md) covers the CLI, local socket protocol, and MCP setup for controlling the running IDE.
