@@ -230,6 +230,26 @@ impl Node {
         }
     }
 
+    /// Put the leaves `x` and `y` in each other's places.
+    pub(crate) fn swap(&mut self, x: u64, y: u64) {
+        if x == y {
+            return;
+        }
+        match self {
+            Node::Leaf(id) => {
+                if *id == x {
+                    *id = y;
+                } else if *id == y {
+                    *id = x;
+                }
+            }
+            Node::Split { a, b, .. } => {
+                a.swap(x, y);
+                b.swap(x, y);
+            }
+        }
+    }
+
     pub(crate) fn layout(&self, area: Rect, path: &mut Vec<bool>, panes: &mut Vec<(u64, Rect)>, dividers: &mut Vec<Divider>) {
         match self {
             Node::Leaf(id) => panes.push((*id, area)),

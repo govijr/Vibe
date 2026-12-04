@@ -65,6 +65,22 @@ pub(crate) use model::*;
 pub(crate) use side_task::{SideKind, SIDE_MARK};
 pub(crate) use widgets::*;
 
+/// The link menu opened by clicking a link in a reply.
+#[derive(Clone)]
+pub(crate) struct LinkMenu {
+    pub(crate) url: String,
+    pub(crate) position: gpui::Point<gpui::Pixels>,
+}
+
+/// A chat pane being dragged by its grip or title.
+#[derive(Clone)]
+pub(crate) struct ChatPaneDrag {
+    pub(crate) id: u64,
+    pub(crate) start: gpui::Point<gpui::Pixels>,
+    pub(crate) target: Option<u64>,
+    pub(crate) active: bool,
+}
+
 pub(crate) struct Gx {
     /// The conversation itself: the agent, its settings and the transcript.
     pub(crate) conv: engine::Conversation,
@@ -199,6 +215,12 @@ pub(crate) struct Gx {
     pub(crate) has_focus: bool,
     /// A chat divider being dragged: which split, its axis, and its area in window points.
     pub(crate) chat_drag: Option<(Vec<bool>, shell::Axis, shell::Rect)>,
+    /// A chat pane being dragged to another pane's place.
+    pub(crate) chat_pane_drag: Option<ChatPaneDrag>,
+    /// Each chat pane's area in this pane, for finding a drop target.
+    pub(crate) chat_pane_rects: Vec<(u64, shell::Rect)>,
+    /// A link clicked in a reply, with where the menu should open.
+    pub(crate) link_menu: Option<LinkMenu>,
     pub(crate) term: terminal::Terminal,
     pub(crate) remote: panels::RemotePicker,
     pub(crate) run: run::Runner,
