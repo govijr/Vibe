@@ -234,6 +234,26 @@ pub fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+pub fn desktop_command_output(command: &mut Command, input: Option<&[u8]>) -> std::io::Result<std::process::Output> {
+    #[cfg(all(unix, not(test)))]
+    return crate::host::command::output(command, input);
+    #[cfg(any(not(unix), test))]
+    {
+        use std::{io::Write, process::Stdio};
+        let Some(input) = input else { return command.output(); };
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let mut stdin = child.stdin.take().expect("configured pipe");
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || stdin.write_all(input));
+            let output = child.wait_with_output();
+            let written = writer.join().map_err(|_| std::io::Error::other("Could not write command input."))?;
+            let output = output?;
+            if output.status.success() { written?; }
+            Ok(output)
+        })
+    }
+}
+
 pub fn notify(title: String, body: String) {
     std::thread::spawn(move || {
         let mut notification = notify_rust::Notification::new();

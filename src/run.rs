@@ -25,7 +25,7 @@ use std::{
 
 use gpui::{div, prelude::*, AnyElement, Context, ElementId, FontWeight, MouseButton};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 mod detect;
 
@@ -80,10 +80,22 @@ struct Live {
     reply: Option<Reply>,
 }
 
+#[cfg(unix)]
+use crate::host::preview::Client as PreviewHandle;
+#[cfg(not(unix))]
+use crate::share::TunnelHandle as PreviewHandle;
+
+fn open_preview(executable: &std::path::Path, url: &str, workspace: &std::path::Path) -> Result<PreviewHandle, String> {
+    #[cfg(unix)]
+    return PreviewHandle::start(executable, url, workspace);
+    #[cfg(not(unix))]
+    { let _ = workspace; PreviewHandle::start(executable, url) }
+}
+
 struct Sharing {
     requested: Instant,
     state: ShareState,
-    tunnel: Option<crate::share::TunnelHandle>,
+    tunnel: Option<PreviewHandle>,
     url: Option<String>,
 }
 
@@ -416,7 +428,7 @@ impl Gx {
         matches!(self.conv.status, Status::Ready) && self.conv.session_id.is_some() && !self.busy()
     }
 
-    fn fix_run_errors(&mut self) {
+    fn fix_run_errors(&mut self, cx: &mut Context<Self>) {
         let Some((shown, prompt)) = self.run_errors() else { return };
         if !self.can_prompt() {
             self.show_flash(self.wait_message());
@@ -424,11 +436,11 @@ impl Gx {
         }
         self.run.failed = None;
         self.run.errors_sent = self.browser.tab.page_errors.len();
-        self.send(shown, prompt, Vec::new());
+        self.send(shown, prompt, Vec::new(), cx);
     }
 
     /// Ask the agent to work out what this project can run.
-    fn set_up_run(&mut self) {
+    fn set_up_run(&mut self, cx: &mut Context<Self>) {
         if !self.can_prompt() {
             self.show_flash(self.wait_message());
             return;
@@ -444,6 +456,7 @@ impl Gx {
              any listed target that no longer works. Then call run_app for each and check it actually works."
                 .into(),
             Vec::new(),
+            cx,
         );
     }
 
@@ -501,7 +514,7 @@ impl Gx {
         for (name, share) in &mut self.run.sharing {
             if let ShareState::WaitingForServer(cloudflared) = &share.state {
                 if let Some(url) = self.run.live.get(name).and_then(|live| live.local_url.as_deref()) {
-                    share.state = match crate::share::TunnelHandle::start(cloudflared, url) {
+                    share.state = match open_preview(cloudflared, url, &self.workspace) {
                         Ok(tunnel) => {
                             share.tunnel = Some(tunnel);
                             ShareState::Connecting
@@ -514,7 +527,7 @@ impl Gx {
                     cx.notify();
                 }
             }
-            if let Some(event) = share.tunnel.as_mut().and_then(crate::share::TunnelHandle::poll) {
+            if let Some(event) = share.tunnel.as_mut().and_then(PreviewHandle::poll) {
                 match event {
                     crate::share::Event::Ready(url) => {
                         share.url = Some(url);
@@ -630,13 +643,13 @@ impl Gx {
     /// The Run button (a menu of targets when there are several) and,
     /// after a crash or page error, Fix with agent.
     /// The Run shortcut: what the Run button would do.
-    pub fn run_shortcut(&mut self) {
+    pub fn run_shortcut(&mut self, cx: &mut Context<Self>) {
         if self.remote_host.is_some() {
             self.open_terminal();
             return;
         }
         match self.run.targets.len() {
-            0 => self.set_up_run(),
+            0 => self.set_up_run(cx),
             1 => {
                 let name = self.run.targets[0].name.clone();
                 if self.run.live.is_empty() {
@@ -663,7 +676,7 @@ impl Gx {
                     .hover(|s| s.bg(rgba(0xc0392b24)))
                     .child("Fix with agent")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.fix_run_errors();
+                        this.fix_run_errors(cx);
                         cx.notify();
                     })),
             );
@@ -672,7 +685,7 @@ impl Gx {
         let running = self.run.live.len();
         let button = match targets.len() {
             0 => pill("run-setup", MUTED).child(play_icon(MUTED)).child("Set up Run").on_click(cx.listener(|this, _, _, cx| {
-                this.set_up_run();
+                this.set_up_run(cx);
                 cx.notify();
             })),
             1 => {
@@ -862,7 +875,7 @@ impl Gx {
                     .text_color(rgb(MUTED))
                     .child("Update targets with agent…")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_up_run();
+                        this.set_up_run(cx);
                         cx.notify();
                     })),
             );
@@ -931,5 +944,28 @@ mod tests {
     #[test]
     fn remote_urls_need_no_wait() {
         assert!(answers("https://example.com"));
+    }
+}
+
+impl Gx {
+    pub(crate) fn automation_run(&mut self, method: &str, params: &Value) -> crate::automation::Result<Value> {
+        match method {
+            "run_list" => {
+                self.reload_run_config();
+                Ok(json!({"targets": self.run.targets.iter().map(|target| json!({
+                    "name": target.name, "command": target.command, "url": target.url,
+                    "detected": target.detected, "tab": self.run.live.get(&target.name).map(|live| live.tab),
+                    "share_url": self.run.sharing.get(&target.name).and_then(|share| share.url.as_deref())
+                })).collect::<Vec<_>>()}))
+            }
+            "run_stop" => {
+                let name = crate::automation::string(params, "name")?;
+                let key = self.run.live.keys().find(|key| same_name(key, name))
+                    .cloned().ok_or("No running target by that name.")?;
+                self.stop_target(&key);
+                Ok(json!({"stopped": key}))
+            }
+            _ => Err(format!("Unknown Run operation {method}")),
+        }
     }
 }

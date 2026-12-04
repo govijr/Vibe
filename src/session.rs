@@ -38,11 +38,30 @@ pub struct SavedView {
     pub machine: Option<String>,
     pub chat: SavedChat,
     pub tools: SavedTools,
-    /// Chats split off beside the workspace's own.
+    /// Split-off conversations, including ones with a closed pane.
     pub chats: Vec<SavedChat>,
-    /// The chat area's splits: leaf 0 is `chat`, leaf i is `chats[i - 1]`.
+    /// Visible panes: leaf 0 is `chat`, leaf i is `chats[i - 1]`.
     pub chat_layout: Option<SavedNode>,
     pub chat_focus: usize,
+}
+
+impl SavedView {
+    fn restore_chat_layout(&self, ids: &[u64]) -> (Node, u64) {
+        let id = |i: usize| if i == 0 { Some(0) } else { ids.get(i - 1).copied() };
+        let tree = self.chat_layout.as_ref().and_then(|layout| layout.to_node(&id));
+        let tree = tree.filter(|tree| tree.contains(0)).unwrap_or_else(|| {
+            // Older saved views without a layout showed all their chats.
+            let mut tree = Node::Leaf(0);
+            let mut last = 0;
+            for chat in ids {
+                tree.split(last, Axis::Column, *chat);
+                last = *chat;
+            }
+            tree
+        });
+        let focus = id(self.chat_focus).filter(|id| tree.contains(*id)).unwrap_or(0);
+        (tree, focus)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -283,19 +302,7 @@ impl crate::chat::Gx {
         }
         if !view.chats.is_empty() {
             let ids: Vec<u64> = view.chats.iter().map(|c| self.add_chat(Some(c.clone()), window, cx)).collect();
-            let id = |i: usize| if i == 0 { Some(0) } else { ids.get(i - 1).copied() };
-            let tree = view.chat_layout.as_ref().and_then(|l| l.to_node(&id));
-            // Chats the saved splits don't place go below the rest.
-            let mut tree = tree.unwrap_or(Node::Leaf(0));
-            for chat in &ids {
-                if !tree.contains(*chat) {
-                    let mut leaves = Vec::new();
-                    tree.leaves(&mut leaves);
-                    tree.split(*leaves.last().unwrap_or(&0), Axis::Column, *chat);
-                }
-            }
-            self.chat_tree = tree;
-            self.chat_focus = id(view.chat_focus).filter(|c| self.chat_tree.contains(*c)).unwrap_or(0);
+            (self.chat_tree, self.chat_focus) = view.restore_chat_layout(&ids);
         }
         cx.notify();
     }
@@ -304,6 +311,36 @@ impl crate::chat::Gx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_chat_layout_keeps_closed_panes_hidden() {
+        let saved = SavedView {
+            chats: vec![SavedChat::default(), SavedChat::default()],
+            chat_layout: Some(SavedNode::Split {
+                row: true,
+                ratio: 0.5,
+                a: Box::new(SavedNode::Leaf(0)),
+                b: Box::new(SavedNode::Leaf(2)),
+            }),
+            chat_focus: 1,
+            ..SavedView::default()
+        };
+        let saved: SavedView = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        let (layout, focus) = saved.restore_chat_layout(&[10, 11]);
+        assert_eq!(saved.chats.len(), 2);
+        assert!(layout.contains(11));
+        assert!(!layout.contains(10));
+        assert_eq!(focus, 0);
+    }
+
+    #[test]
+    fn restoring_legacy_chats_without_a_layout_shows_their_panes() {
+        let saved: SavedView = serde_json::from_str(r#"{"chats":[{}],"chat_focus":1}"#).unwrap();
+        let (layout, focus) = saved.restore_chat_layout(&[10]);
+        assert!(layout.contains(0));
+        assert!(layout.contains(10));
+        assert_eq!(focus, 10);
+    }
 
     #[test]
     fn layout_round_trips_through_indexes() {

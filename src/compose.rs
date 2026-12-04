@@ -90,6 +90,29 @@ impl Attachment {
     }
 }
 
+/// Pull earlier chats that were sent as text blocks back out of a replayed
+/// prompt, so they show as their chip again instead of a wall of transcript.
+pub fn restore_prompt_attachments(prompt: &mut String, attachments: &mut Vec<Attachment>) {
+    const CHAT: &str = "For context, an earlier conversation, \"";
+    const OPEN: &str = "\":\n\n<conversation>\n";
+    const CLOSE: &str = "\n</conversation>";
+    let mut out = String::with_capacity(prompt.len());
+    let mut rest = prompt.as_str();
+    while let Some(start) = rest.find(CHAT) {
+        let after = &rest[start + CHAT.len()..];
+        let Some(quote) = after.find(OPEN) else { break };
+        let body = &after[quote + OPEN.len()..];
+        let Some(end) = body.find(CLOSE) else { break };
+        out.push_str(&rest[..start]);
+        attachments.push(Attachment::Chat { title: after[..quote].to_string(), text: body[..end].to_string() });
+        rest = &body[end + CLOSE.len()..];
+    }
+    out.push_str(rest);
+    if out != *prompt {
+        *prompt = out;
+    }
+}
+
 /// Codex history can replay an image as a data URL inside a text block.
 pub fn restore_prompt_images(prompt: &mut String, attachments: &mut Vec<Attachment>) {
     const MARKER: &str = "[@image](data:";

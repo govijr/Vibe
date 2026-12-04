@@ -26,10 +26,14 @@ pub enum Incoming {
     Closed(String),
 }
 
+enum Transport {
+    Process { child: Child, tree: crate::platform::ProcessTree, stdin: ChildStdin },
+    #[cfg(unix)]
+    Host(crate::host::acp_client::Transport),
+}
+
 pub struct Acp {
-    child: Child,
-    process_tree: crate::platform::ProcessTree,
-    stdin: ChildStdin,
+    transport: Transport,
     next_id: u64,
     inbox: Arc<Mutex<VecDeque<Incoming>>>,
     stderr: Arc<Mutex<VecDeque<String>>>,
@@ -38,6 +42,33 @@ pub struct Acp {
 }
 
 impl Acp {
+    pub fn connect(agent: &str, program: &Path, args: &[String], env: &[(String, String)], cwd: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        return Self::connect_host(crate::host::ipc::Launch::Local {
+            agent: agent.to_owned(), program: program.to_owned(), args: args.to_vec(), env: env.to_vec(), cwd: cwd.to_owned(),
+        });
+        #[cfg(not(unix))]
+        { let _ = agent; Self::spawn(program, args, env, cwd) }
+    }
+
+    pub fn connect_remote(host: &crate::remote::Host, agent: &Agent, cwd: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        return Self::connect_host(crate::host::ipc::Launch::Remote {
+            profile: host.profile(), agent: agent.id().into(), cwd: cwd.to_owned(),
+        }).map_err(|error| error.to_string());
+        #[cfg(not(unix))]
+        Self::spawn_remote(host, agent, cwd)
+    }
+
+    #[cfg(unix)]
+    fn connect_host(launch: crate::host::ipc::Launch) -> std::io::Result<Self> {
+        let inbox = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr = Arc::new(Mutex::new(VecDeque::new()));
+        let installing = Arc::new(AtomicBool::new(false));
+        let transport = crate::host::acp_client::Transport::connect(launch, inbox.clone(), stderr.clone(), installing.clone())?;
+        Ok(Self { transport: Transport::Host(transport), next_id: 1, inbox, stderr, installing })
+    }
+
     pub fn spawn(program: &Path, args: &[String], env: &[(String, String)], cwd: &Path) -> std::io::Result<Self> {
         let mut cmd = crate::platform::background_command(program);
         cmd.args(args).envs(env.iter().map(|(k, v)| (k, v))).current_dir(cwd);
@@ -112,7 +143,7 @@ impl Acp {
             sink.lock().unwrap().push_back(Incoming::Closed(why));
             crate::wake::poke();
         });
-        Ok(Self { child, process_tree, stdin, next_id: 1, inbox, stderr, installing })
+        Ok(Self { transport: Transport::Process { child, tree: process_tree, stdin }, next_id: 1, inbox, stderr, installing })
     }
 
     pub fn drain(&self) -> Vec<Incoming> {
@@ -127,9 +158,14 @@ impl Acp {
     /// How the agent's process exited, once its output has closed. Waits a
     /// moment for it, since stdout closes just before the process ends.
     pub fn exit_code(&mut self) -> Option<i32> {
+        let child = match &mut self.transport {
+            Transport::Process { child, .. } => child,
+            #[cfg(unix)]
+            Transport::Host(host) => return *host.exit_code.lock().unwrap(),
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
         loop {
-            match self.child.try_wait() {
+            match child.try_wait() {
                 Ok(Some(status)) => return status.code(),
                 Ok(None) if std::time::Instant::now() < deadline => thread::sleep(std::time::Duration::from_millis(10)),
                 _ => return None,
@@ -142,11 +178,17 @@ impl Acp {
         last_lines(&self.stderr, n)
     }
 
-    fn send(&mut self, msg: Value) {
-        let mut line = msg.to_string();
-        line.push('\n');
-        let _ = self.stdin.write_all(line.as_bytes());
-        let _ = self.stdin.flush();
+    pub(crate) fn send(&mut self, msg: Value) {
+        match &mut self.transport {
+            Transport::Process { stdin, .. } => {
+                let mut line = msg.to_string();
+                line.push('\n');
+                let _ = stdin.write_all(line.as_bytes());
+                let _ = stdin.flush();
+            }
+            #[cfg(unix)]
+            Transport::Host(host) => host.send(&msg),
+        }
     }
 
     pub fn request(&mut self, method: &str, params: Value) -> u64 {
@@ -154,6 +196,17 @@ impl Acp {
         self.next_id += 1;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         id
+    }
+
+    pub fn conversation_request(&mut self, method: &str, params: Value) -> u64 {
+        #[cfg(unix)]
+        if let Transport::Host(host) = &mut self.transport {
+            let id = self.next_id;
+            self.next_id += 1;
+            host.send(&json!({"conversation": {"jsonrpc": "2.0", "id": id, "method": method, "params": params}}));
+            return id;
+        }
+        self.request(method, params)
     }
 
     pub fn notify(&mut self, method: &str, params: Value) {
@@ -171,7 +224,11 @@ impl Acp {
 
 impl Drop for Acp {
     fn drop(&mut self) {
-        self.process_tree.terminate(&mut self.child);
+        match &mut self.transport {
+            Transport::Process { child, tree, .. } => tree.terminate(child),
+            #[cfg(unix)]
+            Transport::Host(_) => {}
+        }
     }
 }
 
@@ -554,6 +611,16 @@ impl Agent {
     /// The program to run and its arguments: the env override, else the
     /// first launch whose program exists.
     pub fn find(&self) -> Option<(PathBuf, Vec<String>)> {
+        self.find_with(true)
+    }
+
+    /// The same, for work nobody asked for: only what's already on this
+    /// computer, leaving npx's cache and its update check alone.
+    pub fn find_installed(&self) -> Option<(PathBuf, Vec<String>)> {
+        self.find_with(false).filter(|(bin, _)| bin.file_stem().is_none_or(|name| name != "npx"))
+    }
+
+    fn find_with(&self, update: bool) -> Option<(PathBuf, Vec<String>)> {
         if let Some(p) = self.bin_env.as_ref().and_then(std::env::var_os) {
             let args = self.launches.first().map(|l| l.args.clone()).unwrap_or_default();
             return Some((PathBuf::from(p), args));
@@ -563,7 +630,7 @@ impl Agent {
             // `npx -y pkg` keeps an idle `npm exec` process (50–80 MB) alive
             // for the agent's whole life; run npx's cached copy with node instead.
             if l.bin == "npx" && l.args.first().is_some_and(|a| a == "-y") {
-                if let Some((node, script)) = l.args.get(1).and_then(|pkg| npx_cached(pkg)) {
+                if let Some((node, script)) = l.args.get(1).and_then(|pkg| npx_cached(pkg, update)) {
                     let args = std::iter::once(script.to_string_lossy().into_owned()).chain(l.args[2..].iter().cloned()).collect();
                     return Some((node, args));
                 }
@@ -645,7 +712,7 @@ const NPX_REFRESH: std::time::Duration = std::time::Duration::from_secs(3 * 24 *
 /// npx's cached copy of `spec` (`name` or `name@version`): node and the
 /// package's bin script. None when it isn't cached yet, or it's due for
 /// npx to check for an update (this launch goes through npx then).
-fn npx_cached(spec: &str) -> Option<(PathBuf, PathBuf)> {
+fn npx_cached(spec: &str, update: bool) -> Option<(PathBuf, PathBuf)> {
     let name = match spec.strip_prefix('@') {
         Some(rest) => &spec[..rest.find('@').map_or(spec.len(), |i| i + 1)],
         None => spec.split('@').next()?,
@@ -669,7 +736,7 @@ fn npx_cached(spec: &str) -> Option<(PathBuf, PathBuf)> {
         .max_by_key(|(_, m)| mtime(m))?;
     let stamp = dir.join(".gx-checked");
     let checked = mtime(&stamp).max(mtime(&manifest))?;
-    if checked.elapsed().map_or(true, |age| age > NPX_REFRESH) {
+    if update && checked.elapsed().map_or(true, |age| age > NPX_REFRESH) {
         let _ = std::fs::write(&stamp, b"");
         return None;
     }

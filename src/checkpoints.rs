@@ -16,7 +16,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -236,25 +236,15 @@ impl Store {
     }
 
     fn git_input(&self, args: &[&str], input: &str) -> Result<String, String> {
-        use std::io::Write;
-        let mut child = self
-            .command()
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let output = crate::platform::desktop_command_output(self.command().args(args), Some(input.as_bytes()))
             .map_err(|e| format!("Couldn't run git: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(input.as_bytes()).map_err(|e| e.to_string())?;
-        }
-        finish(child.wait_with_output().map_err(|e| e.to_string())?, args)
+        finish(output, args)
     }
 }
 
 fn run(command: &mut Command) -> Result<String, String> {
     let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-    let out = command.output().map_err(|e| format!("Couldn't run git: {e}"))?;
+    let out = crate::platform::desktop_command_output(command, None).map_err(|e| format!("Couldn't run git: {e}"))?;
     finish(out, &args.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
