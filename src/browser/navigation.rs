@@ -235,3 +235,60 @@ impl Browser {
         self.visible = false;
     }
 }
+
+impl Browser {
+    pub(crate) fn automation_tabs(&mut self, method: &str, params: &Value) -> crate::automation::Result<Value> {
+        use serde_json::json;
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+        for tab in std::iter::once(&mut self.tab).chain(self.tabs.iter_mut()) {
+            if tab.automation_id == 0 {
+                tab.automation_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let active = self.tab.automation_id;
+        Ok(match method {
+            "browser_tabs" => json!({
+                "active": active,
+                "tabs": std::iter::once(&self.tab).chain(&self.tabs).map(|tab| json!({
+                    "id": tab.automation_id, "url": tab.url, "title": tab.title, "loading": tab.loading
+                })).collect::<Vec<_>>()
+            }),
+            "browser_new_tab" => {
+                if self.tabs.len() + 1 >= MAX_TABS {
+                    return Err(TABS_FULL.into());
+                }
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                self.cancel_calls("The browser opened a new tab");
+                self.open_tab(Tab {
+                    automation_id: id,
+                    _counted: Some(self.tab_count.clone()),
+                    ..Tab::default()
+                });
+                if let Some(url) = params["url"].as_str() {
+                    self.go(url);
+                }
+                json!({"tab": id})
+            }
+            "browser_focus_tab" | "browser_close_tab" => {
+                let id = params["tab"].as_u64().ok_or("Provide a browser tab ID")?;
+                let closing = method == "browser_close_tab";
+                if id == active {
+                    if closing {
+                        self.close_tab();
+                    }
+                } else {
+                    let index = self.tabs.iter().position(|tab| tab.automation_id == id)
+                        .ok_or_else(|| format!("No browser tab {id}"))?;
+                    if closing {
+                        self.tabs.remove(index);
+                    } else {
+                        self.switch_tab(index);
+                    }
+                }
+                json!({"tab": id})
+            }
+            _ => return Err(format!("Unknown browser tab operation {method}")),
+        })
+    }
+}

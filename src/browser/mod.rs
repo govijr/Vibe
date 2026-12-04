@@ -134,6 +134,7 @@ pub struct Failure {
 
 #[derive(Default)]
 pub struct Tab {
+    automation_id: u64,
     web: Option<WebView>,
     #[cfg(windows)]
     pending: Option<crate::windows_host::Pending>,
