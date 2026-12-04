@@ -298,7 +298,7 @@ impl Gx {
         }
         if let PaletteMode::Rename { id } = p.mode.clone() {
             self.palette = None;
-            self.rename(&id, self.query.text.trim().to_string());
+            self.rename(&id, self.query.text.trim().to_string(), cx);
             return;
         }
         if let PaletteMode::RemoteFolder { host } = &p.mode {
