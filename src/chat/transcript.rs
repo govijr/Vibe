@@ -132,10 +132,10 @@ impl Gx {
     }
 
     pub(crate) fn render_text(&self, t: usize, item: usize, visible: &str, streaming: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let blocks = md::parse(visible);
+        let blocks = md::parse_cached(visible);
         let count = blocks.len();
         let mut out = Vec::new();
-        for (b, block) in blocks.into_iter().enumerate() {
+        for (b, block) in blocks.iter().cloned().enumerate() {
             let tail = streaming && b + 1 == count;
             match block {
                 md::MdBlock::Code { text, lang } => {
@@ -478,7 +478,7 @@ impl Gx {
                         .child(div().text_size(px(9.)).text_color(rgb(ACCENT)).child("▶"))
                         .child("Continue")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.resume();
+                            this.resume(cx);
                             cx.notify();
                         })),
                 );
@@ -497,7 +497,7 @@ impl Gx {
                     .cursor_pointer()
                     .child("Retry")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.retry(t);
+                        this.retry(t, cx);
                         cx.notify();
                     })),
             );

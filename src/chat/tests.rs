@@ -32,6 +32,50 @@ mod replay_tests {
     }
 
     #[test]
+    fn replay_restores_an_earlier_chat_as_a_chip() {
+        let transcript = "# Build sharing\n<!-- cwd: /work -->\n## You\n\nmake a link\n";
+        let block = Attachment::Chat { title: "Build sharing".into(), text: transcript.into() }.content_block(std::path::Path::new("."));
+        let sent = block["text"].as_str().unwrap();
+        let prompt = format!("the earlier chat \"Build sharing\" it broke!!{sent}");
+
+        let mut turn = Turn::new(String::new(), false);
+        for chunk in [&prompt[..30], &prompt[30..]] {
+            turn.push_replayed_prompt(&json!({"type": "text", "text": chunk}));
+        }
+        compose::restore_prompt_attachments(&mut turn.prompt, &mut turn.attachments);
+
+        assert_eq!(turn.prompt, "the earlier chat \"Build sharing\" it broke!!");
+        assert_eq!(turn.attachments.len(), 1);
+        let Attachment::Chat { title, text } = &turn.attachments[0] else { panic!("expected chat attachment") };
+        assert_eq!(title, "Build sharing");
+        assert_eq!(text, transcript.trim_end());
+    }
+
+    #[test]
+    fn replay_restores_each_earlier_chat_and_leaves_other_text_alone() {
+        let block = |title: &str, text: &str| {
+            Attachment::Chat { title: title.into(), text: text.into() }.content_block(std::path::Path::new("."))["text"].as_str().unwrap().to_string()
+        };
+        let mut turn = Turn::new(String::new(), false);
+        turn.push_replayed_prompt(&json!({"type": "text", "text": format!(
+            "one{}two{}",
+            block("First", "# First\n\nhello\n"),
+            block("Second", "# Second\n\nbye\n")
+        )}));
+        compose::restore_prompt_attachments(&mut turn.prompt, &mut turn.attachments);
+
+        assert_eq!(turn.prompt, "onetwo");
+        let names: Vec<_> = turn.attachments.iter().map(Attachment::name).collect();
+        assert_eq!(names, ["First", "Second"]);
+
+        // Text that only looks like the marker, without a whole block, stays put.
+        let mut turn = Turn::new("For context, an earlier conversation, \"Broken\": nothing".into(), false);
+        compose::restore_prompt_attachments(&mut turn.prompt, &mut turn.attachments);
+        assert_eq!(turn.prompt, "For context, an earlier conversation, \"Broken\": nothing");
+        assert!(turn.attachments.is_empty());
+    }
+
+    #[test]
     fn replay_restores_structured_image_and_hides_invalid_image_data() {
         let mut turn = Turn::new(String::new(), false);
         let image = json!({"type": "image", "mimeType": "image/png", "data": "aW1hZ2U="});

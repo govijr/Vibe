@@ -17,7 +17,8 @@ impl Render for Gx {
         let vp = window.viewport_size();
         self.window_size = (f32::from(vp.width), f32::from(vp.height));
         // Drawn in a window in front: whatever finished here has been seen.
-        if self.unread && window.is_window_active() && !self.busy() {
+        let agent_visible = self.bench.doc.is_none();
+        if agent_visible && self.unread && window.is_window_active() && !self.busy() {
             self.unread = false;
             cx.defer_in(window, |this, _, cx| {
                 cx.notify();
@@ -54,24 +55,33 @@ impl Render for Gx {
         let chat_w = pane_w - (left_w.unwrap_or(0.) + right_w.unwrap_or(0.)) * z;
         let chat_h = pane_h - bottom_h.unwrap_or(0.) * z;
 
-        // The chat area's panes: this conversation is pane 0.
+        // The Agent tab owns the whole split layout. Its tab strip spans
+        // the workspace, and file and tool tabs use the same area.
+        let agent_tabs = self.render_conversation_file_tabs(cx);
+        let chat_top = if agent_tabs.is_some() { 74. * z } else { 0. };
+        let chat_body_h = (chat_h - chat_top).max(0.);
+        let chat_rect = shell::Rect { x: 0., y: 0., w: chat_w, h: chat_body_h };
         let mut leaves = Vec::new();
         let mut dividers = Vec::new();
-        if host && !self.split_chats.is_empty() {
-            self.chat_tree.layout(shell::Rect { x: 0., y: 0., w: chat_w, h: chat_h }, &mut Vec::new(), &mut leaves, &mut dividers);
+        if host && agent_visible {
+            self.chat_tree.layout(chat_rect, &mut Vec::new(), &mut leaves, &mut dividers);
         } else {
-            leaves.push((0, shell::Rect { x: 0., y: 0., w: chat_w, h: chat_h }));
+            leaves.push((0, chat_rect));
         }
-        let own_w = leaves.iter().find(|l| l.0 == 0).map(|l| l.1.w).unwrap_or(chat_w);
-        let own_rect = leaves.iter().find(|l| l.0 == 0).map(|l| l.1)
-            .unwrap_or(shell::Rect { x: 0., y: 0., w: chat_w, h: chat_h });
+        for (id, chat) in &self.split_chats {
+            if chat.read(cx).shown && !leaves.iter().any(|(visible, _)| visible == id) {
+                chat.update(cx, |chat, _| chat.hide_chat_view());
+            }
+        }
+        let own_rect = leaves.iter().find(|l| l.0 == 0).map(|l| l.1).unwrap_or(chat_rect);
+        let own_w = own_rect.w;
         // A narrow pane narrows the column, and drops the notes margin once
         // it can't hang beside the column.
         let pane = own_w / z;
         let (content, margin, rail_fits) = chat_columns(pane);
         theme::set_columns(content, margin);
         // Where this pane's split and close buttons end (see `pane_controls`).
-        let under_bar = if host { leaves.iter().find(|l| l.0 == 0).is_none_or(|l| l.1.y < 1.) } else { self.under_bar };
+        let under_bar = if host { chat_top + own_rect.y < 1. } else { self.under_bar };
         let controls_end = controls_top(under_bar) + 24.;
 
         self.selection.begin_frame();
@@ -84,7 +94,8 @@ impl Render for Gx {
         } else {
             self.render_turn(self.active.min(self.conv.turns.len() - 1), cx)
         };
-        let top_pad = if self.conv.turns.is_empty() { 180. } else { 96. };
+        let top_pad: f32 = if self.conv.turns.is_empty() { 180. } else { 96. };
+        let top_pad = (top_pad - chat_top / z).max(48.);
 
         let doc = if let Some(t) = self.active_tool_tab() {
             Some(self.render_tool_tab(t, own_w / z, own_rect.h / z, window, cx))
@@ -118,7 +129,6 @@ impl Render for Gx {
                 d.child(div().absolute().top_0().left_0().right_0().h(px(controls_end + 4.)).bg(rgb(0xffffff)))
                     .child(div().absolute().top(px(controls_end + 4.)).left_0().right_0().h(px(16.)).bg(page_fade(180., 0.)))
             })
-            .children(self.render_conversation_file_tabs(cx))
             .when(rail_fits && self.conv.turns.len() > 1 && self.bench.doc.is_none(), |d| {
                 d.child(div().absolute().left(px(RAIL_X)).top(relative(0.36)).child(self.render_minimap(cx)))
             })
@@ -157,11 +167,11 @@ impl Render for Gx {
                 let el = if id == 0 {
                     main.take().unwrap_or_else(|| div().into_any_element())
                 } else if let Some((_, g)) = self.split_chats.iter().find(|(c, _)| *c == id) {
-                    let bounds = Bounds::new(point(gpui::px(pane_x + chat_x + r.x), gpui::px(pane_y + r.y)), size(gpui::px(r.w), gpui::px(r.h)));
+                    let bounds = Bounds::new(point(gpui::px(pane_x + chat_x + r.x), gpui::px(pane_y + chat_top + r.y)), size(gpui::px(r.w), gpui::px(r.h)));
                     g.update(cx, |g, _| {
                         g.pane = bounds;
                         g.shown = true;
-                        g.under_bar = r.y < 1.;
+                        g.under_bar = chat_top + r.y < 1.;
                         wake::poke();
                         g.zoom = z;
                         g.appearance = self.appearance;
@@ -201,7 +211,7 @@ impl Render for Gx {
             }
             for (i, d) in dividers.iter().enumerate() {
                 let (path, axis) = (d.path.clone(), d.axis);
-                let win_area = shell::Rect { x: pane_x + chat_x + d.area.x, y: pane_y + d.area.y, ..d.area };
+                let win_area = shell::Rect { x: pane_x + chat_x + d.area.x, y: pane_y + chat_top + d.area.y, ..d.area };
                 let grab = match axis {
                     shell::Axis::Row => shell::Rect { x: d.line.x - 3., w: d.line.w + 6., ..d.line },
                     shell::Axis::Column => shell::Rect { y: d.line.y - 3., h: d.line.h + 6., ..d.line },
@@ -269,20 +279,19 @@ impl Render for Gx {
         if !self.tool_visible(docks::Tool::Terminal) {
             self.term.focused = false;
         }
-        let center = div().flex_1().min_w_0().h_full().flex().flex_col().child(chat_area).children(bottom_el);
+        let tab_content = div().relative().flex_1().min_h_0().flex().flex_col()
+            .pt(gpui::px(chat_top)).child(chat_area).children(agent_tabs);
+        let center = div().flex_1().min_w_0().h_full().flex().flex_col().child(tab_content).children(bottom_el);
 
         let hide_pane_controls = crate::app_state::topbar_icons_auto_hide() && !(self.topbar_hovered || self.pane_controls_hovered);
         // Each chat pane's own controls, in its top-right corner: split it,
         // and close it if it was split off.
         let mut pane_controls = Vec::new();
-        if host {
+        if host && agent_visible {
             for (id, r) in &leaves {
                 let id = *id;
-                // An open file or diff has its own buttons there.
-                if id == 0 && self.bench.doc.is_some() {
-                    continue;
-                }
-                let top = r.y.max(0.) + controls_top(r.y < 1.) * z;
+                let y = chat_top + r.y;
+                let top = y.max(0.) + controls_top(y < 1.) * z;
                 let right = pane_w - (chat_x + r.x + r.w) + 10. * z;
                 let split = |this: &Self, key: &'static str, icon: &'static str, axis: shell::Axis| {
                     this.topbar_icon(key, icon, false, false).on_click(cx.listener(move |this, _, window, cx| {
@@ -309,9 +318,8 @@ impl Render for Gx {
                     .child(split(self, "pane-split-right", "icons/split-right.svg", shell::Axis::Row))
                     .child(split(self, "pane-split-down", "icons/split-down.svg", shell::Axis::Column));
                 if id != 0 {
-                    el = el.child(self.topbar_icon("pane-close", "icons/close.svg", false, false).on_click(cx.listener(move |this, _, _, cx| {
-                        this.close_chat(id);
-                        cx.notify();
+                    el = el.child(self.topbar_icon("pane-close", "icons/close.svg", false, false).on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_chat(id, window, cx);
                     })));
                 }
                 pane_controls.push(el.into_any_element());
@@ -368,7 +376,7 @@ impl Render for Gx {
             .children(right_el)
             .when(host, |d| d.child(self.render_topbar((chat_x, chat_w), cx)))
             .children(pane_controls)
-            .when(host && cx.has_active_drag(), |d| d.child(self.render_drop_zones(38., ((chat_x + own_rect.x) / z, own_rect.y / z + 38., own_w / z), cx)))
+            .when(host && cx.has_active_drag(), |d| d.child(self.render_drop_zones(38., ((chat_x + own_rect.x) / z, (chat_top + own_rect.y) / z + 38., own_w / z), cx)))
             .when(self.sidebar, |d| d.child(self.render_sidebar(cx)))
             .when(self.palette.is_some(), |d| d.child(self.render_palette(cx)))
             .when(self.settings, |d| d.child(self.render_settings(cx)))

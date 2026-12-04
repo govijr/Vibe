@@ -48,10 +48,9 @@ pub(crate) fn damaged_download_hint(msg: &str) -> String {
     }
 }
 
-/// "2026-11-24T09:15:00Z" → "3h ago". Falls back to the date.
-pub(crate) fn relative_time(iso: &str) -> String {
-    let parse = || -> Option<i64> {
-        let (date, time) = iso.split_once('T')?;
+pub(crate) fn history_timestamp(value: &str) -> Option<i64> {
+    value.parse().ok().or_else(|| {
+        let (date, time) = value.split_once('T')?;
         let mut d = date.split('-').map(|x| x.parse::<i64>().ok());
         let (y, m, day) = (d.next()??, d.next()??, d.next()??);
         let mut t = time.trim_end_matches('Z').split([':', '.', '+']).map(|x| x.parse::<i64>().ok());
@@ -63,8 +62,12 @@ pub(crate) fn relative_time(iso: &str) -> String {
         let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
         Some((era * 146097 + doe - 719468) * 86400 + h * 3600 + mi * 60 + s)
-    };
-    let Some(then) = parse() else { return iso.split('T').next().unwrap_or(iso).to_string() };
+    })
+}
+
+/// "2026-11-24T09:15:00Z" → "3h ago". Falls back to the date.
+pub(crate) fn relative_time(iso: &str) -> String {
+    let Some(then) = history_timestamp(iso) else { return iso.split('T').next().unwrap_or(iso).to_string() };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(then);
     let secs = (now - then).max(0);
     match secs {
@@ -72,6 +75,7 @@ pub(crate) fn relative_time(iso: &str) -> String {
         60..=3599 => format!("{}m ago", secs / 60),
         3600..=86399 => format!("{}h ago", secs / 3600),
         86400..=604799 => format!("{}d ago", secs / 86400),
-        _ => iso.split('T').next().unwrap_or(iso).to_string(),
+        _ if iso.contains('T') => iso.split('T').next().unwrap_or(iso).to_string(),
+        _ => format!("{}d ago", secs / 86400),
     }
 }

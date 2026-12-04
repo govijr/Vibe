@@ -46,8 +46,7 @@ impl Gx {
     pub(crate) fn split_chat(&mut self, axis: shell::Axis, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.add_chat(None, window, cx);
         self.chat_tree.split(self.chat_focus, axis, id);
-        self.chat_focus = id;
-        cx.notify();
+        self.show_chat(id, window, cx);
     }
 
     /// A chat pane in this workspace's folder, not yet in `chat_tree`.
@@ -66,15 +65,15 @@ impl Gx {
         let chat = cx.new(|cx| {
             let mut g = Gx::new_restored(path, machine, saved, window, cx);
             g.chat_only = true;
+            g.shown = false;
             g.host = Some(host);
             g.place = place;
             g
         });
-        cx.subscribe(&chat, move |this, _, ev: &shell::ShellEvent, cx| {
+        cx.subscribe_in(&chat, window, move |this, _, ev: &shell::ShellEvent, window, cx| {
             match ev {
                 shell::ShellEvent::ClosePane => {
-                    this.close_chat(id);
-                    cx.emit(shell::ShellEvent::LeftFolder);
+                    this.close_chat(id, window, cx);
                 }
                 shell::ShellEvent::LeftFolder => cx.emit(shell::ShellEvent::LeftFolder),
                 shell::ShellEvent::ToggleSwitcher => cx.emit(shell::ShellEvent::ToggleSwitcher),
@@ -82,6 +81,9 @@ impl Gx {
                 shell::ShellEvent::PinsChanged => cx.emit(shell::ShellEvent::PinsChanged),
                 shell::ShellEvent::TopbarIconsChanged => cx.emit(shell::ShellEvent::TopbarIconsChanged),
                 shell::ShellEvent::CloseInbox => cx.emit(shell::ShellEvent::CloseInbox),
+                shell::ShellEvent::OpenHistoryChat { agent, session, cwd, .. } => cx.emit(shell::ShellEvent::OpenHistoryChat {
+                    agent: agent.clone(), session: session.clone(), cwd: cwd.clone(), split: Some(id),
+                }),
                 shell::ShellEvent::CycleWorkspace { back } => cx.emit(shell::ShellEvent::CycleWorkspace { back: *back }),
                 shell::ShellEvent::OpenCards => cx.emit(shell::ShellEvent::OpenCards),
                 shell::ShellEvent::NewBlankWorkspace => cx.emit(shell::ShellEvent::NewBlankWorkspace),
@@ -95,15 +97,51 @@ impl Gx {
         id
     }
 
-    /// Close a split-off chat; its agent stops.
-    pub(crate) fn close_chat(&mut self, id: u64) {
-        if let Some(t) = self.chat_tree.clone().remove(id) {
-            self.chat_tree = t;
+    /// Hide the pane and keep the conversation available in the Inbox.
+    pub(crate) fn close_chat(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if id == 0 || !self.chat_tree.contains(id) {
+            return;
         }
-        self.split_chats.retain(|(c, _)| *c != id);
+        self.chat_tree = self.chat_tree.clone().remove(id).expect("the workspace chat remains");
+        if let Some((_, chat)) = self.split_chats.iter().find(|(chat_id, _)| *chat_id == id) {
+            chat.update(cx, |chat, _| chat.hide_chat_view());
+        }
+        self.chat_drag = None;
         if self.chat_focus == id {
             self.chat_focus = 0;
+            window.focus(&self.focus);
         }
+        cx.notify();
+    }
+
+    /// Show the same live conversation, restoring its pane if it was closed.
+    pub(crate) fn show_chat(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = if id == 0 {
+            self.focus.clone()
+        } else {
+            let Some((_, chat)) = self.split_chats.iter().find(|(chat_id, _)| *chat_id == id) else { return };
+            chat.read(cx).focus.clone()
+        };
+        self.show_conversation_with_tabs();
+        if self.bench.doc.is_some() {
+            return;
+        }
+        if !self.chat_tree.contains(id) {
+            self.chat_tree.split(self.chat_focus, shell::Axis::Row, id);
+        }
+        self.chat_focus = id;
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    pub(crate) fn hide_chat_view(&mut self) {
+        self.shown = false;
+        self.browser.hide();
+        self.browser.release_focus();
+    }
+
+    pub(crate) fn has_busy_chat(&self, cx: &App) -> bool {
+        self.busy() || self.split_chats.iter().any(|(_, chat)| chat.read(cx).busy())
     }
 
     /// The clock, magnifier and plus beside the traffic lights, centred on
