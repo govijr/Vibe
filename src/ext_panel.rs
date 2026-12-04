@@ -113,6 +113,64 @@ pub struct Manifest {
     #[serde(default)]
     pub name: String,
     pub panel: Option<PanelSpec>,
+    /// An `.svg` or `.png` in the extension's folder, for its button in the
+    /// top bar. Only an extension with one can be pinned there.
+    #[serde(default, rename = "icon")]
+    icon_name: Option<String>,
+    /// `icon_name` in full, once checked that it's there.
+    #[serde(skip)]
+    pub icon: Option<PathBuf>,
+}
+
+/// Prefix of an asset path that names an installed extension's SVG icon.
+pub const ICON_ASSET: &str = "ext-icon:";
+
+/// An icon file named in a manifest: a plain `.svg` or `.png` in `dir`.
+fn icon_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    let name = Path::new(name);
+    let plain = name.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    let kind = name.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let path = dir.join(name);
+    (plain && matches!(kind.as_deref(), Some("svg" | "png")) && path.is_file()).then_some(path)
+}
+
+/// The SVG of an installed extension's icon, for the asset path
+/// `ext-icon:<path>`. Nothing outside the extensions folder is served.
+pub fn icon_asset(path: &str) -> Option<Vec<u8>> {
+    let root = extensions_dir()?.canonicalize().ok()?;
+    let file = Path::new(path.strip_prefix(ICON_ASSET)?).canonicalize().ok()?;
+    let svg = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+    (svg && file.starts_with(&root)).then(|| std::fs::read(&file).ok()).flatten()
+}
+
+// ---------- pinning ----------
+
+/// Extensions pinned to the top bar, in the order pinned; kept in
+/// `~/.gx/pinned_extensions`, one id a line.
+static PINNED: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+pub fn pinned() -> Vec<String> {
+    let mut p = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    p.get_or_insert_with(|| {
+        crate::app_state::load_state("pinned_extensions")
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect()
+    })
+    .clone()
+}
+
+pub fn set_pinned(id: &str, on: bool) {
+    let mut list = pinned();
+    list.retain(|x| x != id);
+    if on {
+        list.push(id.to_string());
+    }
+    crate::app_state::save_state("pinned_extensions", &list.join("\n"));
+    *PINNED.lock().unwrap_or_else(|e| e.into_inner()) = Some(list);
 }
 
 pub fn extensions_dir() -> Option<PathBuf> {
@@ -124,6 +182,7 @@ pub fn read_manifest(dir: &Path) -> Option<Manifest> {
     let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
     let mut m: Manifest = serde_json::from_str(&text).ok()?;
     m.panel.as_ref()?;
+    m.icon = m.icon_name.as_deref().and_then(|name| icon_in(dir, name));
     if m.name.trim().is_empty() {
         m.name = dir.file_name()?.to_string_lossy().into_owned();
     }
@@ -554,6 +613,67 @@ impl Gx {
         Ok(())
     }
 
+    /// A top bar button for each pinned extension that's installed with an
+    /// icon; it shows the extension's panel, or hides it when it's showing.
+    pub fn render_pinned_extensions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        pinned()
+            .into_iter()
+            .filter_map(|id| {
+                let icon = self.ext_panels.installed.get(&id)?.icon.clone()?;
+                let on = self.ext_panels.showing() && self.ext_panels.current().is_some_and(|r| r.id == id);
+                let color = rgb(if on { INK } else { MUTED });
+                let glyph = if icon.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
+                    // Drawn in the top bar's colour, like gx's own icons.
+                    gpui::svg().path(SharedString::from(format!("{ICON_ASSET}{}", icon.display()))).size(px(15.)).text_color(color).into_any_element()
+                } else {
+                    gpui::img(icon).size(px(16.)).rounded_sm().into_any_element()
+                };
+                Some(
+                    div()
+                        .id(ElementId::Name(format!("pinned-ext-{id}").into()))
+                        .relative()
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .when(on, |d| d.bg(rgb(HOVER_BG)))
+                        .hover(|s| s.bg(rgb(HOVER_BG)))
+                        .cursor_pointer()
+                        .child(glyph)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let showing = this.ext_panels.showing() && this.ext_panels.current().is_some_and(|r| r.id == id);
+                            if showing {
+                                this.close_ext_panels();
+                            } else {
+                                this.settings = false;
+                                this.exts.open = false;
+                                if let Err(e) = this.open_ext_panel(&id) {
+                                    this.show_flash(e);
+                                }
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    /// Pin an installed extension to the top bar, or take it off. Only one
+    /// with a panel and an icon can be pinned: the button needs both.
+    pub fn toggle_pin_extension(&mut self, id: &str) {
+        if pinned().iter().any(|p| p == id) {
+            set_pinned(id, false);
+            return;
+        }
+        match self.ext_panels.installed.get(id) {
+            Some(m) if m.icon.is_some() => set_pinned(id, true),
+            Some(_) => self.show_flash(format!("{id} has no icon. Add \"icon\": \"icon.svg\" to its {MANIFEST} to pin it")),
+            None => self.show_flash(format!("{id} has no panel to pin")),
+        }
+    }
+
     /// Stop the panel showing, and close the dock when it was the last one.
     fn stop_ext_panel(&mut self, i: usize) {
         let p = &mut self.ext_panels;
@@ -785,6 +905,19 @@ mod tests {
         assert_eq!(m.name, dir.file_name().unwrap().to_string_lossy());
         let args = command_args(m.panel.as_ref().unwrap(), 4242, Path::new("/x/y"));
         assert_eq!(args, ["/x/y/s.py", "4242"]);
+        assert!(m.icon.is_none());
+        // An icon counts only when it's an SVG or PNG that's there, in the folder.
+        let with_icon = |icon: &str| {
+            std::fs::write(dir.join(MANIFEST), format!(r#"{{"panel": {{"command": "x"}}, "icon": "{icon}"}}"#)).unwrap();
+            read_manifest(&dir).unwrap().icon
+        };
+        assert!(with_icon("icon.svg").is_none());
+        std::fs::write(dir.join("icon.svg"), "<svg/>").unwrap();
+        std::fs::write(dir.join("notes.txt"), "").unwrap();
+        assert_eq!(with_icon("icon.svg"), Some(dir.join("icon.svg")));
+        assert!(with_icon("notes.txt").is_none());
+        assert!(with_icon("../icon.svg").is_none());
+        assert!(with_icon("/etc/icon.svg").is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -18,11 +18,19 @@ pub(super) fn scan_local_tree(root: &Path, previous: Option<&TreeDirectories>) -
     Some((files, dirs))
 }
 
-/// The shell script behind [`Directory::remote_listing`].
-pub(super) fn remote_listing_script() -> String {
+/// Lists a folder that isn't a git checkout with `find`, NUL-separated,
+/// skipping dependency and build folders. Folders end in `/`.
+fn remote_find_command() -> String {
     let prune = compose::SKIP_DIRS.iter().chain([&".git", &".DS_Store"])
         .map(|name| format!("-name {}", crate::platform::quote_posix(name)))
         .collect::<Vec<_>>().join(" -o ");
+    format!(r#"find . -mindepth 1 \( {prune} \) -prune -o \
+                        \( -type d -exec sh -c 'printf "%s/\000" "$@"' sh {{}} + -o -type f -print0 \)"#)
+}
+
+/// The shell script behind [`Directory::remote_listing`].
+pub(super) fn remote_listing_script() -> String {
+    let find = remote_find_command();
     format!(r#"
             {{
                 if git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
@@ -33,11 +41,16 @@ pub(super) fn remote_listing_script() -> String {
                     printf '\0'
                     git ls-files -z --deleted
                 else
-                    find . -mindepth 1 \( {prune} \) -prune -o \
-                        \( -type d -exec sh -c 'printf "%s/\000" "$@"' sh {{}} + -o -type f -print0 \)
+                    {find}
                 fi
             }} 2>/dev/null | head -c {REMOTE_LISTING_MAX_BYTES}
     "#)
+}
+
+/// A short fingerprint of a remote folder's file names, outside git, so a
+/// poll can tell the Files tree changed without sending the whole list.
+pub(super) fn remote_tree_fingerprint_script() -> String {
+    format!("{} 2>/dev/null | cksum", remote_find_command())
 }
 
 /// Quick open searches this many remote entries; the Files tree holds fewer.

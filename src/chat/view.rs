@@ -167,6 +167,8 @@ impl Render for Gx {
                         g.appearance = self.appearance;
                         g.inbox_count = self.inbox_count;
                         g.inbox_shown = self.inbox_shown;
+                        g.dock_left = self.dock_left;
+                        g.docked_w = self.docked_w;
                     });
                     g.clone().into_any_element()
                 } else {
@@ -269,6 +271,7 @@ impl Render for Gx {
         }
         let center = div().flex_1().min_w_0().h_full().flex().flex_col().child(chat_area).children(bottom_el);
 
+        let hide_pane_controls = crate::app_state::topbar_icons_auto_hide() && !(self.topbar_hovered || self.pane_controls_hovered);
         // Each chat pane's own controls, in its top-right corner: split it,
         // and close it if it was split off.
         let mut pane_controls = Vec::new();
@@ -296,6 +299,13 @@ impl Render for Gx {
                     .flex()
                     .items_center()
                     .gap_0p5()
+                    .when(hide_pane_controls, |d| d.opacity(0.))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if this.pane_controls_hovered != *hovered {
+                            this.pane_controls_hovered = *hovered;
+                            cx.notify();
+                        }
+                    }))
                     .child(split(self, "pane-split-right", "icons/split-right.svg", shell::Axis::Row))
                     .child(split(self, "pane-split-down", "icons/split-down.svg", shell::Axis::Column));
                 if id != 0 {
@@ -307,7 +317,9 @@ impl Render for Gx {
                 pane_controls.push(el.into_any_element());
             }
         }
-
+        if pane_controls.is_empty() {
+            self.pane_controls_hovered = false;
+        }
         let root = self.with_actions(div(), cx);
         root
             .size_full()

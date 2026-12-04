@@ -64,6 +64,8 @@ const EDIT_MAX_BYTES: usize = 2_000_000;
 /// Images can be larger than source files while still being reasonable to preview.
 const MEDIA_PREVIEW_MAX_BYTES: usize = 20_000_000;
 const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
+/// How often an open remote file is checked for changes on the host.
+const REMOTE_FOLLOW_EVERY: Duration = Duration::from_secs(3);
 const FILE_TREE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -295,6 +297,13 @@ pub enum Doc {
     TurnDiff(TurnDiff),
 }
 
+/// A branch in the branch menu.
+pub struct BranchItem {
+    pub name: String,
+    /// The folder it's checked out in, when that isn't this pane's.
+    pub elsewhere: Option<PathBuf>,
+}
+
 /// The files one turn changed, and which of them is showing.
 pub struct TurnDiff {
     pub turn: usize,
@@ -305,7 +314,13 @@ pub struct TurnDiff {
 #[derive(Default)]
 pub struct Workbench {
     /// The branch menu beside the folder name, with the branches it lists.
-    pub branch_menu: Option<Vec<String>>,
+    pub branch_menu: Option<Vec<BranchItem>>,
+    /// The branch menu hangs from the Changes tab's branch button, not the
+    /// one by the prompt.
+    pub branch_menu_in_panel: bool,
+    /// Whether this folder is a linked worktree rather than the project's
+    /// own checkout; None until the first look.
+    pub linked_worktree: Option<bool>,
     /// A diff or file open in the main pane, over the conversation.
     pub doc: Option<Doc>,
     agent_tab_closed: bool,
@@ -360,6 +375,14 @@ pub struct Workbench {
     file_tab_scroll: ScrollHandle,
     pub editing_code: bool,
     last_disk_check: Option<Instant>,
+    /// Checking whether the open remote file changed on the host.
+    following: bool,
+    /// The remote host stopped answering; set until a poll gets through,
+    /// so the outage is reported once rather than on every poll.
+    offline: Option<String>,
+    /// The last fingerprint of a remote folder outside git (see
+    /// [`Directory::remote_tree_fingerprint`]).
+    tree_fingerprint: Option<String>,
     loading_tree: bool,
     /// The file list was asked for since the folder last changed.
     tree_requested: bool,

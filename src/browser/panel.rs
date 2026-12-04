@@ -63,9 +63,10 @@ impl Gx {
             || self.palette.is_some()
             || self.settings
             || self.shortcuts
-            || self.sidebar
+            // A pinned history sits beside the panes, not over them.
+            || (self.sidebar && !self.history_docked())
             // Only the panes the inbox reaches over.
-            || (self.inbox_shown && f32::from(self.pane.origin.x) < crate::inbox::WIDTH * self.zoom)
+            || (self.inbox_shown && f32::from(self.pane.origin.x) < crate::app_state::sidebar_width(crate::app_state::Sidebar::Inbox) * self.zoom)
             || self.model_menu
             || self.mode_menu
             || self.confirm_delete.is_some()

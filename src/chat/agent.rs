@@ -5,7 +5,24 @@ use super::*;
 impl Gx {
     // ---------- fx connection ----------
 
+    /// Starts the agent again after its SSH connection dropped, reopening
+    /// the conversation it was in.
+    pub(crate) fn tick_reconnect(&mut self) -> bool {
+        if self.reconnect.as_ref().is_none_or(|(at, _)| Instant::now() < *at) {
+            return false;
+        }
+        self.connect();
+        true
+    }
+
     pub(crate) fn connect(&mut self) {
+        // Try again during a pending reconnect still reopens the conversation;
+        // switching agents (which clears the session) doesn't.
+        if let Some((_, id)) = self.reconnect.take() {
+            if self.conv.session_id.as_deref() == Some(id.as_str()) {
+                self.restore_session = Some(id);
+            }
+        }
         self.reset_browser_session();
         self.conv.acp = None;
         self.conv.pending.clear();
@@ -84,6 +101,27 @@ impl Gx {
         self.sessions.clear();
         self.checkpoints = Default::default();
         self.connect();
+    }
+
+    /// Start a new agent session with an editable copy of this conversation.
+    pub(crate) fn handoff_agent(&mut self, agent: Agent) {
+        if self.busy() {
+            self.show_flash(self.wait_message());
+            return;
+        }
+        if agent.id() == self.conv.agent.id() || self.conv.turns.is_empty() {
+            return;
+        }
+        let title = self.conv.title.as_deref().unwrap_or("Conversation");
+        let transcript = bounded_handoff(&self.conv.turns, self.conv.agent.label(), title);
+        let draft = self.editor.text.clone();
+        self.save_transcript();
+        self.set_agent(agent);
+        self.editor.set_text(&format!(
+            "Continue this work in the current workspace. The following is the previous conversation; inspect the workspace for its current state. Attachments are listed by name and may need to be provided again.\n\n{transcript}\n\n{}",
+            if draft.trim().is_empty() { "Continue where the previous agent left off." } else { &draft }
+        ));
+        self.show_flash("Handoff prepared. Review the prompt and send when ready.");
     }
 
     /// An error message, with the agent's last stderr lines when it wrote any.
@@ -309,7 +347,7 @@ impl Gx {
         self.active = 0;
         self.conv.title = None;
         self.quote = None;
-        self.sidebar = false;
+        self.dismiss_sidebar();
         self.wanted = None;
         self.new_session();
     }
@@ -367,8 +405,70 @@ impl Gx {
         let listed = self.sessions.iter().find(|s| s.id == id).map(|s| s.title.clone());
         // Reopening from the last launch keeps the title saved with it.
         self.conv.title = if self.restoring { listed.or(self.conv.title.take()) } else { listed };
-        self.sidebar = false;
+        self.dismiss_sidebar();
         let servers = self.session_mcp_servers();
         self.conv.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": servers}), Pending::Load);
+    }
+}
+
+/// Limit the context sent to another provider. A byte budget is deliberately
+/// conservative across languages and does not include the user's next prompt.
+fn bounded_handoff(turns: &[Turn], agent: &str, title: &str) -> String {
+    const BUDGET: usize = 48_000;
+    let render = |t: &Turn| {
+        let mut out = format!("## User\n\n{}\n\n", t.prompt);
+        for a in &t.attachments { out.push_str(&format!("[Attachment: {} — content not transferred]\n", a.name())); }
+        out.push_str(&format!("\n## {agent}\n\n"));
+        for item in &t.items {
+            match item {
+                Item::Text { text, .. } => { out.push_str(text); out.push_str("\n\n"); }
+                Item::Tool(tool) => out.push_str(&format!("[Tool: {} — {}]\n", tool.title, tool.status)),
+                Item::Plan(entries) => for e in entries { out.push_str(&format!("- {}: {}\n", e.status, e.content)); },
+                Item::Notice(note) => out.push_str(&format!("[Notice: {note}]\n")),
+                _ => {}
+            }
+        }
+        out
+    };
+    let rendered: Vec<String> = turns.iter().map(render).collect();
+    let mut chosen = Vec::new();
+    let mut remaining = BUDGET;
+    // Prefer complete recent turns, while reserving room for the first request.
+    if let Some(first) = rendered.first().filter(|s| s.len() <= BUDGET / 2) {
+        remaining -= first.len();
+        chosen.push(0);
+    }
+    for i in (0..rendered.len()).rev() {
+        if chosen.contains(&i) { continue; }
+        if rendered[i].len() <= remaining { remaining -= rendered[i].len(); chosen.push(i); }
+    }
+    chosen.sort_unstable();
+    let omitted = rendered.len() - chosen.len();
+    let mut out = format!("# {title}\n\n");
+    if omitted > 0 { out.push_str(&format!("[{omitted} earlier or oversized turns omitted; consult the original conversation for details.]\n\n")); }
+    for i in chosen { out.push_str(&rendered[i]); }
+    out
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    #[test]
+    fn handoff_keeps_first_and_recent_turns_within_budget() {
+        let turns: Vec<_> = (0..8).map(|i| Turn::new(format!("request {i} {}", "x".repeat(10_000)), false)).collect();
+        let text = bounded_handoff(&turns, "Agent", "Example");
+        assert!(text.len() < 49_000);
+        assert!(text.contains("request 0 "));
+        assert!(text.contains("request 7 "));
+        assert!(text.contains("omitted"));
+    }
+
+    #[test]
+    fn oversized_turn_is_not_split_at_a_utf8_boundary() {
+        let turns = vec![Turn::new("😀".repeat(20_000), false), Turn::new("latest".into(), false)];
+        let text = bounded_handoff(&turns, "Agent", "Example");
+        assert!(text.contains("latest"));
+        assert!(text.contains("1 earlier or oversized turns omitted"));
     }
 }

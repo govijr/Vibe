@@ -55,7 +55,14 @@ impl Gx {
         let id = self.next_chat;
         self.next_chat += 1;
         let host = cx.entity().downgrade();
-        let (path, place, machine) = (self.workspace.clone(), self.place.clone(), self.remote_host.clone());
+        let (mut path, mut place, machine) = (self.workspace.clone(), self.place.clone(), self.remote_host.clone());
+        // A chat that moved to its own checkout comes back there.
+        if let Some(folder) = saved.as_ref().and_then(|c| c.folder.clone()) {
+            if folder != path && machine.is_none() && folder.is_dir() {
+                place = shell::workspace_label(&folder, None);
+                path = folder;
+            }
+        }
         let chat = cx.new(|cx| {
             let mut g = Gx::new_restored(path, machine, saved, window, cx);
             g.chat_only = true;
@@ -65,15 +72,20 @@ impl Gx {
         });
         cx.subscribe(&chat, move |this, _, ev: &shell::ShellEvent, cx| {
             match ev {
-                shell::ShellEvent::ClosePane => this.close_chat(id),
+                shell::ShellEvent::ClosePane => {
+                    this.close_chat(id);
+                    cx.emit(shell::ShellEvent::LeftFolder);
+                }
+                shell::ShellEvent::LeftFolder => cx.emit(shell::ShellEvent::LeftFolder),
                 shell::ShellEvent::ToggleSwitcher => cx.emit(shell::ShellEvent::ToggleSwitcher),
                 shell::ShellEvent::ToggleInbox => cx.emit(shell::ShellEvent::ToggleInbox),
+                shell::ShellEvent::PinsChanged => cx.emit(shell::ShellEvent::PinsChanged),
+                shell::ShellEvent::TopbarIconsChanged => cx.emit(shell::ShellEvent::TopbarIconsChanged),
                 shell::ShellEvent::CloseInbox => cx.emit(shell::ShellEvent::CloseInbox),
                 shell::ShellEvent::CycleWorkspace { back } => cx.emit(shell::ShellEvent::CycleWorkspace { back: *back }),
                 shell::ShellEvent::OpenCards => cx.emit(shell::ShellEvent::OpenCards),
                 shell::ShellEvent::NewBlankWorkspace => cx.emit(shell::ShellEvent::NewBlankWorkspace),
                 shell::ShellEvent::OpenRemoteFolder(host, path) => cx.emit(shell::ShellEvent::OpenRemoteFolder(host.clone(), path.clone())),
-                shell::ShellEvent::NewWorktreeChat => cx.emit(shell::ShellEvent::NewWorktreeChat),
                 _ => {}
             }
             cx.notify();
@@ -96,15 +108,19 @@ impl Gx {
 
     /// The clock, magnifier and plus beside the traffic lights, centred on
     /// them (they don't scale with text size, so neither does this spot).
-    pub(crate) fn render_chat_tools(&self, history_on: bool, lights: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_chat_tools(&self, history_on: bool, lights: bool, hide_icons: bool, cx: &mut Context<Self>) -> AnyElement {
         let z = self.zoom;
-        div()
+        let mut tools = div()
             .absolute()
             .left(gpui::px(if lights { LIGHTS_W } else { 8. }))
             .top(gpui::px(LIGHTS_Y - 12. * z))
             .flex()
             .items_center()
-            .gap_0p5()
+            .gap_0p5();
+        if hide_icons {
+            tools = tools.opacity(0.);
+        }
+        tools
             .child(self.topbar_icon("history", "icons/clock.svg", history_on, false).on_click(cx.listener(|this, _, _, cx| {
                 cx.emit(shell::ShellEvent::CloseInbox);
                 if !this.on_focused_chat(cx, |g, _| g.toggle_sidebar()) {
@@ -119,7 +135,7 @@ impl Gx {
             .child(self.topbar_icon("chat-search", "icons/search.svg", false, false).on_click(cx.listener(|this, _, window, cx| {
                 cx.emit(shell::ShellEvent::CloseInbox);
                 let mut open = |g: &mut Gx, cx: &mut Context<Gx>| {
-                    g.sidebar = false;
+                    g.dismiss_sidebar();
                     window.focus(&g.focus);
                     g.open_search_palette(cx);
                 };
@@ -131,7 +147,7 @@ impl Gx {
             .child(self.topbar_icon("chat-new", "icons/new-chat.svg", false, false).on_click(cx.listener(|this, _, _, cx| {
                 cx.emit(shell::ShellEvent::CloseInbox);
                 let new = |g: &mut Gx, _: &mut Context<Gx>| {
-                    g.sidebar = false;
+                    g.dismiss_sidebar();
                     if g.busy() {
                         g.show_flash(g.wait_message());
                     } else {

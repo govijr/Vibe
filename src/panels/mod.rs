@@ -75,6 +75,17 @@ pub struct RemotePicker {
     discovery_error: Option<String>,
     profile_error: Option<String>,
     message: Option<String>,
+    /// A folder waiting on a sign-in in an SSH terminal: retried quietly
+    /// until the terminal's connection lets background commands through.
+    login: Option<PendingLogin>,
+}
+
+struct PendingLogin {
+    host: remote::Host,
+    path: std::path::PathBuf,
+    until: Instant,
+    next: Instant,
+    checking: bool,
 }
 
 #[derive(Clone)]

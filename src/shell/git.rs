@@ -62,7 +62,7 @@ pub(super) fn inspect_worktree(project: &Path, wt: &mut Worktree) {
 
 /// A project's worktrees other than its main checkout.
 pub(super) fn list_worktrees(project: &Path) -> Vec<Worktree> {
-    let mut copies = registered_worktrees(project);
+    let mut copies: Vec<_> = registered_worktrees(project).into_iter().filter(|w| !is_branch_worktree(&w.path)).collect();
     for wt in &mut copies {
         inspect_worktree(project, wt);
     }
@@ -132,9 +132,129 @@ pub(super) fn worktrees_root() -> Option<PathBuf> {
     crate::platform::gx_dir().map(|h| h.join("worktrees"))
 }
 
-pub(super) fn create_worktree(project: &Path, from: &Path) -> Result<PathBuf, String> {
+pub(crate) fn create_worktree(project: &Path, from: &Path) -> Result<PathBuf, String> {
     let root = worktrees_root().ok_or("No home folder")?;
     create_worktree_at(project, from, &root)
+}
+
+/// Every checkout of the repository `dir` is in, the main one first, with the
+/// branch each is on (None when detached).
+pub(crate) fn checkouts(dir: &Path) -> Vec<(PathBuf, Option<String>)> {
+    let _ = git(dir, &["worktree", "prune"]);
+    let Ok(out) = git(dir, &["worktree", "list", "--porcelain"]) else { return Vec::new() };
+    out.split("\n\n")
+        .filter_map(|block| {
+            let path = block.lines().find_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from)?;
+            let branch = block.lines().find_map(|l| l.strip_prefix("branch refs/heads/")).map(String::from);
+            Some((path.canonicalize().unwrap_or(path), branch))
+        })
+        .filter(|(path, _)| path.is_dir())
+        .collect()
+}
+
+/// A worktree of `project` checked out on `branch`, so one pane can work on
+/// it while the others stay where they are. With `new`, the branch is made
+/// first, starting where the checkout `from` is, and remembers `from`'s
+/// branch as the one Apply merges it back into.
+pub(crate) fn branch_worktree(project: &Path, from: &Path, branch: &str, new: bool) -> Result<PathBuf, String> {
+    branch_worktree_at(project, from, branch, new, &worktrees_root().ok_or("No home folder")?)
+}
+
+pub(super) fn branch_worktree_at(project: &Path, from: &Path, branch: &str, new: bool, root: &Path) -> Result<PathBuf, String> {
+    let parent = root.join(format!("{}-{}", folder_name(project), base36(hash(&project.to_string_lossy()) % 36u64.pow(4))));
+    let slug = match branch_slug(branch) {
+        s if s.is_empty() => "branch".to_string(),
+        s => s,
+    };
+    let dir = (1..100)
+        .map(|n| parent.join(if n == 1 { slug.clone() } else { format!("{slug}-{n}") }))
+        .find(|d| !d.exists())
+        .ok_or("Couldn't find a free folder for the worktree")?;
+    std::fs::create_dir_all(&parent).map_err(|e| format!("Couldn't create {}: {e}", parent.display()))?;
+    let path = dir.to_string_lossy().into_owned();
+    if new {
+        git(from, &["check-ref-format", "--branch", branch]).map_err(|_| format!("“{branch}” isn't a valid branch name"))?;
+        let start = git(from, &["rev-parse", "--verify", "HEAD"])
+            .map_err(|_| "This project has no commits yet. Commit once, then branches can start from it.".to_string())?;
+        git(project, &["worktree", "add", "-b", branch, &path, start.trim()])?;
+        if let Some(base) = current_branch(from) {
+            let _ = git(project, &["config", &format!("branch.{branch}.gxBase"), &base]);
+        }
+    } else {
+        git(project, &["worktree", "add", &path, branch])?;
+    }
+    copy_local_files(project, &dir);
+    // Mark it as gx's to clean up, in git's own folder for the worktree,
+    // which goes when the worktree does.
+    if let Some(admin) = admin_dir(&dir) {
+        let _ = std::fs::write(admin.join(BRANCH_MARK), "");
+    }
+    Ok(dir.canonicalize().unwrap_or(dir))
+}
+
+/// Marks a worktree gx made only to open a branch in one pane.
+const BRANCH_MARK: &str = "gx-branch";
+
+/// Files a fresh checkout lacks but work in it needs to run.
+const LOCAL_FILES: [&str; 4] = [".gx/run.json", ".env", ".env.local", ".env.development.local"];
+
+/// git's own folder for a checkout (`.git/worktrees/<name>` for a worktree).
+fn admin_dir(dir: &Path) -> Option<PathBuf> {
+    git(dir, &["rev-parse", "--path-format=absolute", "--git-dir"]).ok().map(|d| PathBuf::from(d.trim()))
+}
+
+/// Whether gx made this worktree to open a branch in a pane (not a task's).
+pub(crate) fn is_branch_worktree(dir: &Path) -> bool {
+    admin_dir(dir).is_some_and(|admin| admin.join(BRANCH_MARK).is_file())
+}
+
+/// Whether a checkout holds nothing that would be lost with its folder: no
+/// uncommitted or untracked files, apart from the local files gx copied in.
+fn holds_no_work(dir: &Path) -> bool {
+    let Ok(out) = git(dir, &["status", "--porcelain", "--untracked-files=all"]) else { return false };
+    out.lines()
+        .filter(|l| !l.trim().is_empty())
+        .all(|l| l.starts_with("?? ") && LOCAL_FILES.contains(&l[3..].trim_matches('"')))
+}
+
+/// Remove the worktrees gx made to open branches that no pane is in any
+/// more and that hold no work. Their branches and commits stay; picking the
+/// branch again makes a fresh worktree. Returns the folders removed.
+pub(crate) fn sweep_branch_worktrees(in_use: &[PathBuf]) -> Vec<PathBuf> {
+    worktrees_root().map(|root| sweep_branch_worktrees_at(&root, in_use)).unwrap_or_default()
+}
+
+pub(super) fn sweep_branch_worktrees_at(root: &Path, in_use: &[PathBuf]) -> Vec<PathBuf> {
+    let dirs = |p: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default()
+    };
+    let mut removed = Vec::new();
+    for dir in dirs(root).iter().flat_map(|p| dirs(p)) {
+        let dir = dir.canonicalize().unwrap_or(dir);
+        // A detached checkout could hold commits no branch has: keep it.
+        if in_use.contains(&dir) || !is_branch_worktree(&dir) || current_branch(&dir).is_none() || !holds_no_work(&dir) {
+            continue;
+        }
+        let project = project_of(&dir);
+        if project != dir && git(&project, &["worktree", "remove", "--force", &dir.to_string_lossy()]).is_ok() {
+            removed.push(dir);
+        }
+    }
+    removed
+}
+
+/// Files a fresh checkout lacks but work in it needs to run: gx's Run
+/// targets and local env files, when git doesn't track them.
+fn copy_local_files(project: &Path, dir: &Path) {
+    for rel in LOCAL_FILES {
+        let (from, to) = (project.join(rel), dir.join(rel));
+        if from.is_file() && !to.exists() {
+            if let Some(parent) = to.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&from, &to);
+        }
+    }
 }
 
 /// A new worktree of `project` on a new `gx/…` branch that starts where the
@@ -152,17 +272,7 @@ pub(super) fn create_worktree_at(project: &Path, from: &Path, root: &Path) -> Re
     if let Some(base) = current_branch(from) {
         let _ = git(project, &["config", &format!("branch.{branch}.gxBase"), &base]);
     }
-    // Files a fresh checkout lacks but the task needs to run: gx's Run
-    // targets and local env files, when git doesn't track them.
-    for rel in [".gx/run.json", ".env", ".env.local", ".env.development.local"] {
-        let (from, to) = (project.join(rel), dir.join(rel));
-        if from.is_file() && !to.exists() {
-            if let Some(parent) = to.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::copy(&from, &to);
-        }
-    }
+    copy_local_files(project, &dir);
     Ok(dir.canonicalize().unwrap_or(dir))
 }
 

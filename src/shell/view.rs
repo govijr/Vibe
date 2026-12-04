@@ -2,6 +2,67 @@
 
 use super::*;
 
+impl Shell {
+    /// Every conversation in the window: each workspace's own and the ones
+    /// split off beside it.
+    fn chats(&self, cx: &gpui::App) -> Vec<Entity<Gx>> {
+        let mut out = Vec::new();
+        for v in &self.views {
+            out.push(v.gx.clone());
+            out.extend(v.gx.read(cx).split_chats.iter().map(|(_, c)| c.clone()));
+        }
+        out
+    }
+
+    /// Draw every conversation again: a sidebar one of them shows changed size.
+    pub(super) fn redraw_chats(&self, cx: &mut Context<Self>) {
+        for c in self.chats(cx) {
+            c.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    /// With the chat history pinned, whether it's open; it shows the focused
+    /// conversation's, so it moves there when the keyboard does.
+    fn dock_history(&mut self, cx: &mut Context<Self>) -> bool {
+        if !sidebar_pinned(Sidebar::History) {
+            return false;
+        }
+        // Every conversation in the window, and the one with the keyboard.
+        let mut chats: Vec<Entity<Gx>> = Vec::new();
+        let mut focused = None;
+        for v in &self.views {
+            let g = v.gx.read(cx);
+            chats.push(v.gx.clone());
+            for (id, c) in &g.split_chats {
+                chats.push(c.clone());
+                if v.id == self.focused && *id == g.chat_focus {
+                    focused = Some(c.clone());
+                }
+            }
+            if v.id == self.focused && focused.is_none() {
+                focused = Some(v.gx.clone());
+            }
+        }
+        let Some(focused) = focused else { return false };
+        if !chats.iter().any(|c| c.read(cx).sidebar) {
+            return false;
+        }
+        let others: Vec<Entity<Gx>> = chats.into_iter().filter(|c| c.entity_id() != focused.entity_id() && c.read(cx).sidebar).collect();
+        for c in others {
+            c.update(cx, |g, _| g.sidebar = false);
+        }
+        if !focused.read(cx).sidebar {
+            focused.update(cx, |g, _| {
+                g.sidebar = true;
+                if matches!(g.conv.status, Status::Ready) && !g.busy() {
+                    g.refresh_sessions();
+                }
+            });
+        }
+        true
+    }
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for old in self.retired.drain(..) {
@@ -12,7 +73,14 @@ impl Render for Shell {
         let attention = self.attention;
         let inbox_shown = self.inbox.is_some();
         let vp = window.viewport_size();
-        let area = Rect { x: 0., y: 0., w: f32::from(vp.width), h: f32::from(vp.height) };
+        // Pinned sidebars take room on the left, and the panes the rest: the
+        // inbox at the edge, then the focused conversation's history.
+        let zoom = crate::theme::zoom();
+        let (inbox_w, history_w) = (sidebar_width(Sidebar::Inbox) * zoom, sidebar_width(Sidebar::History) * zoom);
+        let inbox_dock = if inbox_shown && sidebar_pinned(Sidebar::Inbox) { inbox_w } else { 0. };
+        let history_dock = if self.dock_history(cx) { history_w } else { 0. };
+        let left = (inbox_dock + history_dock).min(f32::from(vp.width) * 0.6);
+        let area = Rect { x: left, y: 0., w: f32::from(vp.width) - left, h: f32::from(vp.height) };
         let mut panes = Vec::new();
         let mut dividers = Vec::new();
         if self.zoomed && self.layout.contains(self.focused) {
@@ -37,6 +105,8 @@ impl Render for Shell {
                 gx.pane_zoomed = zoomed;
                 gx.inbox_count = attention;
                 gx.inbox_shown = inbox_shown;
+                gx.dock_left = inbox_dock;
+                gx.docked_w = left;
                 gx.covered = covered;
             });
             let id = *id;
@@ -163,6 +233,71 @@ impl Render for Shell {
         }
         if self.inbox.is_some() {
             root = root.child(self.render_inbox(window, cx));
+        }
+        // Each open sidebar's right edge widens or narrows it. The history's
+        // starts past a pinned inbox, and hides under an inbox over it.
+        let history_open = self.chats(cx).iter().any(|c| c.read(cx).sidebar);
+        let mut edges = Vec::new();
+        if inbox_shown {
+            edges.push((Sidebar::Inbox, 0., inbox_w));
+        }
+        if history_open && (!inbox_shown || inbox_dock > 0.) {
+            edges.push((Sidebar::History, inbox_dock, history_w));
+        }
+        for (which, start, w) in edges {
+            let edge = start + w;
+            let handle = div()
+                .id(if which == Sidebar::Inbox { "inbox-edge" } else { "history-edge" })
+                .absolute()
+                // Just inside the sidebar, so grabbing it isn't a click
+                // outside that would close it.
+                .left(gpx(edge - 6.))
+                .top_0()
+                .w(gpx(6.))
+                .h(vp.height)
+                .cursor(CursorStyle::ResizeLeftRight)
+                .hover(|s| s.bg(rgba(0x4a6cf722)))
+                .when(self.sidebar_drag.is_some_and(|(s, _)| s == which), |d| d.bg(rgba(0x4a6cf733)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.sidebar_drag = Some((which, start));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                );
+            root = root.child(gpui::deferred(handle).with_priority(3));
+        }
+        if self.sidebar_drag.is_some() {
+            // Catches the drag wherever the pointer goes.
+            let catcher = div()
+                .id("sidebar-drag")
+                .absolute()
+                .inset_0()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                    let Some((which, start)) = this.sidebar_drag else { return };
+                    let w = (f32::from(ev.position.x) - start) / zoom;
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.sidebar_drag = None;
+                        set_sidebar_width(which, w, true);
+                    } else {
+                        set_sidebar_width(which, w, false);
+                    }
+                    this.redraw_chats(cx);
+                    cx.notify();
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseUpEvent, _, cx| {
+                        if let Some((which, start)) = this.sidebar_drag.take() {
+                            set_sidebar_width(which, (f32::from(ev.position.x) - start) / zoom, true);
+                        }
+                        this.redraw_chats(cx);
+                        cx.notify();
+                    }),
+                );
+            root = root.child(gpui::deferred(catcher).with_priority(4));
         }
         // ⌃Tab from the project switcher, which holds the keyboard itself.
         root.on_action(cx.listener(|this, _: &crate::actions::NextWorkspace, window, cx| this.cycle(false, window, cx)))

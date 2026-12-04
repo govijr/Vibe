@@ -28,8 +28,6 @@ pub enum AgentState {
     Idle,
 }
 
-/// The sidebar's width, in points.
-pub const WIDTH: f32 = 360.;
 
 /// A conversation in the window: the shell's view, and its split chat there.
 pub type Id = (u64, Option<u64>);

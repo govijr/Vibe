@@ -101,6 +101,7 @@ commands! {
         (ZoomOut, "Smaller text", App, ["cmd--"]),
         (ZoomReset, "Actual size", App, ["cmd-0"]),
         (CycleAppearance, "Switch appearance", App, []),
+        (ToggleTopbarIcons, "Toggle top bar icon visibility", App, ["alt-f"]),
     ],
     "Editor" => [
         (SaveFile, "Save file", App, ["cmd-s"]),

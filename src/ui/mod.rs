@@ -70,6 +70,20 @@ pub(crate) const LIGHTS_W: f32 = 82.;
 
 pub(crate) const LIGHTS_Y: f32 = 19.;
 
+/// Pins a sidebar open beside the panes, or lets it float over them again.
+pub(crate) fn pin_button(id: &'static str, pinned: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .size(px(24.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .hover(|s| s.bg(rgb(HOVER_BG)))
+        .cursor_pointer()
+        .child(svg().path(if pinned { "icons/pinned.svg" } else { "icons/pin.svg" }).size(px(14.)).text_color(rgb(if pinned { INK } else { MUTED })))
+}
+
 /// How long every open, switch and reveal takes.
 pub(crate) const SWING_MS: u64 = 340;
 

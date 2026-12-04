@@ -70,7 +70,7 @@ impl Gx {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.mode_menu = !this.mode_menu;
                 this.model_menu = false;
-                this.sidebar = false;
+                this.dismiss_sidebar();
                 cx.notify();
             }));
         let mut col = div().relative().child(trigger);

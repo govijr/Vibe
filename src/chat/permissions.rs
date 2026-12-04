@@ -7,10 +7,11 @@ use crate::access::{self, Access};
 
 impl Gx {
     /// Where the project default is kept: a task's worktree shares its
-    /// project's, and a remote folder is named with its host.
+    /// project's, and a remote folder is named with its host, user and port,
+    /// so `dev@box` and `root@box` don't share a level.
     fn access_project(&self) -> String {
         match &self.remote_host {
-            Some(host) => format!("{}:{}", host.address, self.workspace.display()),
+            Some(host) => format!("{}:{}", host.target(), self.workspace.display()),
             None => crate::shell::project_of(&self.workspace).to_string_lossy().into_owned(),
         }
     }
@@ -92,7 +93,7 @@ impl Gx {
                 this.access_menu = !this.access_menu;
                 this.mode_menu = false;
                 this.model_menu = false;
-                this.sidebar = false;
+                this.dismiss_sidebar();
                 cx.notify();
             }));
         let mut col = div().relative().child(trigger);

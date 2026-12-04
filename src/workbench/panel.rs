@@ -353,7 +353,7 @@ impl Gx {
     pub fn tick_workbench(&mut self, cx: &mut Context<Self>) {
         let remote = self.remote_host.is_some();
         self.tick_file_tabs(cx);
-        let every = if self.bench.open && !remote { Duration::from_millis(2000) } else { Duration::from_millis(8000) };
+        let every = self.git_poll_every();
         // Nobody sees git status in a background window; activating it pokes the tick.
         if self.window_active && (!remote || (self.shown && self.bench.open)) && self.bench.last_poll.is_none_or(|t| t.elapsed() >= every) {
             self.poll_git(cx);
@@ -372,6 +372,7 @@ impl Gx {
             self.read_file_tree(self.bench.tree_dirs.clone(), cx);
         }
         if remote {
+            self.follow_remote_file(cx);
             return;
         }
         // Pick up edits made on disk (by the agent, say) while there are none here.
@@ -415,14 +416,78 @@ impl Gx {
         at(self.bench.notice.as_ref().map(|(_, t)| *t + Duration::from_secs(5)));
         let remote = self.remote_host.is_some();
         if self.window_active && (!remote || (self.shown && self.bench.open)) && !self.bench.polling {
-            let every = if self.bench.open && !remote { Duration::from_millis(2000) } else { Duration::from_millis(8000) };
-            at(Some(self.bench.last_poll.map_or_else(Instant::now, |t| t + every)));
+            at(Some(self.bench.last_poll.map_or_else(Instant::now, |t| t + self.git_poll_every())));
         }
-        if !remote && self.window_active && self.bench.file.viewing.is_some() {
-            at(Some(self.bench.last_disk_check.map_or_else(Instant::now, |t| t + Duration::from_millis(1500))));
+        if self.window_active && self.bench.file.viewing.is_some() && (!remote || self.shown) {
+            let every = if remote { REMOTE_FOLLOW_EVERY } else { Duration::from_millis(1500) };
+            at(Some(self.bench.last_disk_check.map_or_else(Instant::now, |t| t + every)));
         }
         at(self.next_file_tree_check());
         next
+    }
+
+    /// How often git status is read: quickly for an open local panel,
+    /// less often over SSH, and rarely while the host isn't answering.
+    fn git_poll_every(&self) -> Duration {
+        let remote = self.remote_host.is_some();
+        if remote && self.bench.offline.is_some() {
+            Duration::from_secs(20)
+        } else if self.bench.open && !remote {
+            Duration::from_millis(2000)
+        } else {
+            Duration::from_millis(8000)
+        }
+    }
+
+    /// Reloads the open remote file when it changed on the host (the agent
+    /// edited it, say) and there are no edits here, as local files do.
+    /// Compares checksums so an unchanged file isn't downloaded again.
+    fn follow_remote_file(&mut self, cx: &mut Context<Self>) {
+        let b = &self.bench;
+        let Some(v) = &b.file.viewing else { return };
+        let due = b.last_disk_check.is_none_or(|t| t.elapsed() >= REMOTE_FOLLOW_EVERY);
+        if !due || !self.window_active || !self.shown || b.following || b.offline.is_some()
+            || v.note.is_some() || b.file.dirty() || b.file.remote_save.is_some() || b.file.save_conflict
+        {
+            return;
+        }
+        let (path, id) = (v.path.clone(), b.file.id);
+        let have = posix_cksum(b.file.saved.as_bytes());
+        self.bench.last_disk_check = Some(Instant::now());
+        self.bench.following = true;
+        let dir = Directory::from_view(self);
+        cx.spawn(async move |this, cx| {
+            let source = dir.clone();
+            let rel = path.clone();
+            let fresh = cx.background_executor().spawn(async move {
+                if dir.remote_checksum(&rel)? == have {
+                    return Ok(None);
+                }
+                dir.read_file(&rel).map(Some)
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.bench.following = false;
+                this.bench.last_disk_check = Some(Instant::now());
+                let Ok(Some(bytes)) = fresh else { return };
+                if Directory::from_view(this) != source || bytes.len() > EDIT_MAX_BYTES || bytes.iter().take(8000).any(|&x| x == 0) {
+                    return;
+                }
+                let Ok(text) = String::from_utf8(bytes) else { return };
+                let file = &mut this.bench.file;
+                if file.id != id || file.path() != Some(path.as_str()) || file.dirty() || file.remote_save.is_some() || text == file.saved {
+                    return;
+                }
+                let mut at = file.code.cursor().min(text.len());
+                while !text.is_char_boundary(at) {
+                    at -= 1;
+                }
+                file.code.set_text(&text);
+                file.code.move_to(at);
+                file.saved = text;
+                file.save_conflict = false;
+                cx.notify();
+            });
+        }).detach();
     }
 
     pub(super) fn poll_git(&mut self, cx: &mut Context<Self>) {
@@ -432,6 +497,9 @@ impl Gx {
         self.bench.polling = true;
         self.bench.last_poll = Some(Instant::now());
         let dir = Directory::from_view(self);
+        let look_worktree = self.bench.linked_worktree.is_none() && self.remote_host.is_none();
+        // Outside git, a remote Files tree has nothing else to say it changed.
+        let fingerprint = self.remote_host.is_some() && self.bench.open && self.bench.tab() == Tab::Files;
         let mut expanded: HashSet<String> = self.bench.expanded.clone();
         if let Some(Doc::Diff { change, .. }) = &self.bench.doc {
             expanded.insert(change.key());
@@ -441,31 +509,54 @@ impl Gx {
                 .background_executor()
                 .spawn(async move {
                     let status = read_status(&dir)?;
+                    let fingerprint = (fingerprint && !status.repo).then(|| dir.remote_tree_fingerprint().ok()).flatten();
                     let diffs: HashMap<String, Vec<DiffLine>> = status
                         .changes
                         .iter()
                         .filter(|c| expanded.contains(&c.key()))
                         .map(|c| (c.key(), read_diff(&dir, c)))
                         .collect();
-                    Ok::<_, String>((status, diffs))
+                    let linked = look_worktree.then(|| {
+                        let here = dir.path.canonicalize().unwrap_or_else(|_| dir.path.clone());
+                        crate::shell::project_of(&here) != here
+                    });
+                    Ok::<_, String>((status, diffs, linked, fingerprint))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 let b = &mut this.bench;
                 b.polling = false;
                 b.last_poll = Some(Instant::now());
-                let (status, diffs) = match result {
+                let (status, diffs, linked, fingerprint) = match result {
                     Ok(data) => data,
                     Err(error) => {
-                        this.set_notice(error);
+                        let lost = crate::remote::unreachable(&error) || crate::remote::needs_login(&error);
+                        // Say it once; the next poll that gets through says it's back.
+                        if !lost || b.offline.is_none() {
+                            this.set_notice(error.clone());
+                        }
+                        if lost {
+                            this.bench.offline = Some(error);
+                        }
                         cx.notify();
                         return;
                     }
                 };
-                let tree_changed = this.remote_host.is_some() && b.status.changes.iter().map(|c| &c.path)
+                if b.offline.take().is_some() {
+                    this.set_notice("Connected to the remote host again");
+                }
+                let b = &mut this.bench;
+                let mut tree_changed = this.remote_host.is_some() && b.status.changes.iter().map(|c| &c.path)
                     .ne(status.changes.iter().map(|c| &c.path));
+                if let Some(fingerprint) = fingerprint {
+                    tree_changed |= b.tree_fingerprint.as_ref().is_some_and(|old| *old != fingerprint);
+                    b.tree_fingerprint = Some(fingerprint);
+                }
                 b.repo = Some(status.repo);
                 b.status = status;
+                if linked.is_some() {
+                    b.linked_worktree = linked;
+                }
                 let live: HashSet<String> = b.status.changes.iter().map(Change::key).collect();
                 b.expanded.retain(|k| live.contains(k));
                 // Keep diffs opened while this poll ran; refresh the rest.

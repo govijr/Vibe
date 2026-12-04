@@ -291,6 +291,60 @@ fn remote_save_preserves_newer_edits_and_rejects_partial_uploads() {
     std::fs::remove_dir_all(&path).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn remote_save_writes_through_a_symlink_and_keeps_it() {
+    use std::{io::Write, process::{Command, Stdio}};
+    let path = std::env::temp_dir().join(format!("gx-link-{:x}", rand::random::<u64>()));
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("AGENTS.md"), "old").unwrap();
+    std::os::unix::fs::symlink("AGENTS.md", path.join("CLAUDE.md")).unwrap();
+    let script = crate::remote::in_folder(&path, &remote_save_script("CLAUDE.md", 3, 6).unwrap());
+    let mut child = Command::new("sh").args(["-c", &script])
+        .stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"oldnew").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(path.join("CLAUDE.md").symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_to_string(path.join("AGENTS.md")).unwrap(), "new");
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_cksum_matches_the_cksum_command() {
+    use std::{io::Write, process::{Command, Stdio}};
+    let big: Vec<u8> = (0..70_000u32).map(|i| (i * 31 % 251) as u8).collect();
+    for bytes in [&b""[..], b"a", b"hello\nworld\n", &big] {
+        let mut child = Command::new("cksum").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(posix_cksum(bytes), String::from_utf8_lossy(&out.stdout).trim(), "{} bytes", bytes.len());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_tree_fingerprint_changes_when_files_do() {
+    use std::process::Command;
+    let path = std::env::temp_dir().join(format!("gx-print-{:x}", rand::random::<u64>()));
+    std::fs::create_dir_all(path.join("src")).unwrap();
+    std::fs::write(path.join("src/a.rs"), "").unwrap();
+    let script = crate::remote::in_folder(&path, &remote_tree_fingerprint_script());
+    let print = || String::from_utf8(Command::new("sh").args(["-c", &script]).output().unwrap().stdout).unwrap();
+    let before = print();
+    assert_eq!(before, print());
+    std::fs::write(path.join("src/a.rs"), "edits don't move the tree").unwrap();
+    assert_eq!(before, print());
+    std::fs::write(path.join("src/b.rs"), "").unwrap();
+    let added = print();
+    assert_ne!(before, added);
+    std::fs::create_dir(path.join("node_modules")).unwrap();
+    std::fs::write(path.join("node_modules/x.js"), "").unwrap();
+    assert_eq!(added, print());
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
 #[test]
 fn parses_hunks() {
     let d = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@ fn main\n a\n-b\n+c\n d\n";
@@ -323,4 +377,48 @@ fn reads_renames_in_numstat() {
     assert_eq!(m.get("a.rs"), Some(&(3, 1)));
     let m = numstat("2\t0\t\0old.rs\0new.rs\0");
     assert_eq!(m.get("new.rs"), Some(&(2, 0)));
+}
+
+#[test]
+fn sync_pulls_and_pushes_but_never_merges() {
+    let base = std::env::temp_dir().join(format!("gx-sync-{:x}", rand::random::<u64>()));
+    let (origin, a, b) = (base.join("origin.git"), base.join("a"), base.join("b"));
+    std::fs::create_dir_all(&base).unwrap();
+    let run = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    run(&base, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+    run(&base, &["clone", "-q", &origin.to_string_lossy(), "a"]);
+    for dir in [&a] {
+        run(dir, &["config", "user.email", "t@t"]);
+        run(dir, &["config", "user.name", "t"]);
+    }
+    run(&a, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let da = Directory { path: a.clone(), host: None };
+    // No upstream yet: sync publishes the branch.
+    assert!(sync(&da).unwrap().starts_with("Published main"));
+    assert_eq!(sync(&da).unwrap(), "Up to date");
+
+    run(&base, &["clone", "-q", &origin.to_string_lossy(), "b"]);
+    run(&b, &["config", "user.email", "t@t"]);
+    run(&b, &["config", "user.name", "t"]);
+    let db = Directory { path: b.clone(), host: None };
+
+    // Ahead: pushes.
+    run(&a, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    run(&a, &["commit", "-q", "--allow-empty", "-m", "three"]);
+    assert_eq!(sync(&da).unwrap(), "Pushed 2 commits");
+    // Behind: fetches and fast-forwards.
+    assert_eq!(sync(&db).unwrap(), "Pulled 2 commits");
+
+    // Both moved on: says so and leaves both alone.
+    run(&a, &["commit", "-q", "--allow-empty", "-m", "from a"]);
+    assert_eq!(sync(&da).unwrap(), "Pushed 1 commit");
+    run(&b, &["commit", "-q", "--allow-empty", "-m", "from b"]);
+    let err = sync(&db).unwrap_err();
+    assert!(err.contains("both moved on"), "{err}");
+    let head = git(&db, &["log", "-1", "--format=%s"]).unwrap();
+    assert_eq!(head.trim(), "from b");
+    std::fs::remove_dir_all(&base).unwrap();
 }

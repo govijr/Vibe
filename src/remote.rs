@@ -155,7 +155,7 @@ impl Host {
                     "-o".into(),
                     "ControlMaster=auto".into(),
                     "-o".into(),
-                    "ControlPersist=30s".into(),
+                    "ControlPersist=10m".into(),
                     "-o".into(),
                     format!("ControlPath={socket}"),
                 ]);
@@ -205,7 +205,7 @@ pub fn in_folder(folder: &Path, command: &str) -> String {
 
 pub fn resolve_folder(host: &Host, folder: &Path) -> Result<PathBuf, String> {
     let command = in_folder(folder, r#"printf 'gx-folder:%s\n' "$(pwd -P)""#);
-    let output = host.output(&command, None)?;
+    let output = host.output_within(&command, None, Duration::from_secs(30), None)?;
     String::from_utf8_lossy(&output)
         .lines()
         .find_map(|line| {
@@ -216,8 +216,68 @@ pub fn resolve_folder(host: &Host, folder: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| "The host did not return an absolute folder path.".into())
 }
 
+/// How long a background SSH command may run before Vibe gives up on it.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Errors from [`Host::output`] that mean SSH never got to run the command,
+/// so callers can tell "the host is away" from "the command failed".
+const UNREACHABLE: &str = "Can’t reach ";
+const LOGIN: &str = " needs you to sign in";
+
+/// True when the error says the host couldn't be reached at all.
+pub fn unreachable(error: &str) -> bool {
+    error.starts_with(UNREACHABLE)
+}
+
+/// True when the error says SSH needs a host key or password confirmed
+/// interactively, which background commands can't do.
+pub fn needs_login(error: &str) -> bool {
+    // A failed command's own output comes back as "SSH host: …".
+    !error.starts_with("SSH ") && error.contains(&format!("{LOGIN}. "))
+}
+
+/// Turns what SSH printed on a failed connection (exit status 255) into a
+/// message that says what to do.
+pub fn connection_error(target: &str, address: &str, detail: &str) -> String {
+    let detail = detail.lines().filter(|l| !l.starts_with("Warning: Permanently added")).collect::<Vec<_>>().join(" ");
+    let detail = detail.trim();
+    if detail.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") || detail.contains("Host key for") && detail.contains("has changed") {
+        return format!(
+            "The SSH host key for {target} has changed, which can mean someone is intercepting the connection. \
+             If the host was reinstalled, remove its old key with `ssh-keygen -R {address}` and connect again."
+        );
+    }
+    let login = detail.contains("Host key verification failed")
+        || detail.contains("Permission denied")
+        || detail.contains("Too many authentication failures")
+        || detail.contains("No more authentication methods");
+    if login {
+        let how = if cfg!(unix) {
+            "Open an SSH terminal to it, accept its host key or enter your password there, and Vibe will use that connection."
+        } else {
+            "Connect once in an SSH terminal to accept its host key, and set up key-based SSH access."
+        };
+        return format!("{target}{LOGIN}. {how} ({detail})");
+    }
+    format!("{UNREACHABLE}{target}: {}", if detail.is_empty() { "the SSH connection failed." } else { detail })
+}
+
 impl Host {
+    /// Runs `command` on the host and returns its stdout, giving up after
+    /// [`DEFAULT_TIMEOUT`].
     pub fn output(&self, command: &str, input: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+        self.output_within(command, input, DEFAULT_TIMEOUT, None)
+    }
+
+    /// Runs `command` on the host and returns its stdout. Stops the command
+    /// once `timeout` passes or `cancelled` is set.
+    pub fn output_within(
+        &self,
+        command: &str,
+        input: Option<Vec<u8>>,
+        timeout: Duration,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<u8>, String> {
         let mut process = crate::platform::background_command(ssh_program()?);
         process
             .args(self.command_args(command.into()))
@@ -236,21 +296,47 @@ impl Host {
             let mut stdin = child.stdin.take().expect("SSH stdin is piped");
             std::thread::spawn(move || stdin.write_all(&bytes))
         });
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("SSH {}: {e}", self.target()))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = stderr.trim();
-            let hint = if detail.contains("Host key verification failed")
-                || detail.contains("Permission denied (publickey")
-            {
-                " Open Terminal → Hosts to verify the host and configure key-based SSH access."
+        let read = |mut pipe: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = pipe.read_to_end(&mut bytes);
+                bytes
+            })
+        };
+        let stdout = read(Box::new(child.stdout.take().expect("SSH stdout is piped")));
+        let stderr = read(Box::new(child.stderr.take().expect("SSH stderr is piped")));
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(e) => return Err(format!("SSH {}: {e}", self.target())),
+            }
+            let stop = if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                Some("Stopped.".to_string())
+            } else if Instant::now() >= deadline {
+                Some(format!("{} didn’t answer within {} seconds.", self.target(), timeout.as_secs()))
             } else {
-                ""
+                None
             };
+            if let Some(why) = stop {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(why);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = stderr.join().unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr);
+            let detail = stderr.trim();
+            // OpenSSH exits with 255 when the connection itself failed.
+            if status.code() == Some(255) {
+                return Err(connection_error(&self.target(), &self.address, detail));
+            }
             return Err(format!(
-                "SSH {}: {}{hint}",
+                "SSH {}: {}",
                 self.target(),
                 if detail.is_empty() {
                     "Remote command failed."
@@ -265,7 +351,7 @@ impl Host {
                 .map_err(|_| "SSH input writer stopped.".to_string())?
                 .map_err(|e| format!("Couldn’t send SSH input: {e}"))?;
         }
-        Ok(output.stdout)
+        Ok(stdout)
     }
 }
 
@@ -531,6 +617,32 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         assert!(!out.status.success());
         assert!(out.stdout.is_empty());
+    }
+
+    #[test]
+    fn ssh_failures_say_whether_to_sign_in_or_wait() {
+        let key = connection_error("dev.example.ts.net", "dev.example.ts.net", "Host key verification failed.");
+        assert!(needs_login(&key) && !unreachable(&key), "{key}");
+        let password = connection_error("me@box", "box", "me@box: Permission denied (publickey,password).");
+        assert!(needs_login(&password));
+        let down = connection_error("box", "box", "ssh: connect to host box port 22: Connection refused");
+        assert!(unreachable(&down) && !needs_login(&down), "{down}");
+        let changed = connection_error("box", "box", "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.");
+        assert!(!needs_login(&changed) && !unreachable(&changed));
+        assert!(changed.contains("ssh-keygen -R box"));
+        assert!(!needs_login("SSH box: needs you to sign in. git failed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_commands_stop_when_cancelled() {
+        // An address that never answers; cancel before SSH gives up on it.
+        let host = Host::parse("192.0.2.1").unwrap();
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let started = Instant::now();
+        let result = host.output_within("true", None, Duration::from_secs(60), Some(&cancelled));
+        assert_eq!(result, Err("Stopped.".into()));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

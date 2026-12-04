@@ -159,3 +159,60 @@ fn base36_works() {
     assert_eq!(base36(35), "z");
     assert_eq!(base36(36), "10");
 }
+
+#[test]
+fn branch_worktrees_keep_panes_apart() {
+    let base = std::env::temp_dir().join(format!("gx-branch-wt-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let project = base.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    sh(&project, &["init", "-q", "-b", "main"]);
+    sh(&project, &["config", "user.email", "t@t"]);
+    sh(&project, &["config", "user.name", "t"]);
+    std::fs::write(project.join("a.txt"), "one\n").unwrap();
+    sh(&project, &["add", "-A"]);
+    sh(&project, &["commit", "-qm", "init"]);
+    sh(&project, &["branch", "feat/login"]);
+    let root = base.join("worktrees");
+
+    // An existing branch opens in its own folder; the project stays on main.
+    let login = branch_worktree_at(&project, &project, "feat/login", false, &root).unwrap();
+    assert_eq!(current_branch(&login).as_deref(), Some("feat/login"));
+    assert_eq!(current_branch(&project).as_deref(), Some("main"));
+    assert!(login.ends_with("feat-login"));
+
+    // A new branch, made from the worktree, remembers where it came from.
+    let fresh = branch_worktree_at(&project, &login, "feat/next", true, &root).unwrap();
+    assert_eq!(current_branch(&fresh).as_deref(), Some("feat/next"));
+    assert_eq!(git(&project, &["config", "--get", "branch.feat/next.gxBase"]).unwrap().trim(), "feat/login");
+
+    // Every checkout is listed, main first, from any of them.
+    let all = checkouts(&fresh);
+    assert_eq!(all[0], (project.clone(), Some("main".into())));
+    assert!(all.contains(&(login.clone(), Some("feat/login".into()))));
+    assert!(all.contains(&(fresh.clone(), Some("feat/next".into()))));
+
+    // A branch that's checked out already can't get a second worktree.
+    assert!(branch_worktree_at(&project, &project, "main", false, &root).is_err());
+
+    // Branch worktrees aren't tasks, so the switcher doesn't list them.
+    assert!(is_branch_worktree(&login) && !is_branch_worktree(&project));
+    assert!(list_worktrees(&project).is_empty());
+
+    // Cleanup keeps what a pane is in and what holds work; the rest goes,
+    // its branch and commits staying.
+    std::fs::write(fresh.join("a.txt"), "edited\n").unwrap();
+    sh(&login, &["commit", "-q", "--allow-empty", "-m", "login work"]);
+    let task = create_worktree_at(&project, &project, &root).unwrap();
+    let removed = sweep_branch_worktrees_at(&root, &[project.clone()]);
+    assert_eq!(removed, vec![login.clone()]);
+    assert!(!login.exists() && fresh.exists() && task.exists());
+    assert!(git(&project, &["log", "-1", "--format=%s", "feat/login"]).unwrap().contains("login work"));
+    assert!(sweep_branch_worktrees_at(&root, &[fresh.clone()]).is_empty());
+
+    // The branch opens again in a fresh worktree.
+    let again = branch_worktree_at(&project, &project, "feat/login", false, &root).unwrap();
+    assert_eq!(current_branch(&again).as_deref(), Some("feat/login"));
+    let _ = std::fs::remove_dir_all(&base);
+}

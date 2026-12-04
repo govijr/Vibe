@@ -28,6 +28,7 @@ impl Gx {
     pub fn open_remote_folder_input(&mut self, host: remote::Host) {
         self.remote.folder_request += 1;
         self.remote.resolving_folder = false;
+        self.remote.login = None;
         self.remote.message = None;
         self.open_palette(PaletteMode::RemoteFolder { host }, "");
     }
@@ -52,8 +53,8 @@ impl Gx {
         self.remote.resolving_folder = true;
         let request = self.remote.folder_request;
         cx.spawn(async move |this, cx| {
-            let remote = host.clone();
-            let result = cx.background_executor().spawn(async move { remote::resolve_folder(&remote, &path) }).await;
+            let (remote, typed) = (host.clone(), path.clone());
+            let result = cx.background_executor().spawn(async move { remote::resolve_folder(&remote, &typed) }).await;
             let _ = this.update(cx, |this, cx| {
                 if this.remote.folder_request != request {
                     return;
@@ -68,11 +69,72 @@ impl Gx {
                         this.palette = None;
                         cx.emit(crate::shell::ShellEvent::OpenRemoteFolder(host, path));
                     }
+                    Err(error) if cfg!(unix) && remote::needs_login(&error) => this.sign_in_first(host, path, error),
                     Err(error) => this.remote.message = Some(error),
                 }
                 cx.notify();
             });
         }).detach();
+    }
+
+    /// SSH wants a host key confirmed or a password, which background
+    /// commands can't ask for. Open an SSH terminal for that: once it has
+    /// connected, Vibe's commands share its connection, so keep retrying the
+    /// folder and open it as soon as that works.
+    fn sign_in_first(&mut self, host: remote::Host, path: std::path::PathBuf, error: String) {
+        match self.connect_remote(host.shell_only()) {
+            Ok(()) => {
+                self.palette = None;
+                self.show_flash(format!("Sign in to {} in the terminal; the folder opens once you're connected.", host.target()));
+                let now = Instant::now();
+                self.remote.login = Some(PendingLogin {
+                    host,
+                    path,
+                    until: now + Duration::from_secs(300),
+                    next: now + Duration::from_secs(2),
+                    checking: false,
+                });
+            }
+            Err(_) => self.remote.message = Some(error),
+        }
+    }
+
+    /// Retries a folder waiting on a terminal sign-in (see `sign_in_first`).
+    pub(crate) fn tick_remote_login(&mut self, cx: &mut Context<Self>) -> Option<Instant> {
+        let login = self.remote.login.as_mut()?;
+        let now = Instant::now();
+        if now >= login.until {
+            self.remote.login = None;
+            return None;
+        }
+        if login.checking || now < login.next {
+            return Some(login.next);
+        }
+        login.checking = true;
+        let (host, path) = (login.host.clone(), login.path.clone());
+        cx.spawn(async move |this, cx| {
+            let remote = host.clone();
+            let result = cx.background_executor().spawn(async move { remote::resolve_folder(&remote, &path) }).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(login) = this.remote.login.as_mut().filter(|l| l.host == host) else { return };
+                login.checking = false;
+                login.next = Instant::now() + Duration::from_secs(2);
+                match result {
+                    Ok(path) => {
+                        this.remote.login = None;
+                        cx.emit(crate::shell::ShellEvent::OpenRemoteFolder(host, path));
+                    }
+                    Err(error) if remote::needs_login(&error) => {}
+                    Err(error) => {
+                        this.remote.login = None;
+                        this.show_flash(error);
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+        // Its answer pokes the tick; this is only a fallback.
+        Some(now + Duration::from_secs(2))
     }
 
     pub(super) fn refresh_tailnet(&mut self, cx: &mut Context<Self>) {
@@ -182,3 +244,4 @@ impl Gx {
         entries
     }
 }
+

@@ -386,6 +386,9 @@ impl Gx {
         }))
         .on_action(cx.listener(|this, _: &ExportConversation, _, cx| this.export(cx)))
         .on_action(cx.listener(|this, _: &CycleAppearance, _, cx| this.set_appearance(this.appearance.next(), cx)))
+        .on_action(cx.listener(|this, _: &ToggleTopbarIcons, _, cx| {
+            this.set_topbar_icons_auto_hide(!crate::app_state::topbar_icons_auto_hide(), cx)
+        }))
         .on_action(cx.listener(|this, _: &ToggleBrowser, _, cx| {
             if !this.on_host(cx, |h, _| h.toggle_browser()) {
                 this.toggle_browser();

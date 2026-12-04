@@ -88,6 +88,11 @@ pub(crate) struct Gx {
     pub(crate) wanted: Option<session::Choice>,
     /// That conversation is loading; if it can't, a fresh one starts instead.
     pub(crate) restoring: bool,
+    /// The SSH connection to a remote agent dropped: when to start it again
+    /// and which conversation to reopen then.
+    pub(crate) reconnect: Option<(Instant, String)>,
+    /// Reconnects tried since the agent last started cleanly.
+    pub(crate) reconnect_tries: u32,
     pub(crate) active: usize,
 
     pub(crate) model_menu: bool,
@@ -113,6 +118,10 @@ pub(crate) struct Gx {
     pub(crate) picker: themes::Picker,
     pub(crate) zoom: f32,
     pub(crate) notify: bool,
+    /// Whether the pointer is over the top bar, used to reveal its icons.
+    pub(crate) topbar_hovered: bool,
+    /// Whether the pointer is over the split pane controls in the same area.
+    pub(crate) pane_controls_hovered: bool,
     pub(crate) window_active: bool,
     /// A turn ended (or the agent failed) since this conversation was last
     /// on screen: the inbox lists it as finished until you look.
@@ -122,6 +131,12 @@ pub(crate) struct Gx {
     pub(crate) inbox_count: usize,
     /// The inbox sidebar is open. Set by the shell before each draw.
     pub(crate) inbox_shown: bool,
+    /// Where a pinned chat history starts, in window pixels: past a pinned
+    /// inbox, when one is open. Set by the shell before each draw.
+    pub(crate) dock_left: f32,
+    /// How much room the pinned sidebars take on the window's left, in
+    /// window pixels. Set by the shell before each draw.
+    pub(crate) docked_w: f32,
     /// The window's workspace cards or project switcher are over this pane.
     pub(crate) covered: bool,
     /// The inbox state last reported to the workspace (split chats only).

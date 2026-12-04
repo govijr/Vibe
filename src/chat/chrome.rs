@@ -156,7 +156,7 @@ impl Gx {
             .child(div().text_size(px(9.)).child("⌃"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.model_menu = !this.model_menu;
-                this.sidebar = false;
+                this.dismiss_sidebar();
                 cx.notify();
             }));
 
@@ -196,6 +196,21 @@ impl Gx {
                     cx.notify();
                 })),
             );
+            if !self.conv.turns.is_empty() {
+                list = list.child(div().px_2().pt_2().pb_1().text_size(px(10.5)).text_color(rgb(FAINT)).child("Continue conversation with"));
+                for (i, agent) in Agent::all().into_iter().enumerate().filter(|(_, a)| a.id() != self.conv.agent.id()) {
+                    let installed = self.remote_host.is_some() || agent.installed();
+                    list = list.child(menu_row(ElementId::NamedInteger("handoff-agent".into(), i as u64), false)
+                        .flex().justify_between().gap_4()
+                        .when(!installed, |d| d.text_color(rgb(FAINT)))
+                        .child(agent.label().to_string())
+                        .child(div().text_color(rgb(FAINT)).child(if installed { "" } else { "not installed" }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.handoff_agent(agent.clone());
+                            cx.notify();
+                        })));
+                }
+            }
             list = list.child(div().mx_2().my_1p5().h(px(1.)).bg(rgba(0x0000000f)));
             if self.conv.models.is_empty() {
                 list = list.child(div().px_2().py_1p5().text_color(rgb(FAINT)).child("Models load once the agent starts"));
@@ -340,7 +355,7 @@ impl Gx {
                 // The history panel can belong to the workspace Gx while a
                 // split chat has focus. Route the selection the same way as
                 // the toolbar actions so reopening history follows that chat.
-                this.sidebar = false;
+                this.dismiss_sidebar();
                 if !this.on_focused_chat(cx, |g, _| g.load_session(id.clone(), cwd.clone())) {
                     this.load_session(id.clone(), cwd.clone());
                 }
@@ -392,29 +407,51 @@ impl Gx {
         };
 
         // The header repeats the top bar's left buttons in the same spot, so
-        // they stay put while the list is open; the clock closes it.
-        let header = div().relative().flex_none().h(gpui::px(LIGHTS_Y * 2.)).mb_2().child(self.render_chat_tools(true, true, cx));
+        // they stay put while the list is open; the clock closes it. Beside
+        // a pinned inbox they sit where that leaves room.
+        let docked = self.history_docked();
+        let header = div()
+            .relative()
+            .flex_none()
+            .h(gpui::px(LIGHTS_Y * 2.))
+            .mb_2()
+            // Beside a pinned inbox, whose header has them already, it
+            // doesn't repeat them.
+            .when(self.dock_left < 1., |d| d.child(self.render_chat_tools(true, true, false, cx)))
+            .child(
+                div()
+                    .absolute()
+                    .right(px(10.))
+                    .top(gpui::px(LIGHTS_Y - 12. * self.zoom))
+                    .child(pin_button("history-pin", docked).on_click(cx.listener(|_, _, _, cx| {
+                        let pin = !sidebar_pinned(Sidebar::History);
+                        set_sidebar_pinned(Sidebar::History, pin);
+                        cx.emit(shell::ShellEvent::PinsChanged);
+                        cx.notify();
+                    }))),
+            );
 
         // The whole window's height on its left edge, over every pane and
-        // dock, wherever this chat pane sits in the window.
+        // dock, wherever this chat pane sits in the window. Pinned, it sits
+        // in the room the shell keeps for it beside the panes.
         let (x, y) = (f32::from(self.pane.origin.x), f32::from(self.pane.origin.y));
         let panel = div()
             .id("sidebar")
             .absolute()
-            .left(gpui::px(-x))
+            .left(gpui::px(self.dock_left - x))
             .top(gpui::px(-y))
             .h(gpui::px(self.window_size.1))
-            .w(px(320.))
+            .w(px(sidebar_width(Sidebar::History)))
             .flex()
             .flex_col()
             .pb_4()
             .bg(rgb(0xfcfcfd))
             .border_r_1()
             .border_color(rgba(0x0000000d))
-            .shadow_lg()
+            .when(!docked, |d| d.shadow_lg())
             .occlude()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.sidebar = false;
+                this.dismiss_sidebar();
                 cx.notify();
             }))
             .child(header)
@@ -433,12 +470,16 @@ impl Gx {
     /// `fade`: where the chat area is (left and width, in window pixels
     /// within the pane), so text scrolling under the bar fades there only.
     pub(crate) fn render_topbar(&self, fade: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
+        let hide_icons = crate::app_state::topbar_icons_auto_hide() && !(self.topbar_hovered || self.pane_controls_hovered);
         let label = self
             .conv.title
             .clone()
             .unwrap_or_else(|| self.workspace.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
         // Room for the window's traffic lights, in the pane that has them.
         let lights = f32::from(self.pane.origin.x) < 1. && f32::from(self.pane.origin.y) < 1.;
+        // A pane against a pinned sidebar leaves the chat buttons to the
+        // sidebar's header, which shows them for the pane with the keyboard.
+        let tools = !(self.docked_w > 0. && f32::from(self.pane.origin.x) <= self.docked_w + 2.);
         let switcher =
                 div()
                     .id("place-switcher")
@@ -469,6 +510,7 @@ impl Gx {
         // title stays centred, but the controls never get less than they
         // need and the title gives way instead.
         div()
+            .id("chat-topbar")
             .absolute()
             .top_0()
             .left_0()
@@ -482,11 +524,17 @@ impl Gx {
             // Clicking the bar leaves the keyboard in the chat pane it was in,
             // so its buttons act on that pane.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.topbar_hovered != *hovered {
+                    this.topbar_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
             .child(div().absolute().top(px(38.)).left(gpui::px(fade.0)).w(gpui::px(fade.1)).h(px(22.)).bg(page_fade(180., 0.)))
             // History, the inbox, search and a new chat, beside the traffic lights; they
             // act on the chat pane with the keyboard.
-            .child(div().flex_1().min_w(gpui::px(if lights { LIGHTS_W } else { 8. }) + px(5. * 24. + 4. * 2. + 12.)))
-            .child(self.render_chat_tools(self.focused_chat_sidebar(cx), lights, cx))
+            .child(div().flex_1().min_w(gpui::px(if lights { LIGHTS_W } else { 8. }) + if tools { px(5. * 24. + 4. * 2. + 12.) } else { px(0.) }))
+            .when(tools, |d| d.child(self.render_chat_tools(self.focused_chat_sidebar(cx), lights, hide_icons, cx)))
             // The workspace picker.
             .child(switcher)
             .child(
@@ -498,6 +546,7 @@ impl Gx {
                     .gap_0p5()
                     .pl_2()
                     .pr(px(12.))
+                    .when(hide_icons, |d| d.opacity(0.))
                     .child(self.topbar_icon("top-files", "icons/files.svg", self.bench.open && self.bench.tab == Some(workbench::Tab::Files), false).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.toggle_workbench(workbench::Tab::Files, cx);
@@ -530,6 +579,7 @@ impl Gx {
                         this.toggle_browser();
                         cx.notify();
                     })))
+                    .children(self.render_pinned_extensions(cx))
                     .child(self.topbar_icon("top-extensions", "icons/extensions.svg", self.extensions_shown(), false).on_click(cx.listener(
                         |this, _, _, cx| {
                             if this.extensions_shown() {

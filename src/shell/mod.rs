@@ -51,13 +51,14 @@ use crate::{
     session::{Saved, SavedNode, SavedView},
     theme::{px, rgb, rgba},
     inbox,
-    app_state::{load_state, save_state, save_workspace},
+    app_state::{load_state, save_state, save_workspace, set_sidebar_pinned, set_sidebar_width, sidebar_pinned, sidebar_width, Sidebar},
     chat::{Gx, Status},
     ui::{ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED, line_icon, menu_row},
 };
 
 use git::*;
-pub(crate) use git::project_of;
+pub(crate) use git::{branch_worktree, checkouts, create_worktree, project_of};
+use git::sweep_branch_worktrees;
 use helpers::*;
 use external_worktrees::{ExternalWorktree, WorktreeSource};
 pub(crate) use helpers::workspace_label;
@@ -82,8 +83,16 @@ pub enum ShellEvent {
     /// Fill the window with this pane, or put the layout back.
     ToggleZoom,
     ClosePane,
-    /// A new chat in a new worktree that branches from this pane's branch.
-    NewWorktreeChat,
+    /// The workspace's own chat moved to another checkout (a worktree on
+    /// another branch); the chats split off beside it stay where they are.
+    FolderChanged(PathBuf),
+    /// A pane left a folder (moved to another checkout, or closed): the
+    /// branch worktrees no pane is in any more can go.
+    LeftFolder,
+    /// A sidebar was pinned or unpinned: the panes make room or take it back.
+    PinsChanged,
+    /// The top bar icon preference changed: every pane must redraw.
+    TopbarIconsChanged,
 }
 
 impl EventEmitter<ShellEvent> for Gx {}
@@ -266,6 +275,9 @@ pub struct Shell {
     zoomed: bool,
     /// A divider being dragged.
     dragging: Option<(Vec<bool>, Axis, Rect)>,
+    /// A sidebar's right edge being dragged, and where that sidebar starts
+    /// in the window.
+    sidebar_drag: Option<(Sidebar, f32)>,
     switcher: bool,
     /// The agent inbox's sidebar, while it's open.
     inbox: Option<inbox::Inbox>,

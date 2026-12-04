@@ -124,6 +124,19 @@ impl Acp {
         self.installing.load(Ordering::Relaxed)
     }
 
+    /// How the agent's process exited, once its output has closed. Waits a
+    /// moment for it, since stdout closes just before the process ends.
+    pub fn exit_code(&mut self) -> Option<i32> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return status.code(),
+                Ok(None) if std::time::Instant::now() < deadline => thread::sleep(std::time::Duration::from_millis(10)),
+                _ => return None,
+            }
+        }
+    }
+
     /// The agent's last few stderr lines, if it wrote any.
     pub fn stderr_tail(&self, n: usize) -> Option<String> {
         last_lines(&self.stderr, n)

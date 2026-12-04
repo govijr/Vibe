@@ -1,6 +1,7 @@
 //! Settings: zoom, appearance, notifications, the sidebar, and MCP servers on or off.
 
 use super::*;
+use crate::app_state::{sidebar_pinned, Sidebar};
 
 impl Gx {
     pub fn set_zoom(&mut self, z: f32, cx: &mut Context<Self>) {
@@ -20,6 +21,27 @@ impl Gx {
     pub fn set_notify(&mut self, on: bool) {
         self.notify = on;
         save_state("notify", if on { "on" } else { "off" });
+    }
+
+    pub fn set_topbar_icons_auto_hide(&mut self, on: bool, cx: &mut Context<Self>) {
+        if crate::app_state::topbar_icons_auto_hide() == on {
+            return;
+        }
+        crate::app_state::set_topbar_icons_auto_hide(on);
+        cx.emit(crate::shell::ShellEvent::TopbarIconsChanged);
+        cx.notify();
+    }
+
+    /// The chat history is open and pinned beside the panes.
+    pub(crate) fn history_docked(&self) -> bool {
+        self.sidebar && sidebar_pinned(Sidebar::History)
+    }
+
+    /// Close the chat history, unless it's pinned open.
+    pub(crate) fn dismiss_sidebar(&mut self) {
+        if !sidebar_pinned(Sidebar::History) {
+            self.sidebar = false;
+        }
     }
 
     pub fn toggle_sidebar(&mut self) {

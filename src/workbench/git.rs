@@ -96,7 +96,8 @@ pub(super) fn read_status(dir: &Directory) -> Result<Status, String> {
     // NULs for file paths, so each snapshot uses a fresh frame delimiter.
     let snapshot = if dir.host.is_some() {
         let marker = format!("gx-{:016x}", rand::random::<u64>());
-        let raw = dir.remote(&status_script(&marker), None)?;
+        // Polled every few seconds: give up well before the next few pile up.
+        let raw = dir.remote_within(&status_script(&marker), None, Duration::from_secs(45))?;
         Some(parse_status_frames(&raw, &marker)?)
     } else {
         None
@@ -293,6 +294,36 @@ pub(super) fn push(dir: &Directory) -> Result<String, String> {
 
 pub(super) fn pull(dir: &Directory) -> Result<String, String> {
     git(dir, &["pull", "-q", "--ff-only"]).map(|_| "Pulled".into())
+}
+
+/// Bring the branch level with its upstream: fetch, fast-forward to what
+/// came in, then push what's here. A branch with no upstream is published.
+/// It never merges or rebases: when both sides moved on, it says so.
+pub(super) fn sync(dir: &Directory) -> Result<String, String> {
+    if git(dir, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_err() {
+        return push(dir);
+    }
+    git(dir, &["fetch", "-q"])?;
+    let counts = git(dir, &["rev-list", "--left-right", "--count", "@{u}...HEAD"])?;
+    let mut n = counts.split_whitespace().map(|n| n.parse::<usize>().unwrap_or(0));
+    let (behind, ahead) = (n.next().unwrap_or(0), n.next().unwrap_or(0));
+    let commits = |n: usize| format!("{n} commit{}", if n == 1 { "" } else { "s" });
+    if behind > 0 && ahead > 0 {
+        return Err(format!(
+            "This branch and its upstream have both moved on ({} here, {} there). Merge or rebase, then sync again.",
+            commits(ahead),
+            commits(behind)
+        ));
+    }
+    if behind > 0 {
+        git(dir, &["merge", "-q", "--ff-only", "@{u}"])?;
+        return Ok(format!("Pulled {}", commits(behind)));
+    }
+    if ahead > 0 {
+        git(dir, &["push", "-q"])?;
+        return Ok(format!("Pushed {}", commits(ahead)));
+    }
+    Ok("Up to date".into())
 }
 
 /// A GitHub-friendly repository name.

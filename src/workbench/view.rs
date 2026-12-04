@@ -91,6 +91,90 @@ impl Gx {
             .into_any_element()
     }
 
+    /// Above the commit box: the branch, which switches branches, and Sync,
+    /// which pulls what the upstream has and pushes what this has.
+    fn render_branch_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (b, s) = (&self.bench, &self.bench.status);
+        if s.branch.is_empty() {
+            return None;
+        }
+        let open = b.branch_menu.is_some() && b.branch_menu_in_panel;
+        let button = div()
+            .id("changes-branch")
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .min_w_0()
+            .h(px(26.))
+            .px_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgba(0x00000014))
+            .when(open, |d| d.bg(rgb(HOVER_BG)))
+            .hover(|d| d.bg(rgb(HOVER_BG)))
+            .cursor_pointer()
+            .child(svg().path("icons/branch.svg").flex_none().size(px(13.)).text_color(rgb(MUTED)))
+            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.5)).text_color(rgb(INK)).child(s.branch.clone()))
+            .when(b.linked_worktree == Some(true), |d| {
+                d.child(div().flex_none().px_1().rounded_sm().border_1().border_color(rgba(0x00000014)).text_size(px(10.5)).text_color(rgb(MUTED)).child("worktree"))
+            })
+            .child(div().flex_none().text_size(px(9.)).text_color(rgb(FAINT)).child("⌄"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_branch_menu(true, cx);
+                cx.notify();
+            }));
+        // Only with somewhere to sync to; without a remote the commit
+        // button offers to publish.
+        let sync_btn = s.has_remote.then(|| {
+            let enabled = !b.busy && s.has_commits;
+            let label = if !s.upstream {
+                "Publish branch".to_string()
+            } else {
+                let mut l = "Sync".to_string();
+                if s.behind > 0 {
+                    l.push_str(&format!("  ↓{}", s.behind));
+                }
+                if s.ahead > 0 {
+                    l.push_str(&format!("  ↑{}", s.ahead));
+                }
+                l
+            };
+            div()
+                .id("changes-sync")
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .h(px(26.))
+                .px_2()
+                .rounded_md()
+                .border_1()
+                .border_color(rgba(0x00000014))
+                .text_size(px(12.))
+                .text_color(rgb(if enabled { BODY } else { FAINT }))
+                .child(svg().path("icons/sync.svg").size(px(13.)).text_color(rgb(if enabled { MUTED } else { FAINT })))
+                .child(label)
+                .when(enabled, |d| {
+                    d.hover(|d| d.bg(rgb(HOVER_BG))).cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                        this.git_action(cx, sync);
+                        cx.notify();
+                    }))
+                })
+        });
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .pb_2()
+                .child(div().relative().flex_1().min_w_0().flex().child(button).children(self.render_branch_menu(true, cx)))
+                .children(sync_btn)
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn open_file_menu(&mut self, path: String, directory: bool, position: gpui::Point<gpui::Pixels>, window: &mut gpui::Window) {
         self.browser.release_focus();
         self.term.focused = false;
@@ -405,7 +489,7 @@ impl Gx {
             list = list.child(self.render_section(false, &unstaged, width, cx));
         }
 
-        let mut col = div().flex().flex_col().size_full().child(commit_area).child(list);
+        let mut col = div().flex().flex_col().size_full().children(self.render_branch_bar(cx)).child(commit_area).child(list);
         if let (Some((n, _)), None) = (&b.notice, &b.doc) {
             col = col.child(
                 div()

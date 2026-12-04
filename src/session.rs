@@ -51,6 +51,10 @@ pub struct SavedChat {
     pub agent: Option<String>,
     pub session_id: Option<String>,
     pub title: Option<String>,
+    /// A split-off chat's own folder, when it moved to another checkout
+    /// (a worktree on another branch) than the workspace's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -205,6 +209,7 @@ impl crate::chat::Gx {
             // Until the agent answers, the conversation still waiting to reopen.
             session_id: self.conv.session_id.clone().or_else(|| self.restore_session.clone()),
             title: self.conv.title.clone(),
+            folder: self.host.is_some().then(|| self.workspace.clone()),
         }
     }
 

@@ -5,7 +5,7 @@ use super::*;
 impl Gx {
     pub fn start_rename(&mut self, id: String) {
         let title = self.sessions.iter().find(|s| s.id == id).map(|s| s.title.clone()).or(self.conv.title.clone()).unwrap_or_default();
-        self.sidebar = false;
+        self.dismiss_sidebar();
         self.open_palette(PaletteMode::Rename { id }, &title);
     }
 

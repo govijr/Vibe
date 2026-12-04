@@ -35,7 +35,10 @@ const BUNDLED: &str = include_str!("../catalog/index.json");
 const SKILL: &str = include_str!("../skills/gx-extension/SKILL.md");
 const TEMPLATE: &str = include_str!("../skills/gx-extension/templates/server.py");
 /// Copies of catalog files that ship with gx, for when GitHub can't be reached.
-const BUNDLED_FILES: &[(&str, &str)] = &[("extensions/ios-simulator/server.py", include_str!("../examples/ios-simulator/server.py"))];
+const BUNDLED_FILES: &[(&str, &str)] = &[
+    ("extensions/ios-simulator/server.py", include_str!("../examples/ios-simulator/server.py")),
+    ("extensions/ios-simulator/icon.svg", include_str!("../examples/ios-simulator/icon.svg")),
+];
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Entry {
@@ -55,6 +58,11 @@ pub struct Entry {
     pub files: Vec<String>,
     #[serde(default)]
     pub homepage: Option<String>,
+    /// An `.svg` (drawn in the top bar's colour) or `.png` in the repository,
+    /// copied in with the files; an extension needs one to be pinned to the
+    /// top bar.
+    #[serde(default)]
+    pub icon: Option<String>,
     /// The `mcpServers` entry; `{dir}` stands for the extension's folder.
     pub server: Value,
     /// A page gx shows in a dock: `{command, args, env}`, run by gx with
@@ -194,7 +202,7 @@ pub fn install(entry: &Entry) -> Result<String, String> {
     if !entry.files.is_empty() || entry.panel.is_some() {
         let base = files_base(&catalog_source());
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        for file in &entry.files {
+        for file in entry.files.iter().chain(&entry.icon) {
             let name = Path::new(file).file_name().and_then(|n| n.to_str()).filter(|n| !n.starts_with('.'));
             let (Some(name), false) = (name, file.split('/').any(|p| p == "..")) else {
                 return Err(format!("\"{file}\" isn't a valid file path"));
@@ -208,7 +216,11 @@ pub fn install(entry: &Entry) -> Result<String, String> {
     let manifest = dir.join(crate::ext_panel::MANIFEST);
     match &entry.panel {
         Some(panel) => {
-            let m = json!({ "name": entry.name, "panel": with_dir(panel, &dir)? });
+            let mut m = json!({ "name": entry.name, "panel": with_dir(panel, &dir)? });
+            // Copied into the folder above, under its own name.
+            if let Some(icon) = entry.icon.as_deref().and_then(|i| Path::new(i).file_name()) {
+                m["icon"] = json!(icon.to_string_lossy());
+            }
             std::fs::write(&manifest, serde_json::to_string_pretty(&m).unwrap_or_default() + "\n").map_err(|e| e.to_string())?;
         }
         None => {
@@ -793,6 +805,7 @@ mod tests {
         let spec = panels["ios-simulator"].panel.clone().unwrap();
         assert_eq!(spec.args[0], home.join(".gx/extensions/ios-simulator/server.py").to_string_lossy());
         assert_eq!(spec.args[1..], ["--panel", "{port}"]);
+        assert_eq!(panels["ios-simulator"].icon, Some(home.join(".gx/extensions/ios-simulator/icon.svg")), "its icon came with it");
         let before = std::fs::read_to_string(home.join(".gx/mcp.json")).unwrap();
         assert!(install(&ios).unwrap().starts_with("Updated"), "a second install updates the files");
         assert_eq!(std::fs::read_to_string(home.join(".gx/mcp.json")).unwrap(), before, "and leaves mcp.json alone");

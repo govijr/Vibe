@@ -140,10 +140,18 @@ impl Conversation {
                     self.current_turn().items.push(Item::Media(media));
                 }
             }
+            // Some models (DeepSeek through some routers) interleave reasoning
+            // and reply deltas, so the reply and the thinking each keep growing
+            // in one place until a tool call or other item ends the run,
+            // instead of a new block at every switch.
             "agent_message_chunk" => {
                 let turn = self.current_turn();
-                match turn.items.last_mut() {
-                    Some(Item::Text { id, text: t, shown }) if *id == msg_id || msg_id.is_none() => {
+                let target = turn.items.iter_mut().rev().take_while(|i| matches!(i, Item::Text { .. } | Item::Thought { .. })).find_map(|i| match i {
+                    Item::Text { id, text, shown } => Some((id, text, shown)),
+                    _ => None,
+                });
+                match target {
+                    Some((id, t, shown)) if *id == msg_id || msg_id.is_none() => {
                         t.push_str(text);
                         if replaying {
                             *shown = t.len();
@@ -158,9 +166,13 @@ impl Conversation {
             }
             "agent_thought_chunk" => {
                 let turn = self.current_turn();
-                match turn.items.last_mut() {
-                    Some(Item::Thought { text: t }) => t.push_str(text),
-                    _ => turn.items.push(Item::Thought { text: text.to_string() }),
+                let target = turn.items.iter_mut().rev().take_while(|i| matches!(i, Item::Text { .. } | Item::Thought { .. })).find_map(|i| match i {
+                    Item::Thought { text } => Some(text),
+                    _ => None,
+                });
+                match target {
+                    Some(t) => t.push_str(text),
+                    None => turn.items.push(Item::Thought { text: text.to_string() }),
                 }
             }
             "tool_call" | "tool_call_update" => {

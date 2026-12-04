@@ -39,6 +39,22 @@ impl Gx {
                 this.set_notify(false);
                 cx.notify();
             })));
+        let topbar_hidden = crate::app_state::topbar_icons_auto_hide();
+        let topbar = div()
+            .flex()
+            .gap_1()
+            .child(segment("topbar-autohide-on".into(), "On", topbar_hidden).on_click(cx.listener(|this, _, _, cx| {
+                this.set_topbar_icons_auto_hide(true, cx);
+            })))
+            .child(segment("topbar-autohide-off".into(), "Off", !topbar_hidden).on_click(cx.listener(|this, _, _, cx| {
+                this.set_topbar_icons_auto_hide(false, cx);
+            })));
+        let topbar_hint = crate::keymap::hint("ToggleTopbarIcons");
+        let topbar_detail = if topbar_hint.is_empty() {
+            "Toolbar buttons appear only while you hover over the top bar.".to_string()
+        } else {
+            format!("Toolbar buttons appear only while you hover over the top bar. {topbar_hint} toggles this setting.")
+        };
         let mut agents = div().flex().flex_wrap().gap_1();
         for a in Agent::all() {
             let selected = a.id() == self.conv.agent.id();
@@ -107,6 +123,8 @@ impl Gx {
                         .text_color(rgb(MUTED))
                         .child("Notifications appear when a reply finishes or needs your OK while gx is in the background."),
                 )
+                .child(settings_row("Hide top bar icons").child(topbar))
+                .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child(topbar_detail))
                 .child(settings_row("Agent").child(agents))
                 .child(settings_row("Folder").child(folder))
                 .child(
@@ -282,6 +300,7 @@ impl Gx {
                     .child("Add your own with Edit servers… Every agent gets the same tools."),
             );
         }
+        let pinned = crate::ext_panel::pinned();
         for (i, server) in self.mcp_servers.iter().enumerate() {
             let allowed = self.mcp_state.is_allowed(server, &self.workspace);
             let on = self.mcp_state.is_on(server, &self.workspace);
@@ -336,6 +355,19 @@ impl Gx {
                         cx.notify();
                     }))
             });
+            // Pinning puts a button for the panel in the top bar, which
+            // needs an icon: without one, Pin says how to add it.
+            let manifest = (server.source == mcp::Source::Global).then(|| self.ext_panels.installed.get(&server.name)).flatten();
+            let pin = manifest.map(|m| {
+                let id = server.name.clone();
+                let is_pinned = pinned.contains(&id);
+                segment(ElementId::NamedInteger("mcp-pin".into(), i as u64), if is_pinned { "Unpin" } else { "Pin" }, is_pinned)
+                    .when(m.icon.is_none() && !is_pinned, |d| d.text_color(rgb(FAINT)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_pin_extension(&id);
+                        cx.notify();
+                    }))
+            });
             col = col.child(
                 div()
                     .flex()
@@ -359,6 +391,7 @@ impl Gx {
                                     .child(detail),
                             ),
                     )
+                    .children(pin)
                     .children(open)
                     .child(control),
             );

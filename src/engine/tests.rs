@@ -60,3 +60,28 @@ fn your_title_wins_over_the_agents() {
     c.apply_update(&json!({"sessionUpdate": "session_info_update", "title": "Agent's"}), &renamed);
     assert_eq!(c.title.as_deref(), Some("Mine"));
 }
+
+#[test]
+fn interleaved_thinking_does_not_split_the_reply() {
+    let mut c = conversation();
+    let none = HashMap::new();
+    let msg = |c: &mut Conversation, s: &str| c.apply_update(&json!({"sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": {"type": "text", "text": s}}), &none);
+    let thought = |c: &mut Conversation, s: &str| c.apply_update(&json!({"sessionUpdate": "agent_thought_chunk", "messageId": "m1-0", "content": {"type": "text", "text": s}}), &none);
+    msg(&mut c, "I'll ");
+    thought(&mut c, "by exploring ");
+    msg(&mut c, "start ");
+    thought(&mut c, "the repo");
+    msg(&mut c, "now.");
+    match &c.turns[0].items[..] {
+        [Item::Text { text, .. }, Item::Thought { text: th }] => {
+            assert_eq!(text, "I'll start now.");
+            assert_eq!(th, "by exploring the repo");
+        }
+        other => panic!("expected one reply and one thought, got {} items", other.len()),
+    }
+    // A tool call ends the run: what follows starts fresh.
+    c.apply_update(&json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read", "kind": "read"}), &none);
+    thought(&mut c, "next");
+    msg(&mut c, "Done.");
+    assert_eq!(c.turns[0].items.len(), 5);
+}

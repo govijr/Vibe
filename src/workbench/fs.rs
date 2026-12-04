@@ -25,7 +25,25 @@ impl Directory {
     }
 
     pub(super) fn remote(&self, shell: &str, input: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
-        self.host.as_ref().expect("remote directory").output(&crate::remote::in_folder(&self.path, shell), input)
+        self.remote_within(shell, input, crate::remote::DEFAULT_TIMEOUT)
+    }
+
+    pub(super) fn remote_within(&self, shell: &str, input: Option<Vec<u8>>, timeout: Duration) -> Result<Vec<u8>, String> {
+        let host = self.host.as_ref().expect("remote directory");
+        host.output_within(&crate::remote::in_folder(&self.path, shell), input, timeout, None)
+    }
+
+    /// The POSIX `cksum` of a file on the remote host, to compare with
+    /// [`posix_cksum`] of the copy Vibe has.
+    pub(super) fn remote_checksum(&self, rel: &str) -> Result<String, String> {
+        let out = self.remote_within(&format!("cksum < {}", Self::safe_file(rel)?), None, Duration::from_secs(20))?;
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    /// A fingerprint of the file names in a remote folder outside git.
+    pub(super) fn remote_tree_fingerprint(&self) -> Result<String, String> {
+        let out = self.remote_within(&remote_tree_fingerprint_script(), None, Duration::from_secs(60))?;
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
     }
 
     pub(super) fn safe_file(rel: &str) -> Result<String, String> {
@@ -124,6 +142,25 @@ impl Directory {
         }
         Ok(parent.join(file_name(relative)))
     }
+}
+
+/// What POSIX `cksum` prints for `bytes` ("CRC LENGTH"), so a remote copy
+/// can be compared without downloading it.
+pub(super) fn posix_cksum(bytes: &[u8]) -> String {
+    fn step(crc: u32, byte: u8) -> u32 {
+        let mut crc = crc ^ ((byte as u32) << 24);
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 { (crc << 1) ^ 0x04C1_1DB7 } else { crc << 1 };
+        }
+        crc
+    }
+    let mut crc = bytes.iter().fold(0, |crc, &b| step(crc, b));
+    let mut len = bytes.len();
+    while len > 0 {
+        crc = step(crc, len as u8);
+        len >>= 8;
+    }
+    format!("{} {}", !crc, bytes.len())
 }
 
 pub(super) fn entry_path(relative: &str) -> Result<String, String> {
@@ -228,7 +265,7 @@ pub(super) fn remote_save_script(rel: &str, before_len: usize, total: usize) -> 
     Ok(format!(r#"
             set -e
             file={file}
-            [ -f "$file" ] && [ ! -L "$file" ] || {{ printf '%s\n' 'Expected a regular file.' >&2; exit 1; }}
+            [ -f "$file" ] || {{ printf '%s\n' 'Expected a regular file.' >&2; exit 1; }}
             received= replacement=
             trap 'if [ -n "$received" ]; then rm -f "$received"; fi; if [ -n "$replacement" ]; then rm -f "$replacement"; fi' EXIT
             received=$(mktemp)
@@ -237,6 +274,11 @@ pub(super) fn remote_save_script(rel: &str, before_len: usize, total: usize) -> 
             if ! head -c {before_len} "$received" | cmp -s "$file" -; then
                 printf '%s\n' 'The file changed on the host. Copy your edits before reopening it.' >&2
                 exit 1
+            fi
+            if [ -L "$file" ]; then
+                # Write through the link, as saving locally does, so it stays a link.
+                tail -c +{start} "$received" > "$file"
+                exit
             fi
             replacement=$(mktemp "${{file%/*}}/.gx-save.XXXXXXXX")
             cp -p "$file" "$replacement"

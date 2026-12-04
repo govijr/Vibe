@@ -28,8 +28,9 @@ impl Shell {
         }
         self.switcher = false;
         self.cycler = None;
-        // The chat history opens in the same place.
-        for v in &self.views {
+        // The chat history opens in the same place, unless it's pinned:
+        // then the two sit side by side.
+        for v in self.views.iter().filter(|_| !sidebar_pinned(Sidebar::History)) {
             v.gx.update(cx, |g, cx| {
                 g.sidebar = false;
                 for (_, chat) in &g.split_chats {
@@ -61,7 +62,9 @@ impl Shell {
 
     /// Go to a conversation from the inbox.
     pub(super) fn inbox_open(&mut self, (view, chat): inbox::Id, window: &mut Window, cx: &mut Context<Self>) {
-        self.inbox = None;
+        if !sidebar_pinned(Sidebar::Inbox) {
+            self.inbox = None;
+        }
         if self.view(view).is_none() {
             return;
         }
@@ -166,10 +169,11 @@ impl Shell {
         let Some(inbox) = self.inbox.as_mut() else { return div().into_any_element() };
         let picked = inbox.settle(&ids);
         let (only, scroll) = (inbox.only, inbox.scroll.clone());
+        let docked = sidebar_pinned(Sidebar::Inbox);
 
         // The top bar's left buttons again, in the same spot, so they stay
         // put while this is open; the inbox button closes it.
-        let tools = self.view(self.focused).map(|v| v.gx.clone()).map(|gx| gx.update(cx, |g, cx| g.render_chat_tools(false, true, cx)));
+        let tools = self.view(self.focused).map(|v| v.gx.clone()).map(|gx| gx.update(cx, |g, cx| g.render_chat_tools(false, true, false, cx)));
         let header = div().relative().flex_none().h(gpx(crate::ui::LIGHTS_Y * 2.)).children(tools);
 
         let finished: Vec<_> = all.iter().filter(|e| e.state.group() == inbox::Group::Finished).map(|e| e.gx.clone()).collect();
@@ -204,7 +208,15 @@ impl Shell {
                     small_button("inbox-read-all".into(), "Mark all read", MUTED)
                         .on_click(cx.listener(move |this, _, _, cx| this.inbox_mark_read(finished.clone(), cx))),
                 )
-            });
+            })
+            .child(crate::ui::pin_button("inbox-pin", docked).on_click(cx.listener(|this, _, window, cx| {
+                set_sidebar_pinned(Sidebar::Inbox, !sidebar_pinned(Sidebar::Inbox));
+                // Pinned, it leaves the keyboard to the conversation.
+                if sidebar_pinned(Sidebar::Inbox) {
+                    this.focus_conversation(window, cx);
+                }
+                cx.notify();
+            })));
 
         let tabs = div().flex_none().flex().gap_1p5().px_4().pt_1().pb_3().border_b_1().border_color(rgba(0x0000000d)).children(
             inbox::TABS.into_iter().enumerate().map(|(n, tab)| {
@@ -311,13 +323,13 @@ impl Shell {
             .left_0()
             .top_0()
             .h(vp.height)
-            .w(px(inbox::WIDTH).min(vp.width))
+            .w(px(sidebar_width(Sidebar::Inbox)).min(vp.width))
             .flex()
             .flex_col()
             .bg(rgb(0xfcfcfd))
             .border_r_1()
             .border_color(rgba(0x0000000d))
-            .shadow_lg()
+            .when(!docked, |d| d.shadow_lg())
             .font_family(".SystemUIFont")
             .text_size(px(13.))
             .occlude()
@@ -332,10 +344,12 @@ impl Shell {
                 window.dispatch_action(Box::new(crate::actions::ToggleHistory), cx);
             }))
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                this.inbox = None;
+                if !sidebar_pinned(Sidebar::Inbox) {
+                    this.inbox = None;
+                }
                 // Unless the click puts the keyboard somewhere itself.
                 cx.defer_in(window, |this, window, cx| {
-                    if this.inbox.is_none() && this.focus.is_focused(window) {
+                    if (this.inbox.is_none() || sidebar_pinned(Sidebar::Inbox)) && this.focus.is_focused(window) {
                         this.focus_conversation(window, cx);
                     }
                 });

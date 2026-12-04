@@ -13,6 +13,7 @@ impl Shell {
             focused: 0,
             zoomed: false,
             dragging: None,
+            sidebar_drag: None,
             switcher: false,
             inbox: None,
             attention: 0,
@@ -63,6 +64,8 @@ impl Shell {
             shell.focused = id;
             shell.recent = vec![id];
         }
+        // Branch worktrees from the last launch that nothing came back in.
+        shell.sweep_worktrees(cx);
         let real_folder = workspace.is_dir() && workspace != Path::new("/");
         if restored {
             // A folder named on the command line opens beside what came back.
@@ -142,7 +145,8 @@ impl Shell {
                         this.toggle_switcher(window, cx);
                     }
                     ShellEvent::ToggleInbox => this.toggle_inbox(window, cx),
-                    ShellEvent::CloseInbox if this.inbox.is_some() => this.close_inbox(window, cx),
+                    // A pinned inbox stays open beside whatever else opens.
+                    ShellEvent::CloseInbox if this.inbox.is_some() && !sidebar_pinned(Sidebar::Inbox) => this.close_inbox(window, cx),
                     ShellEvent::CloseInbox => {}
                     ShellEvent::OpenProject(path) => this.open_local_project(id, path.clone(), window, cx),
                     ShellEvent::NewBlankWorkspace => this.new_blank_workspace(id, window, cx),
@@ -167,12 +171,17 @@ impl Shell {
                         this.zoomed = !this.zoomed;
                     }
                     ShellEvent::ClosePane => this.close_pane(id, window, cx),
-                    ShellEvent::NewWorktreeChat => {
-                        this.set_focus(id, window, cx);
-                        if let Some(from) = this.view(id).filter(|v| v.machine.is_none()).map(|v| v.path.clone()) {
-                            this.new_task(project_of(&from), Some(from), None, window, cx);
+                    ShellEvent::FolderChanged(path) => {
+                        if let Some(v) = this.views.iter_mut().find(|v| v.id == id) {
+                            v.path = path.clone();
                         }
+                        this.refresh_tasks(cx);
+                        this.set_focus(id, window, cx);
+                        this.sweep_worktrees(cx);
                     }
+                    ShellEvent::LeftFolder => this.sweep_worktrees(cx),
+                    ShellEvent::PinsChanged => {}
+                    ShellEvent::TopbarIconsChanged => this.redraw_chats(cx),
                 }
                 cx.notify();
             }),
@@ -295,6 +304,19 @@ impl Shell {
         self.set_focus(id, window, cx);
     }
 
+    /// Remove, off the main thread, the branch worktrees that no pane in
+    /// this window is in and that hold no work.
+    pub(super) fn sweep_worktrees(&self, cx: &mut Context<Self>) {
+        let mut in_use = Vec::new();
+        for v in self.views.iter().filter(|v| v.machine.is_none()) {
+            let g = v.gx.read(cx);
+            in_use.push(g.workspace.clone());
+            in_use.extend(g.split_chats.iter().map(|(_, c)| c.read(cx).workspace.clone()));
+        }
+        let in_use: Vec<PathBuf> = in_use.into_iter().map(|p| p.canonicalize().unwrap_or(p)).collect();
+        cx.background_executor().spawn(async move { sweep_branch_worktrees(&in_use) }).detach();
+    }
+
     pub(super) fn close_pane(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.shown_ids().len() < 2 {
             return;
@@ -314,6 +336,7 @@ impl Shell {
         };
         if !busy && self.views.iter().filter(|v| v.path == path && same_machine(v.machine.as_ref(), machine.as_ref())).count() > 1 {
             self.views.retain(|v| v.id != id);
+            self.sweep_worktrees(cx);
         }
         if self.focused == id {
             let next = self.shown_ids()[0];

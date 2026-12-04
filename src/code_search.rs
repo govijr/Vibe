@@ -115,7 +115,7 @@ pub fn search(
         .build()
         .map_err(|error| error.to_string())?;
     match host {
-        Some(host) => search_remote(root, host, query, regex, case),
+        Some(host) => search_remote(root, host, query, regex, case, cancelled),
         None => search_local(root, &compiled, cancelled),
     }
 }
@@ -206,6 +206,7 @@ fn search_remote(
     query: &str,
     regex: bool,
     case: bool,
+    cancelled: &AtomicBool,
 ) -> Result<Results, String> {
     use crate::platform::quote_posix;
     let mut args = vec![
@@ -238,7 +239,8 @@ fn search_remote(
         rg = args.join(" "),
         limit = RESULT_LIMIT
     );
-    let result = host.output(&crate::remote::in_folder(root, &script), None)?;
+    let script = crate::remote::in_folder(root, &script);
+    let result = host.output_within(&script, None, std::time::Duration::from_secs(120), Some(cancelled))?;
     let mut results = Results::default();
     for line in String::from_utf8_lossy(&result).lines() {
         match line {
