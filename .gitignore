@@ -1,4 +1,6 @@
 /target
+launch-video
+
 .env
 /site/waitlist*.csv
 /site/invites*.csv
