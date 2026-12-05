@@ -32,6 +32,7 @@ mod projects;
 mod switcher_view;
 mod view;
 mod workspaces;
+mod navigation;
 mod external_worktrees;
 
 #[cfg(test)]
@@ -66,6 +67,7 @@ pub(crate) use helpers::workspace_label;
 
 /// What a `Gx` asks of the window around it.
 pub enum ShellEvent {
+    Navigate { back: bool },
     ToggleSwitcher,
     /// The agent inbox: every conversation's state, the ones that want you first.
     ToggleInbox,
@@ -293,6 +295,7 @@ const GAP: f32 = 1.;
 const OVERLAY_PRIORITY: usize = 5;
 
 pub struct Shell {
+    navigation: navigation::History,
     views: Vec<View>,
     next_id: u64,
     layout: Node,
@@ -321,6 +324,7 @@ pub struct Shell {
     tasks: HashMap<PathBuf, Vec<Worktree>>,
     external_worktrees: Vec<ExternalWorktree>,
     worktree_scan: u64,
+    worktree_loading: bool,
     external_loading: bool,
     /// Each git project's current branch.
     branches: HashMap<PathBuf, String>,
@@ -367,3 +371,44 @@ const MAX_PROJECTS: usize = 12;
 const AMBER: u32 = 0xd99a1e;
 const GREEN: u32 = 0x2f9e5a;
 const LOCAL_MACHINE: &str = if cfg!(target_os = "macos") { "This Mac" } else { "This computer" };
+
+/// One row of the workspace switcher, for Vibe Host's phone clients.
+pub(crate) struct SwitcherEntry {
+    pub path: PathBuf,
+    /// "folder", "worktree", "codex" or "claude".
+    pub kind: &'static str,
+    /// The folder a worktree belongs to.
+    pub project: Option<PathBuf>,
+    pub branch: Option<String>,
+}
+
+/// What the switcher lists under Folders and Worktrees, read from disk the
+/// same way: saved folders, gx's worktrees of each, then Codex and Claude
+/// worktrees. Runs git, so call it off the UI thread.
+pub(crate) fn switcher_entries() -> Vec<SwitcherEntry> {
+    let folders = load_projects();
+    let branch = |path: &Path| current_branch(path);
+    let mut out: Vec<SwitcherEntry> = folders
+        .iter()
+        .map(|path| SwitcherEntry { path: path.clone(), kind: "folder", project: None, branch: branch(path) })
+        .collect();
+    let external = external_worktrees::discover(&folders);
+    for folder in &folders {
+        for tree in registered_worktrees(folder) {
+            if is_branch_worktree(&tree.path) || external.iter().any(|e| e.tree.path == tree.path) {
+                continue;
+            }
+            out.push(SwitcherEntry { path: tree.path, kind: "worktree", project: Some(folder.clone()),
+                branch: (tree.branch != "detached").then_some(tree.branch) });
+        }
+    }
+    for entry in external {
+        out.push(SwitcherEntry {
+            path: entry.tree.path,
+            kind: match entry.source { WorktreeSource::Codex => "codex", WorktreeSource::Claude => "claude" },
+            project: Some(entry.project),
+            branch: (entry.tree.branch != "detached").then_some(entry.tree.branch),
+        });
+    }
+    out
+}

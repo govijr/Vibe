@@ -14,34 +14,59 @@ impl Shell {
     /// Read each project's worktrees and branch from git. A worktree whose chat has
     /// a title gets a branch named after it, in place of gx/task-k3x9a.
     pub(super) fn refresh_tasks(&mut self, cx: &mut Context<Self>) {
-        self.tasks.clear();
-        self.branches.clear();
+        self.worktree_scan += 1;
+        if !self.worktree_loading {
+            self.scan_tasks(cx);
+        }
+    }
+
+    fn scan_tasks(&mut self, cx: &mut Context<Self>) {
+        self.worktree_loading = true;
+        self.external_loading = true;
+        let scan = self.worktree_scan;
+        let projects = self.projects.clone();
         let titles: HashMap<PathBuf, String> = self
             .views
             .iter()
             .filter(|v| v.machine.is_none())
             .filter_map(|v| v.gx.read(cx).conv.title.clone().map(|t| (v.path.clone(), t)))
             .collect();
-        for p in &self.projects {
-            if let Ok(branch) = git(p, &["rev-parse", "--abbrev-ref", "HEAD"]) {
-                self.branches.insert(p.clone(), branch.trim().to_string());
-                let mut copies = list_worktrees(p);
-                for wt in &mut copies {
-                    if !wt.managed() { continue; }
-                    if let Some(new) = titles.get(&wt.path).and_then(|t| rename_task_branch(p, &wt.branch, t)) {
-                        wt.branch = new;
+        let local = cx.background_executor().spawn(async move {
+            let mut branches = HashMap::new();
+            let mut tasks = HashMap::new();
+            for p in projects {
+                if let Ok(branch) = git(&p, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+                    branches.insert(p.clone(), branch.trim().to_string());
+                    let mut copies = list_worktrees(&p);
+                    for wt in copies.iter_mut().filter(|wt| wt.managed()) {
+                        if let Some(new) = titles.get(&wt.path).and_then(|t| rename_task_branch(&p, &wt.branch, t)) {
+                            wt.branch = new;
+                        }
                     }
+                    tasks.insert(p, copies);
                 }
-                self.tasks.insert(p.clone(), copies);
             }
-        }
-        self.worktree_scan += 1;
-        let scan = self.worktree_scan;
-        self.external_loading = true;
+            (branches, tasks)
+        });
         let mut projects = self.projects.clone();
         projects.extend(self.views.iter().filter(|v| v.machine.is_none()).map(|v| v.path.clone()));
         let background = cx.background_executor().spawn(async move { external_worktrees::discover(&projects) });
         cx.spawn(async move |this, cx| {
+            let (mut branches, mut tasks) = local.await;
+            if this.update(cx, |this, cx| {
+                this.worktree_loading = false;
+                if this.worktree_scan == scan {
+                    branches.retain(|path, _| this.projects.contains(path));
+                    tasks.retain(|path, _| this.projects.contains(path));
+                    this.branches = branches;
+                    this.tasks = tasks;
+                } else {
+                    this.scan_tasks(cx);
+                }
+                cx.notify();
+            }).is_err() {
+                return;
+            }
             let found = background.await;
             let _ = this.update(cx, |this, cx| {
                 if this.worktree_scan == scan {
@@ -71,6 +96,23 @@ impl Shell {
     /// edits. "+ New chat in new worktree" asks for one regardless.
     pub(super) fn new_chat(&mut self, project: PathBuf, want_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
         let is_git = self.branches.contains_key(&project);
+        if !is_git && self.worktree_loading && self.folder_busy(&project, cx) {
+            let probe = project.clone();
+            let task = cx.background_executor().spawn(async move {
+                git(&probe, &["rev-parse", "--abbrev-ref", "HEAD"]).is_ok()
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let is_git = task.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.open_project_chat(project, want_copy, is_git, window, cx);
+                });
+            }).detach();
+        } else {
+            self.open_project_chat(project, want_copy, is_git, window, cx);
+        }
+    }
+
+    fn open_project_chat(&mut self, project: PathBuf, want_copy: bool, is_git: bool, window: &mut Window, cx: &mut Context<Self>) {
         let busy = self.folder_busy(&project, cx);
         if is_git && (want_copy || busy) {
             let why = (busy && !want_copy).then(|| {

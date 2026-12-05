@@ -7,6 +7,7 @@ impl Shell {
     /// last time and keeps saving them; `workspace` is shown too.
     pub fn new(workspace: PathBuf, restore: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut shell = Shell {
+            navigation: Default::default(),
             views: Vec::new(),
             next_id: 0,
             layout: Node::Leaf(0),
@@ -26,6 +27,7 @@ impl Shell {
             tasks: HashMap::new(),
             external_worktrees: Vec::new(),
             worktree_scan: 0,
+            worktree_loading: false,
             external_loading: false,
             branches: HashMap::new(),
             confirm_remove: None,
@@ -64,6 +66,7 @@ impl Shell {
             shell.focused = id;
             shell.recent = vec![id];
         }
+        shell.record_navigation(cx);
         // Branch worktrees from the last launch that nothing came back in.
         shell.sweep_worktrees(cx);
         let real_folder = workspace.is_dir() && workspace != Path::new("/");
@@ -75,7 +78,7 @@ impl Shell {
                 shell.activate_path(workspace.clone(), window, cx);
             }
         } else if real_folder {
-            shell.remember_project(&workspace);
+            shell.remember_project(project_of(&workspace));
         }
         if restore && !fresh {
             shell.start_saving(cx);
@@ -140,6 +143,7 @@ impl Shell {
         let subs = vec![
             cx.subscribe_in(&gx, window, move |this, _, ev: &ShellEvent, window, cx| {
                 match ev {
+                    ShellEvent::Navigate { back } => this.navigate(*back, window, cx),
                     ShellEvent::ToggleSwitcher => {
                         this.set_focus(id, window, cx);
                         this.toggle_switcher(window, cx);
@@ -190,7 +194,8 @@ impl Shell {
             }),
             // Redraw the switcher's busy dots and the inbox while they're
             // open, and the inbox badge when what wants you changes.
-            cx.observe(&gx, |this, _, cx| {
+            cx.observe(&gx, move |this, _, cx| {
+                if this.focused == id { this.record_navigation(cx); }
                 let attention = this.attention_count(cx);
                 if this.switcher || this.inbox.is_some() || attention != this.attention {
                     this.attention = attention;
@@ -212,6 +217,7 @@ impl Shell {
                 save_workspace(&v.path);
             }
         }
+        self.record_navigation(cx);
         cx.notify();
     }
 
@@ -254,7 +260,7 @@ impl Shell {
                 });
                 view.path = path.clone();
             }
-            self.remember_project(&path);
+            self.remember_project(project_of(&path));
             self.show(from, window, cx);
         } else {
             self.set_focus(from, window, cx);
@@ -285,7 +291,7 @@ impl Shell {
     pub(super) fn activate_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let path = path.canonicalize().unwrap_or(path);
         if project_of(&path) == path {
-            self.remember_project(&path);
+            self.remember_project(path.clone());
         }
         let shown = self.shown_ids();
         // A pane already showing it; else a view of it that's out of sight
@@ -387,8 +393,7 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn remember_project(&mut self, path: &Path) {
-        let path = project_of(path);
+    pub(super) fn remember_project(&mut self, path: PathBuf) {
         self.projects = load_projects();
         self.projects.retain(|p| *p != path);
         self.projects.insert(0, path);

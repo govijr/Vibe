@@ -48,12 +48,16 @@ impl Shell {
             return false;
         }
         let others: Vec<Entity<Gx>> = chats.into_iter().filter(|c| c.entity_id() != focused.entity_id() && c.read(cx).sidebar).collect();
+        let scroll = others.first().map(|c| c.read(cx).history_scroll());
         for c in others {
             c.update(cx, |g, _| g.sidebar = false);
         }
         if !focused.read(cx).sidebar {
             focused.update(cx, |g, _| {
-                g.sidebar = true;
+                match scroll {
+                    Some(scroll) => g.take_over_history(scroll),
+                    None => g.sidebar = true,
+                }
                 if matches!(g.conv.status, Status::Ready) && !g.busy() {
                     g.refresh_sessions();
                 }
@@ -89,6 +93,8 @@ impl Render for Shell {
             self.layout.layout(area, &mut Vec::new(), &mut panes, &mut dividers);
         }
         let count = panes.len();
+        let navigation_back = !self.navigation.entries.is_empty() && self.navigation.current > 0;
+        let navigation_forward = self.navigation.current + 1 < self.navigation.entries.len();
         // Native web views would show through these, so they step aside.
         let covered = self.switcher || self.cycler.is_some();
         let mut root = div().size_full().relative().bg(rgba(0x00000012)).child(self.swipe_watcher(cx));
@@ -101,6 +107,8 @@ impl Render for Shell {
                 crate::wake::poke();
                 gx.pane = gpui::Bounds::new(gpui::point(gpx(r.x), gpx(r.y)), gpui::size(gpx(r.w), gpx(r.h)));
                 gx.pane_focused = focused || count == 1;
+                gx.navigation_back = navigation_back;
+                gx.navigation_forward = navigation_forward;
                 gx.pane_multi = multi;
                 gx.pane_zoomed = zoomed;
                 gx.inbox_count = attention;
@@ -303,7 +311,9 @@ impl Render for Shell {
             root = root.child(gpui::deferred(catcher).with_priority(4));
         }
         // ⌃Tab from the project switcher, which holds the keyboard itself.
-        root.on_action(cx.listener(|this, _: &crate::actions::NextWorkspace, window, cx| this.cycle(false, window, cx)))
+        root.on_action(cx.listener(|this, _: &crate::actions::NavigateBack, window, cx| this.navigate(true, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::NavigateForward, window, cx| this.navigate(false, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::NextWorkspace, window, cx| this.cycle(false, window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::PreviousWorkspace, window, cx| this.cycle(true, window, cx)))
     }
 }

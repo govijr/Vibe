@@ -3,15 +3,17 @@
 use super::*;
 
 pub(super) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    #[cfg(all(unix, not(test)))]
-    return crate::host::workspace::git(dir, args, &[]);
-    #[cfg(any(not(unix), test))]
-    git_env_local(dir, args, &[])
+    git_env(dir, args, &[])
 }
 
 /// The project a folder belongs to: for a git worktree, the main checkout.
 pub fn project_of(path: &Path) -> PathBuf {
-    let common = git(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok();
+    if !path.is_dir() {
+        return path.to_path_buf();
+    }
+    // Opening a workspace and rendering its label need this local lookup even
+    // when Vibe Host is busy or unavailable.
+    let common = git_env_local(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"], &[]).ok();
     common
         .map(|c| PathBuf::from(c.trim()))
         .filter(|c| c.file_name().is_some_and(|n| n == ".git"))
@@ -22,13 +24,15 @@ pub fn project_of(path: &Path) -> PathBuf {
 
 /// `git` with extra environment variables (used for a throwaway index).
 pub(super) fn git_env(dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String, String> {
+    // Inside Vibe Host itself, run git here: going through the host would
+    // start another host when this one isn't listening yet.
     #[cfg(all(unix, not(test)))]
-    return crate::host::workspace::git(dir, args, env);
-    #[cfg(any(not(unix), test))]
+    if !crate::host::in_host() {
+        return crate::host::workspace::git(dir, args, env);
+    }
     git_env_local(dir, args, env)
 }
 
-#[cfg(any(not(unix), test))]
 fn git_env_local(dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String, String> {
     let mut cmd = crate::platform::background_command("git");
     cmd.arg("-C").arg(dir).args(args);
