@@ -16,6 +16,6 @@ actions!(
         ToggleComment, ToggleBlockComment, IndentLines, OutdentLines, MoveLineUp, MoveLineDown, CopyLineUp, CopyLineDown,
         DeleteLines, InsertLineBelow, InsertLineAbove, SelectLine, SelectNextOccurrence, FindNext, FindPrevious,
         NewWindow, OpenShortcuts, ToggleSwitcher, SplitRight, SplitDown, TogglePaneZoom, ClosePane, RunApp,
-        NextWorkspace, PreviousWorkspace, ToggleInbox,
+        NextWorkspace, PreviousWorkspace, NavigateBack, NavigateForward, ToggleInbox,
     ]
 );

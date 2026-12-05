@@ -69,6 +69,8 @@ commands! {
         (OpenFolder, "Open folder", App, ["cmd-o"]),
         (ToggleSwitcher, "Switch project", App, ["ctrl-r"]),
         (ToggleInbox, "Agent inbox", App, ["cmd-shift-i"]),
+        (NavigateBack, "Go back", App, ["ctrl-alt-left"]),
+        (NavigateForward, "Go forward", App, ["ctrl-alt-right"]),
         (NextWorkspace, "Next workspace", App, ["ctrl-tab"]),
         (PreviousWorkspace, "Previous workspace", App, ["ctrl-shift-tab"]),
         (ExportConversation, "Export conversation", App, ["cmd-shift-e"]),

@@ -378,8 +378,16 @@ impl Gx {
         .detach();
     }
 
-    /// Open the original: images in the system's viewer, the rest in the browser panel.
+    /// Open local media in the workspace viewer and web media in the browser.
     fn open_media(&mut self, media: &Media, base: &Path, cx: &mut Context<Self>) {
+        if let Source::Link(target) = &media.source {
+            if !is_web(target) && !target.starts_with("data:") {
+                if let Some(path) = crate::chat::transcript::file_link_path(target, base) {
+                    self.open_link_file(&path, cx);
+                }
+                return;
+            }
+        }
         let web = matches!(&media.source, Source::Link(target) if is_web(target));
         let url = match &media.source {
             Source::Link(target) if web => Some(target.clone()),
@@ -391,8 +399,7 @@ impl Gx {
                 .map(String::from),
         };
         match url {
-            Some(url) if web || media.kind != Kind::Image => self.show_in_browser(&url, cx),
-            Some(url) => cx.open_url(&url),
+            Some(url) => self.show_in_browser(&url, cx),
             None => {}
         }
         cx.notify();

@@ -339,14 +339,14 @@ pub fn inline_links(src: &str) -> (String, Spans, Links) {
         }
         if code.is_none() && rest.starts_with('[') {
             if let Some(close) = rest.find("](") {
-                if let Some(end) = rest[close..].find(')') {
+                if let Some((target, len)) = link_target(&rest[close + 2..]) {
                     let label = &rest[1..close];
                     if !label.contains('\n') {
                         let start = out.len();
                         out.push_str(label);
                         spans.push((start..out.len(), Span::Link));
-                        links.push((start..out.len(), rest[close + 2..close + end].trim().to_string()));
-                        rest = &rest[close + end + 1..];
+                        links.push((start..out.len(), target));
+                        rest = &rest[close + 2 + len..];
                         continue;
                     }
                 }
@@ -500,6 +500,9 @@ mod tests {
         assert_eq!(&text[links[1].0.clone()], "https://b.dev/y");
         assert_eq!(links[1].1, "https://b.dev/y");
         assert!(inline_links("`https://not.a/link`").2.is_empty());
+        let (_, _, links) = inline_links("[font](<fonts/My Font.ttf>) [doc](a(b).md \"title\")");
+        assert_eq!(links[0].1, "fonts/My Font.ttf");
+        assert_eq!(links[1].1, "a(b).md");
     }
 
     #[test]

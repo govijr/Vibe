@@ -92,12 +92,12 @@ fn editor_settings_preserve_defaults_and_round_trip() {
     let mut settings: EditorSettings = serde_json::from_str(r#"{"line_numbers": false}"#).unwrap();
     assert!(!settings.line_numbers);
     assert!(settings.auto_pairs);
-    assert!(settings.word_wrap);
+    assert!(!settings.word_wrap);
     assert!(settings.auto_save == AutoSave::OnNavigation);
     assert!(settings.indentation == Indentation::Detect);
 
     settings.auto_save = AutoSave::AfterDelay;
-    settings.word_wrap = false;
+    settings.word_wrap = true;
     settings.indentation = Indentation::Tabs;
     let json = serde_json::to_string(&settings).unwrap();
     assert!(serde_json::from_str::<EditorSettings>(&json).unwrap() == settings);
@@ -421,4 +421,15 @@ fn sync_pulls_and_pushes_but_never_merges() {
     let head = git(&db, &["log", "-1", "--format=%s"]).unwrap();
     assert_eq!(head.trim(), "from b");
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn markdown_preview_styles_keep_unicode_on_character_boundaries() {
+    let (text, spans) = md::inline("**`x`**—[a link](SPEC.md)");
+    let styles = markdown_span_styles(&spans);
+    let ranges: Vec<_> = styles.iter().map(|(range, _)| range.clone()).collect();
+    assert_eq!(ranges, [0..1, 4..10]);
+    assert_eq!(styles[0].1.font_weight, Some(FontWeight::SEMIBOLD));
+    assert!(styles[0].1.background_color.is_some());
+    assert!(ranges.iter().all(|range| text.get(range.clone()).is_some()));
 }

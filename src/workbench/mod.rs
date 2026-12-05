@@ -16,6 +16,7 @@ pub(crate) mod git;
 mod panel;
 mod publish;
 mod tabs;
+pub(crate) use tabs::NavigationTab;
 mod tree;
 mod turn_diff;
 mod view;
@@ -99,7 +100,7 @@ pub struct EditorSettings {
 
 impl Default for EditorSettings {
     fn default() -> Self {
-        Self { auto_save: AutoSave::default(), line_numbers: true, auto_pairs: true, word_wrap: true, indentation: Indentation::default() }
+        Self { auto_save: AutoSave::default(), line_numbers: true, auto_pairs: true, word_wrap: false, indentation: Indentation::default() }
     }
 }
 
@@ -182,6 +183,7 @@ pub(crate) enum MediaKind {
 enum MediaPreview {
     Image { image: std::sync::Arc<gpui::Image>, bytes: usize },
     External { kind: MediaKind },
+    Font { family: String },
 }
 
 #[derive(Default)]

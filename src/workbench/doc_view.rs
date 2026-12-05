@@ -258,13 +258,15 @@ impl Gx {
             return empty_state("No differences to show.", None);
         }
         let lang = lang.to_string();
+        let content_width = diff_content_width(lines, width);
+        let offset = f32::from(self.bench.diff_scroll.0.borrow().base_handle.offset().x);
         let rows = align_diff(lines);
         let count = rows.len();
         let list = gpui::uniform_list(
             "doc-diff",
             count,
             cx.processor(move |_: &mut Gx, range: std::ops::Range<usize>, _, _| {
-                range.filter_map(|i| rows.get(i)).map(|row| diff_row(row, &lang, width)).collect::<Vec<_>>()
+                range.filter_map(|i| rows.get(i)).map(|row| diff_row(row, &lang, width, content_width, offset)).collect::<Vec<_>>()
             }),
         )
         .track_scroll(self.bench.diff_scroll.clone())
@@ -343,9 +345,7 @@ impl Gx {
             .flex()
             .items_start()
             .pt_2()
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .when(!self.editor_settings.word_wrap, |d| d.overflow_scroll())
+            .overflow_scroll()
             .track_scroll(&b.file.code_scroll)
             .cursor(gpui::CursorStyle::IBeam)
             .font_family(crate::platform::MONO_FONT)
@@ -363,6 +363,13 @@ impl Gx {
     }
 
     pub(super) fn render_media_preview(&self, media: &MediaPreview, path: &str, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        if let MediaPreview::Font { family } = media {
+            return div().id("font-preview").flex_1().overflow_y_scroll().px_6().py_5()
+                .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(family.clone()))
+                .child(div().mt_4().font_family(family.clone()).text_size(px(38.)).line_height(relative(1.4)).text_color(rgb(INK))
+                    .child("The quick brown fox jumps over the lazy dog.\nABCDEFGHIJKLMNOPQRSTUVWXYZ\nabcdefghijklmnopqrstuvwxyz\n0123456789"))
+                .into_any_element();
+        }
         let play_in_browser = matches!(media, MediaPreview::External { kind: MediaKind::Audio | MediaKind::Video });
         let open_button = || {
             let path = path.to_string();
@@ -380,6 +387,7 @@ impl Gx {
             }))
         };
         let content = match media {
+            MediaPreview::Font { .. } => unreachable!(),
             MediaPreview::Image { image, bytes } => {
                 let format = path.rsplit('.').next().unwrap_or("image").to_ascii_uppercase();
                 div().flex().flex_col().items_center().gap_3().py_5().px_5()
@@ -431,28 +439,16 @@ impl Gx {
                     let paragraph = InteractiveText::new(
                         ElementId::Name(format!("markdown-{index}").into()),
                         styled,
-                    ).on_click(ranges, move |which, _, app| {
+                    ).on_click(ranges, move |which, window, app| {
                         let Some(target) = targets.get(which).cloned() else { return };
+                        let position = window.mouse_position();
                         let _ = view.update(app, |this, cx| {
-                            if target.starts_with("https://") || target.starts_with("http://") {
-                                this.open_browser(Some(&target));
-                                return;
+                            let base = this.workspace.join(parent_path(&current_path));
+                            if let Some(path) = crate::chat::transcript::file_link_path(&target, &base) {
+                                this.open_link_file(&path, cx);
+                            } else if !target.starts_with('#') && !target.is_empty() {
+                                this.open_link(&target, false, position, cx);
                             }
-                            if target.starts_with('#') || target.is_empty() {
-                                return;
-                            }
-                            let workspace = match this.workspace.canonicalize() {
-                                Ok(path) => path,
-                                Err(_) => return,
-                            };
-                            let linked = workspace.join(parent_path(&current_path)).join(&target);
-                            let linked = match linked.canonicalize() {
-                                Ok(path) if path.starts_with(&workspace) => path,
-                                _ => return,
-                            };
-                            let Ok(relative) = linked.strip_prefix(&workspace) else { return };
-                            this.view_file(&relative.to_string_lossy().replace('\\', "/"), cx);
-                            cx.notify();
                         });
                     });
                     let mut row = div().text_color(rgb(BODY)).child(paragraph);

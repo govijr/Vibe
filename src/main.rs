@@ -22,6 +22,7 @@ mod code_keys;
 mod code_search;
 mod compose;
 mod cookie_import;
+mod pair_phone;
 mod cookies;
 mod desktop;
 mod docks;

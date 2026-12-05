@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) fn markdown_span_styles(spans: &md::Spans) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
-    spans.iter().map(|(range, span)| {
+    let highlights = spans.iter().map(|(range, span)| {
         let style = match span {
             md::Span::Bold => HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() },
             md::Span::Italic => HighlightStyle { font_style: Some(FontStyle::Italic), ..Default::default() },
@@ -20,7 +20,8 @@ pub(super) fn markdown_span_styles(spans: &md::Spans) -> Vec<(std::ops::Range<us
             md::Span::Link => HighlightStyle { color: Some(rgb(ACCENT).into()), ..Default::default() },
         };
         (range.clone(), style)
-    }).collect()
+    }).collect();
+    crate::chat::normalize(highlights)
 }
 
 pub(super) fn byte_size(bytes: usize) -> String {
@@ -73,10 +74,23 @@ pub(super) fn align_diff(lines: &[DiffLine]) -> Vec<DiffRow> {
     rows
 }
 
-pub(super) fn diff_row(row: &DiffRow, lang: &str, width: f32) -> AnyElement {
+/// Reserve enough room for the longest line on either side. Diff rows all
+/// have the same width so the virtual list can measure its horizontal extent
+/// from any row, including a hunk header.
+pub(super) fn diff_content_width(lines: &[DiffLine], viewport_width: f32) -> f32 {
+    let columns = lines.iter().map(|line| {
+        line.text.chars().map(|ch| if ch == '\t' { 4 } else { 1 }).sum::<usize>()
+    }).max().unwrap_or(0);
+    // A conservative upper bound for a character at the diff's 11.5px font
+    // size also leaves room for wide fallback glyphs and the line-number gutter.
+    let side = (viewport_width / 2.).max(58. + columns as f32 * 14.);
+    viewport_width + (side - viewport_width / 2.).max(0.)
+}
+
+pub(super) fn diff_row(row: &DiffRow, lang: &str, width: f32, content_width: f32, offset: f32) -> AnyElement {
     match row {
         DiffRow::Hunk(text) => div()
-            .w(px(width))
+            .w(px(content_width))
             .h(px(26.))
             .flex()
             .items_center()
@@ -90,16 +104,16 @@ pub(super) fn diff_row(row: &DiffRow, lang: &str, width: f32) -> AnyElement {
             .into_any_element(),
         DiffRow::Sides { old, new } => {
             let side_width = (width / 2.).max(1.);
-            div().w(px(side_width * 2.)).flex().font_family(crate::platform::MONO_FONT)
+            div().w(px(content_width)).flex().child(div().relative().left(px(-offset)).w(px(side_width * 2.)).flex().font_family(crate::platform::MONO_FONT)
                 .text_size(px(11.5)).line_height(px(20.))
-                .child(diff_side(old.as_ref(), lang, side_width))
-                .child(diff_side(new.as_ref(), lang, side_width))
+                .child(diff_side(old.as_ref(), lang, side_width, offset))
+                .child(diff_side(new.as_ref(), lang, side_width, offset)))
                 .into_any_element()
         }
     }
 }
 
-pub(super) fn diff_side(cell: Option<&DiffCell>, lang: &str, width: f32) -> AnyElement {
+pub(super) fn diff_side(cell: Option<&DiffCell>, lang: &str, width: f32, offset: f32) -> AnyElement {
     let Some(cell) = cell else {
         return div().w(px(width)).min_w(px(width)).h(px(22.)).flex_none()
             .border_r_1().border_color(rgba(0x00000008)).into_any_element();
@@ -121,7 +135,8 @@ pub(super) fn diff_side(cell: Option<&DiffCell>, lang: &str, width: f32) -> AnyE
         .whitespace_nowrap().border_r_1().border_color(rgba(0x00000008)).when_some(bg, |d, color| d.bg(color))
         .child(div().w(px(42.)).flex_none().pr_2().flex().justify_end().text_color(foreground).child(cell.number.to_string()))
         .child(div().min_w_0().flex_1().overflow_hidden().text_color(foreground)
-            .child(StyledText::new(SharedString::from(shown)).with_highlights(highlights)))
+            .child(div().relative().left(px(offset)).whitespace_nowrap()
+                .child(StyledText::new(SharedString::from(shown)).with_highlights(highlights))))
         .into_any_element()
 }
 

@@ -2,7 +2,40 @@
 
 use super::*;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NavigationTab {
+    Agent,
+    File(String),
+    Tool(crate::docks::Tool),
+}
+
 impl Gx {
+    pub(crate) fn navigation_tab(&self) -> Option<NavigationTab> {
+        match &self.bench.doc {
+            None => Some(NavigationTab::Agent),
+            Some(Doc::File) => self.bench.file.path().map(|p| NavigationTab::File(p.to_string())),
+            Some(Doc::Tool(t)) => Some(NavigationTab::Tool(*t)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn restore_navigation_tab(&mut self, tab: &NavigationTab, cx: &mut Context<Self>) -> bool {
+        if self.bench.file_busy { return false; }
+        match tab {
+            NavigationTab::Agent => self.show_conversation_with_tabs(),
+            NavigationTab::File(path) => {
+                let Some(id) = self.bench.file_by_path(path) else { return false };
+                self.activate_file_tab(id);
+            },
+            NavigationTab::Tool(t) => {
+                if !self.tool_open(*t) || !self.docks.tabbed.contains(t) { return false; }
+                self.activate_tool_tab(*t);
+            }
+        }
+        cx.notify();
+        true
+    }
+
     pub(crate) fn activate_tool_tab(&mut self, t: crate::docks::Tool) {
         if !t.can_tab() || self.bench.file_busy { return; }
         self.save_on_tab_switch();
@@ -280,12 +313,12 @@ impl Gx {
         self.bench.file_request += 1;
         let request = self.bench.file_request;
         if matches!(media_kind_for(&path), Some(MediaKind::Audio | MediaKind::Video)) {
-            self.finish_file_tab(path, id, Ok(Vec::new()), reload, true, hit.as_ref());
+            self.finish_file_tab(path, id, Ok(Vec::new()), reload, true, hit.as_ref(), cx);
             return;
         }
         if dir.host.is_none() {
             let result = dir.read_file_preview(&path);
-            self.finish_file_tab(path, id, result, reload, true, hit.as_ref());
+            self.finish_file_tab(path, id, result, reload, true, hit.as_ref(), cx);
             return;
         }
 
@@ -303,20 +336,20 @@ impl Gx {
                 if activate {
                     this.bench.notice = None;
                 }
-                this.finish_file_tab(path, id, result, reload, activate, hit.as_ref());
+                this.finish_file_tab(path, id, result, reload, activate, hit.as_ref(), cx);
                 cx.notify();
             });
         }).detach();
     }
 
     pub(super) fn finish_file_tab(&mut self, path: String, id: u64, result: Result<Vec<u8>, String>, reload: bool,
-        activate: bool, hit: Option<&crate::code_search::Hit>) {
+        activate: bool, hit: Option<&crate::code_search::Hit>, cx: &mut Context<Self>) {
         let existing = self.bench.file_by_path(&path);
         let id = if reload {
             if existing != Some(id) || self.bench.file_by_id_mut(id).is_none_or(|file| file.dirty()) {
                 return;
             }
-            let file = self.new_file_buffer(path, id, result);
+            let file = self.new_file_buffer(path, id, result, cx);
             if let Some(current) = self.bench.file_by_id_mut(id) {
                 *current = file;
             }
@@ -324,7 +357,7 @@ impl Gx {
         } else if let Some(id) = existing {
             id
         } else {
-            let file = self.new_file_buffer(path.clone(), id, result);
+            let file = self.new_file_buffer(path.clone(), id, result, cx);
             self.bench.file_tabs.insert(id, file);
             let mut folder = parent_path(&path);
             while !folder.is_empty() {
@@ -345,7 +378,7 @@ impl Gx {
         }
     }
 
-    pub(super) fn new_file_buffer(&self, path: String, id: u64, result: Result<Vec<u8>, String>) -> FileBuffer {
+    pub(super) fn new_file_buffer(&self, path: String, id: u64, result: Result<Vec<u8>, String>, cx: &mut Context<Self>) -> FileBuffer {
         let mut file = FileBuffer { id, ..Default::default() };
         let note = match result {
             Err(e) => Some(format!("Couldn't open: {e}")),
@@ -370,7 +403,19 @@ impl Gx {
                         MediaKind::Image(_) => unreachable!(),
                     })
                 }
-                None if b.len() > EDIT_MAX_BYTES => Some("This file is too large to edit here.".into()),
+                None if b.len() > EDIT_MAX_BYTES => Some("This file is too large to preview here.".into()),
+                None if path.to_ascii_lowercase().ends_with(".ttf") || path.to_ascii_lowercase().ends_with(".otf") => {
+                    let family = ttf_parser::Face::parse(&b, 0).ok().and_then(|face| face.names().into_iter()
+                        .find(|name| name.name_id == ttf_parser::name_id::FAMILY && name.is_unicode())
+                        .and_then(|name| name.to_string()));
+                    match family {
+                        Some(family) if cx.text_system().add_fonts(vec![std::borrow::Cow::Owned(b)]).is_ok() => {
+                            file.media_preview = Some(MediaPreview::Font { family });
+                            Some("Font preview".into())
+                        }
+                        _ => Some("Couldn't preview this font.".into()),
+                    }
+                }
                 None if b.iter().take(8000).any(|&x| x == 0) => Some("Binary file".into()),
                 None => match String::from_utf8(b) {
                     Ok(text) => {
