@@ -27,6 +27,18 @@ fn previews() -> &'static Mutex<HashMap<String, Preview>> {
     PREVIEWS.get_or_init(Default::default)
 }
 
+/// The shared previews, for noticing when one starts or stops.
+pub(super) fn signature() -> Vec<(String, String)> {
+    let mut all: Vec<_> = previews()
+        .lock()
+        .unwrap()
+        .values()
+        .map(|preview| (preview.project.clone(), preview.url.clone()))
+        .collect();
+    all.sort();
+    all
+}
+
 pub(super) fn list(project: &str) -> Value {
     json!(
         previews()

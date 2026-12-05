@@ -77,9 +77,7 @@ pub(super) fn run(command: &str, mut args: impl Iterator<Item = String>) -> Resu
             "description": "Call Vibe Host. List projects first, then pass a project ID to project operations.",
             "inputSchema": {
                 "type": "object", "properties": {
-                    "method": {"type": "string", "enum": ["projects.list", "agents.list", "files.list",
-                        "chats.list", "chat.get", "chat.start", "chat.send", "chat.stop", "chat.approve", "chat.reopen", "desktop.status",
-                        "jobs.list", "job.get", "job.start", "job.stop", "previews.list"]},
+                    "method": {"type": "string", "enum": super::METHODS},
                     "params": {"type": "object"}
                 }, "required": ["method"], "additionalProperties": false
             }

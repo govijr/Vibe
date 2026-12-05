@@ -30,11 +30,52 @@ impl Drop for Tailnet {
     }
 }
 
+fn start_tailnet(helper: &std::path::Path, port: u16, dir: &std::path::Path) -> std::io::Result<Tailnet> {
+    let url = super::pairing::tailnet_url_file(dir);
+    let _ = std::fs::remove_file(&url);
+    let child = Command::new(helper)
+        .arg("-url-file")
+        .arg(url)
+        .arg("-port")
+        .arg(port.to_string())
+        .arg("-state")
+        .arg(dir.join("tailnet"))
+        .arg("-parent")
+        .arg(std::process::id().to_string())
+        .spawn()?;
+    Ok(Tailnet(child))
+}
+
+/// Keep the Tailscale helper running: start it once one is built, and
+/// again if it exits, so building or rebuilding it needs no restart.
+fn wait_for_helper(port: u16, dir: PathBuf) {
+    std::thread::spawn(move || loop {
+        let Some(helper) = super::pairing::helper(&dir) else {
+            std::thread::sleep(Duration::from_secs(3));
+            continue;
+        };
+        // A helper still being written by the linker can fail to start.
+        std::thread::sleep(Duration::from_secs(2));
+        match start_tailnet(&helper, port, &dir) {
+            Ok(mut tailnet) => {
+                super::TAILSCALE.store(true, std::sync::atomic::Ordering::Release);
+                let _ = tailnet.0.wait();
+                super::TAILSCALE.store(false, std::sync::atomic::Ordering::Release);
+                eprintln!("vibe host: embedded Tailscale exited; starting it again shortly");
+            }
+            Err(error) => eprintln!("vibe host: could not start embedded Tailscale: {error}"),
+        }
+        // Don't spin on a helper that fails at once (HTTPS certificates off, say).
+        std::thread::sleep(Duration::from_secs(10));
+    });
+}
+
 pub(super) fn serve(
     port: u16,
     dir: PathBuf,
     state: Arc<Mutex<State>>,
     tailnet: Option<PathBuf>,
+    watch_helper: bool,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -44,38 +85,41 @@ pub(super) fn serve(
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
             .await
             .map_err(|e| e.to_string())?;
-        let _tailnet = tailnet
-            .map(|helper| {
-                let child = Command::new(helper)
-                    .arg("-port")
-                    .arg(port.to_string())
-                    .arg("-state")
-                    .arg(dir.join("tailnet"))
-                    .arg("-parent")
-                    .arg(std::process::id().to_string())
-                    .spawn()?;
-                Ok::<_, std::io::Error>(Tailnet(child))
-            })
-            .transpose()
-            .map_err(|e| format!("Could not start embedded Tailscale: {e}"))?;
+        let _tailnet = match tailnet {
+            Some(helper) => {
+                let tailnet = start_tailnet(&helper, port, &dir)
+                    .map_err(|e| format!("Could not start embedded Tailscale: {e}"))?;
+                super::TAILSCALE.store(true, std::sync::atomic::Ordering::Release);
+                Some(tailnet)
+            }
+            None => {
+                if watch_helper {
+                    wait_for_helper(port, dir.clone());
+                }
+                None
+            }
+        };
         let connections = Arc::new(Semaphore::new(32));
         let dir = Arc::new(dir);
         super::LISTENING.store(true, std::sync::atomic::Ordering::Release);
         eprintln!("Vibe Host is listening on 127.0.0.1:{port}");
         loop {
             let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
-            let Ok(permit) = connections.clone().try_acquire_owned() else {
-                continue;
-            };
+            let connections = connections.clone();
             let state = state.clone();
             let dir = dir.clone();
             tokio::spawn(async move {
-                let _permit = permit;
+                // Wait briefly for a free slot rather than dropping the connection.
+                let Ok(Ok(_permit)) =
+                    tokio::time::timeout(Duration::from_secs(10), connections.acquire_owned()).await
+                else {
+                    return;
+                };
                 let service =
                     service_fn(move |request| handle(request, dir.clone(), state.clone()));
                 let _ = http1::Builder::new()
                     .timer(TokioTimer::new())
-                    .keep_alive(false)
+                    .keep_alive(true)
                     .header_read_timeout(Duration::from_secs(5))
                     .serve_connection(TokioIo::new(stream), service)
                     .await;
@@ -95,6 +139,17 @@ async fn handle(
             "Pair this device with Vibe Host.",
         ));
     };
+    if request.method() == Method::GET && request.uri().path() == "/v1/changes" {
+        let args: std::collections::HashMap<_, _> =
+            url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+                .into_owned()
+                .collect();
+        let number = |key: &str| args.get(key).and_then(|v| v.parse::<u64>().ok());
+        let epoch = args.get("epoch").cloned().unwrap_or_default();
+        let wait = Duration::from_secs(number("wait").unwrap_or(20).min(25));
+        let reply = super::changes::wait(&epoch, number("since").unwrap_or(0), wait).await;
+        return Ok(response(StatusCode::OK, "application/json", reply.to_string()));
+    }
     if request.method() == Method::GET && request.uri().path() == "/v1/file" {
         let args: std::collections::HashMap<_, _> =
             url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
@@ -160,13 +215,15 @@ fn authenticate(request: &Request<Incoming>, dir: &Path) -> Option<String> {
     {
         return None;
     }
+    // Labels are stored in lowercase; see `gx host pair`.
+    let device = device.to_ascii_lowercase();
     let expected = fs::read(dir.join(format!("device-{device}"))).ok()?;
     // Compare the fixed length digests without exiting at the first difference.
     let mismatch = Sha256::digest(expected)
         .iter()
         .zip(Sha256::digest(token))
         .fold(0, |acc, (a, b)| acc | (a ^ b));
-    (mismatch == 0).then(|| device.to_owned())
+    (mismatch == 0).then_some(device)
 }
 
 fn error(status: StatusCode, message: &str) -> Response<Full<Bytes>> {

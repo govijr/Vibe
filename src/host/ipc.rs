@@ -166,17 +166,22 @@ fn retire_stale_host(path: &Path) {
         eprintln!("vibe: the running Vibe Host is from another build. Restart it to pick up this version.");
         return;
     }
-    let Ok(stream) = UnixStream::connect(path) else {
-        return;
-    };
-    if let Err(error) = control(stream, json!({"method": "host.shutdown"}), Duration::from_secs(3)) {
+    if let Err(error) = stop_host(path) {
         eprintln!("vibe: could not stop the old Vibe Host: {error}");
-        return;
     }
+}
+
+/// Ask the host to exit and wait for its socket to go quiet.
+fn stop_host(path: &Path) -> super::Result<()> {
+    let Ok(stream) = UnixStream::connect(path) else {
+        return Ok(());
+    };
+    control(stream, json!({"method": "host.shutdown"}), Duration::from_secs(3))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while UnixStream::connect(path).is_ok() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
+    Ok(())
 }
 
 fn socket(dir: &Path) -> PathBuf {
@@ -217,6 +222,10 @@ pub(crate) fn connect_host() -> io::Result<UnixStream> {
     let _start = START.get_or_init(Default::default).lock().unwrap();
     if let Ok(stream) = UnixStream::connect(&path) {
         return Ok(stream);
+    }
+    // A host never starts another host: that chain would exhaust processes.
+    if super::in_host() {
+        return Err(io::Error::other("Vibe Host can't start another host."));
     }
     let exe = super::launch_exe()?;
     let log = OpenOptions::new()
@@ -371,6 +380,24 @@ fn serve(mut stream: UnixStream, state: Arc<Mutex<super::State>>) -> io::Result<
     result
 }
 
+/// Desktop clients with a live agent connection, for `desktop.status`.
+pub(super) static DESKTOPS: AtomicUsize = AtomicUsize::new(0);
+
+struct Attached;
+
+impl Attached {
+    fn new() -> Self {
+        DESKTOPS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        DESKTOPS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn relay(
     stream: &mut UnixStream,
     acp: &mut Acp,
@@ -383,15 +410,25 @@ fn relay(
     let mut host_id: u64 = 1 << 52;
     let mut detached = None;
     let mut requests = std::collections::HashMap::<String, (Value, bool)>::new();
+    let mut desktop = Some(Attached::new());
     loop {
         while let Ok(command) = control.try_recv() {
             use super::journal::Command;
             match command {
-                Command::Prompt(text) if !journal.running() => {
+                Command::Prompt(text, extra) if !journal.running() => {
                     host_id += 1;
-                    let session = journal.session();
+                    let session = journal.session().map(str::to_owned);
                     let request = json!({"jsonrpc":"2.0","id":host_id,"method":"session/prompt",
                         "params":{"sessionId":session,"prompt":[{"type":"text","text":text}]}});
+                    // The journal records what was typed; the agent also gets the attachments.
+                    journal.request(&request);
+                    let mut request = request;
+                    if !extra.is_empty() {
+                        request["params"]["prompt"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"type":"text","text":extra.trim_start()}));
+                    }
                     let notice = json!({"jsonrpc":"2.0","method":"vibe/host_prompt",
                         "params":{"sessionId":session,"requestId":host_id,"text":text}});
                     if detached.is_none()
@@ -399,10 +436,9 @@ fn relay(
                     {
                         detached = Some(Instant::now());
                     }
-                    journal.request(&request);
                     acp.send(request);
                 }
-                Command::Prompt(_) => {}
+                Command::Prompt(..) => journal.rejected_prompt(),
                 Command::Stop => {
                     acp.notify("session/cancel", json!({"sessionId":journal.session()}))
                 }
@@ -494,13 +530,15 @@ fn relay(
             }
         }
         if detached.is_some() {
-            for (_, (id, permission)) in requests.drain() {
-                if permission {
-                    acp.respond(id, json!({"outcome": {"outcome": "cancelled"}}));
-                } else {
-                    acp.respond_error(id, -32000, "The desktop client detached.");
+            desktop.take();
+            // A phone can still answer permissions through the host's
+            // journal. Anything else needs the desktop's native tools.
+            requests.retain(|_, (id, permission)| {
+                if !*permission {
+                    acp.respond_error(id.clone(), -32000, "The desktop client detached.");
                 }
-            }
+                *permission
+            });
         }
         if detached.is_some_and(|since| {
             !journal.running() || since.elapsed() >= Duration::from_secs(30 * 60)

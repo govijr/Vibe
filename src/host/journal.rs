@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256};
 use super::{State, agent::Chat, project::Project};
 
 pub(super) enum Command {
-    Prompt(String),
+    /// What was typed, and attached context sent along with it.
+    Prompt(String, String),
     Stop,
     Approve(Value, String),
 }
@@ -98,13 +99,13 @@ impl Journal {
                     .filter_map(|block| block["text"].as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
+                // The turn runs even when the transcript is full, so the
+                // status changes either way.
                 self.recording = self
                     .update(|chat| {
-                        if chat.turns.len() >= 500 {
-                            return false;
-                        }
+                        let room = chat.turns.len() < 500;
                         chat.desktop_prompt(text.chars().take(32_768).collect());
-                        true
+                        room
                     })
                     .unwrap_or(false);
             }
@@ -120,6 +121,10 @@ impl Journal {
                 && self.session.as_deref() == params["sessionId"].as_str()
             {
                 self.update(|chat| chat.desktop_update(&params["update"]));
+            } else if method == "session/update"
+                && self.session.as_deref() == params["sessionId"].as_str()
+            {
+                self.update(|chat| chat.desktop_notice(&params["update"]));
             } else if method == "session/request_permission"
                 && self.session.as_deref() == params["sessionId"].as_str()
             {
@@ -193,6 +198,7 @@ impl Journal {
             old_driver = chat.take_idle_driver();
             chat.owner = Some(self.owner);
             chat.status = "ready".into();
+            chat.touch();
             chat.id.clone()
         } else {
             let id = super::identifier();
@@ -230,6 +236,13 @@ impl Journal {
 
     pub fn session(&self) -> Option<&str> {
         self.session.as_deref()
+    }
+
+    /// A phone prompt arrived while another turn was already running.
+    pub fn rejected_prompt(&self) {
+        self.update(|chat| {
+            chat.set_error("Vibe was already running a turn, so your message was not sent.");
+        });
     }
 
     pub fn resolved(&self, id: &Value) {

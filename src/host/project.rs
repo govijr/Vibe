@@ -17,6 +17,8 @@ use super::{Result, identifier};
 pub(super) struct Project {
     pub id: String,
     pub root: PathBuf,
+    /// How the desktop lists it: kind, branch, parent folder, open.
+    pub meta: Value,
 }
 
 impl Project {
@@ -28,12 +30,16 @@ impl Project {
             return Err("Choose a project directory.".into());
         }
         let id = format!("{:x}", Sha256::digest(root.as_os_str().as_bytes()));
-        Ok(Self { root, id })
+        Ok(Self { root, id, meta: json!({"kind": "folder"}) })
     }
 
     pub fn summary(&self) -> Value {
         let name = self.root.file_name().unwrap_or_default().to_string_lossy();
-        json!({"id": self.id, "name": name, "path": name})
+        let mut summary = json!({"id": self.id, "name": name, "path": name});
+        if let (Some(out), Some(meta)) = (summary.as_object_mut(), self.meta.as_object()) {
+            out.extend(meta.clone());
+        }
+        summary
     }
 
     fn open_at(&self, path: &str, directory: bool) -> Result<std::os::fd::OwnedFd> {
@@ -158,6 +164,14 @@ impl Job {
             view["output"] = json!(String::from_utf8_lossy(&self.output.lock().unwrap()));
         }
         view
+    }
+
+    /// Changes whenever the job's output grows or it ends.
+    pub fn signature(&mut self) -> (bool, usize, Vec<u8>) {
+        let running = self.view(false)["running"] == true;
+        let output = self.output.lock().unwrap();
+        let tail = output[output.len().saturating_sub(32)..].to_vec();
+        (running, output.len(), tail)
     }
 
     pub fn stop(&mut self) {

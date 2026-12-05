@@ -22,7 +22,8 @@ impl Chat {
             &state,
             &json!({
                 "id": self.id, "project": self.project, "agent": self.agent, "status": self.status,
-                "session": self.session, "error": self.error(), "turn_count": self.turns.len()
+                "session": self.session, "error": self.error(), "turn_count": self.turns.len(),
+                "updated": self.updated, "commands": self.view_from(u64::MAX)["commands"]
             }),
         )
     }
@@ -37,6 +38,7 @@ impl Chat {
                 return None;
             }
             chat.restored();
+            chat.updated = chat.updated.max(modified(entry));
             return Some(chat);
         }
         if !entry.is_dir() {
@@ -54,6 +56,15 @@ impl Chat {
             chat.turns.push(serde_json::from_slice(&bytes).ok()?);
         }
         chat.restored();
+        chat.updated = chat.updated.max(modified(&entry.join("state.json")));
         Some(chat)
     }
+}
+
+fn modified(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |time| time.as_secs())
 }
