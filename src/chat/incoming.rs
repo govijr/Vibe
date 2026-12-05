@@ -14,11 +14,21 @@ impl Gx {
         while gtk::events_pending() {
             gtk::main_iteration_do(false);
         }
+        if self.remote_theme_checked.elapsed() >= Duration::from_secs(1) {
+            self.remote_theme_checked = Instant::now();
+            let revision = load_state("theme_remote_revision");
+            if revision != self.remote_theme_revision {
+                self.remote_theme_revision = revision;
+                self.appearance = Appearance::from_id(&load_state("theme").unwrap_or_default());
+                self.custom_theme = load_state("theme_custom").and_then(|s| theme::Palette::decode(&s)).unwrap_or(theme::DEFAULT_CUSTOM);
+                cx.notify();
+            }
+        }
         self.tick_code_search(cx);
         self.tick_workbench(cx);
         self.tick_terminal(cx);
         self.tick_run(cx);
-        let mut changed = self.tick_auth() | self.tick_reconnect();
+        let mut changed = self.tick_auth() | self.tick_reconnect() | self.tick_agent_connection();
         let login_due = self.tick_remote_login(cx);
         let (checkpoints_changed, checkpoint_due) = self.tick_checkpoints(cx);
         changed |= checkpoints_changed;
@@ -130,7 +140,7 @@ impl Gx {
         }
         // Safety net for the few things still polled (extension panels, a
         // dialog's answer): a second in front, rarely in the background.
-        next = next.min(if visible { Duration::from_secs(1) } else { Duration::from_secs(30) });
+        next = next.min(Duration::from_secs(1));
         // The caret blinks only where someone is typing: in front, and for a
         // while after the last key, then it rests on (as editors on battery do).
         let since = self.caret_since.elapsed().as_millis();

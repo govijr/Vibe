@@ -24,6 +24,7 @@ impl Gx {
             }
         }
         self.reset_browser_session();
+        self.agent_connection = None;
         self.conv.acp = None;
         self.conv.pending.clear();
         self.sessions_loading = false;
@@ -50,15 +51,36 @@ impl Gx {
         self.files = None;
         self.completion = None;
         let agent = self.conv.agent.clone();
-        let connection = if let Some(host) = &self.remote_host {
-            Acp::connect_remote(host, &agent, &self.workspace)
-        } else {
-            let Some((bin, args)) = agent.find() else {
-                self.conv.status = Status::Failed(format!("{} isn't installed. {}", agent.label(), agent.install_hint()));
-                return;
+        let host = self.remote_host.clone();
+        let workspace = self.workspace.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new().name("vibe-agent-connect".into()).spawn(move || {
+            let result = if let Some(host) = host {
+                Acp::connect_remote(&host, &agent, &workspace).map_err(|e| format!("Couldn't start {}: {e}", agent.label()))
+            } else if let Some((bin, args)) = agent.find() {
+                Acp::connect(agent.id(), &bin, &args, &agent.env(), &workspace)
+                    .map_err(|e| format!("Couldn't start {}: {e}", agent.label()))
+            } else {
+                Err(format!("{} isn't installed. {}", agent.label(), agent.install_hint()))
             };
-            Acp::connect(agent.id(), &bin, &args, &agent.env(), &self.workspace).map_err(|error| error.to_string())
+            let _ = send.send(result);
+            crate::wake::poke();
+        });
+        match started {
+            Ok(_) => self.agent_connection = Some(receive),
+            Err(error) => self.conv.status = Status::Failed(format!("Couldn't start {}: {error}", self.conv.agent.label())),
+        }
+    }
+
+    pub(super) fn tick_agent_connection(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(receive) = &self.agent_connection else { return false };
+        let connection = match receive.try_recv() {
+            Ok(connection) => connection,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("The agent connection stopped during startup.".into()),
         };
+        self.agent_connection = None;
         match connection {
             Ok(acp) => {
                 self.conv.acp = Some(acp);
@@ -77,8 +99,9 @@ impl Gx {
                     Pending::Init,
                 );
             }
-            Err(e) => self.conv.status = Status::Failed(format!("Couldn't start {}: {e}", agent.label())),
+            Err(error) => self.conv.status = Status::Failed(error),
         }
+        true
     }
 
     pub(crate) fn set_agent(&mut self, agent: Agent) {

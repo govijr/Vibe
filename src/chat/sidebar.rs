@@ -2,7 +2,7 @@
 //! filters for the agent and the folder.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
     rc::Rc,
@@ -39,12 +39,22 @@ struct Model {
 pub(crate) struct HistoryList {
     model: RefCell<Option<Rc<Model>>>,
     scroll: ListState,
+    /// The history came over from another pane: it's already on screen, so
+    /// it doesn't slide in again.
+    moved: bool,
+    /// Where it was scrolled to there, until this pane draws it.
+    carried: Cell<Option<ListOffset>>,
 }
 
 impl Default for HistoryList {
     fn default() -> Self {
         // Lines just out of sight are ready before they scroll in.
-        Self { model: Default::default(), scroll: ListState::new(0, ListAlignment::Top, gpui::px(300.)) }
+        Self {
+            model: Default::default(),
+            scroll: ListState::new(0, ListAlignment::Top, gpui::px(300.)),
+            moved: false,
+            carried: Default::default(),
+        }
     }
 }
 
@@ -128,6 +138,24 @@ fn one_line() -> gpui::Div {
 }
 
 impl Gx {
+    /// Where the history is scrolled to, to take to another pane.
+    pub(crate) fn history_scroll(&self) -> ListOffset {
+        self.history_list.carried.get().unwrap_or_else(|| self.history_list.scroll.logical_scroll_top())
+    }
+
+    /// Show the history that was open in another pane, as it was there.
+    pub(crate) fn take_over_history(&mut self, scroll: ListOffset) {
+        self.sidebar = true;
+        self.history_menu = false;
+        self.history_list.moved = true;
+        self.history_list.carried.set(Some(scroll));
+    }
+
+    /// The history was just opened here, so it slides in.
+    pub(crate) fn slide_history_in(&mut self) {
+        self.history_list.moved = false;
+    }
+
     fn agent_name(&self, id: &str, names: &HashMap<String, String>) -> String {
         names.get(id).cloned().unwrap_or_else(|| id.to_string())
     }
@@ -388,6 +416,9 @@ impl Gx {
             cx.defer(move |cx| history::ask_other_agents(agent, cwd, cx));
         }
         let model = self.history_model(cx);
+        if let Some(top) = self.history_list.carried.take() {
+            self.history_list.scroll.scroll_to(top);
+        }
         let view = &cx.global::<History>().view;
         let only_agent = view.agent.clone();
         let only_folder = if self.remote_host.is_some() { None } else { view.folder.clone() };
@@ -525,10 +556,16 @@ impl Gx {
             .child(header)
             .child(bar)
             .child(list)
-            .when(self.history_menu, |d| d.child(self.render_history_filters(&model.agents, &model.projects, cx)))
-            .with_animation("sidebar-in", Animation::new(Duration::from_millis(SWING_MS)), |el, t| {
-                el.opacity((t * 2.2).min(1.)).ml(px(-28. * (1. - theme::swing(t))))
-            });
+            .when(self.history_menu, |d| d.child(self.render_history_filters(&model.agents, &model.projects, cx)));
+        let panel = if self.history_list.moved {
+            panel.into_any_element()
+        } else {
+            panel
+                .with_animation("sidebar-in", Animation::new(Duration::from_millis(SWING_MS)), |el, t| {
+                    el.opacity((t * 2.2).min(1.)).ml(px(-28. * (1. - theme::swing(t))))
+                })
+                .into_any_element()
+        };
         gpui::deferred(panel).with_priority(2).into_any_element()
     }
 }

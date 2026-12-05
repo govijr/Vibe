@@ -2,6 +2,42 @@
 
 use super::*;
 
+/// Resolve a Markdown file target against the conversation's workspace.
+pub(crate) fn file_link_path(target: &str, base: &std::path::Path) -> Option<std::path::PathBuf> {
+    let target = target.strip_prefix("sandbox:").unwrap_or(target);
+    if target.is_empty() || target.starts_with('#') || target.starts_with("//") || target.starts_with("\\\\") {
+        return None;
+    }
+    let base_url = url::Url::from_directory_path(base).ok()?;
+    let url = base_url.join(target).ok()?;
+    if url.scheme() != "file" || url.host_str().is_some_and(|h| !h.is_empty() && h != "localhost") {
+        return None;
+    }
+    url.to_file_path().ok()
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::file_link_path;
+    use std::path::Path;
+
+    #[test]
+    fn resolves_local_targets_and_keeps_web_links_separate() {
+        let base = Path::new("/work/project");
+        for (target, expected) in [
+            ("assets/my%20font.ttf", "/work/project/assets/my font.ttf"),
+            ("../image.png#preview", "/work/image.png"),
+            ("sandbox:/tmp/result.mp4", "/tmp/result.mp4"),
+            ("file:///tmp/my%20file.txt", "/tmp/my file.txt"),
+        ] {
+            assert_eq!(file_link_path(target, base).as_deref(), Some(Path::new(expected)));
+        }
+        for target in ["https://example.com/a", "mailto:a@example.com", "#section", "//server/share"] {
+            assert!(file_link_path(target, base).is_none(), "{target}");
+        }
+    }
+}
+
 impl Gx {
     // ---------- rendering: turn ----------
 
@@ -229,6 +265,10 @@ impl Gx {
     /// A link opens a small menu: in gx's browser, in the default browser,
     /// or copied. ⌘-click keeps the old shortcut to the default browser.
     pub(crate) fn open_link(&mut self, url: &str, external: bool, position: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        if let Some(path) = file_link_path(url, &self.workspace) {
+            self.open_link_file(&path, cx);
+            return;
+        }
         if external {
             cx.open_url(url);
             cx.notify();
@@ -267,7 +307,7 @@ impl Gx {
             })));
         }
         panel = panel
-            .child(menu_row("link-open-browser".into(), false).child(if web { "Open in Browser" } else { "Open" }).on_click(cx.listener(|this, _, _, cx| {
+            .child(menu_row("link-open-browser".into(), false).child("Open").on_click(cx.listener(|this, _, _, cx| {
                 if let Some(menu) = this.link_menu.take() {
                     cx.open_url(&menu.url);
                 }
@@ -288,6 +328,22 @@ impl Gx {
         if !self.on_host(cx, |host, _| host.open_browser(Some(url))) {
             self.open_browser(Some(url));
         }
+    }
+
+    pub(crate) fn open_link_file(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let path = path.to_path_buf();
+        let open = |host: &mut Gx, cx: &mut Context<Gx>| {
+            let workspace = if host.remote_host.is_none() { host.workspace.canonicalize().unwrap_or_else(|_| host.workspace.clone()) } else { host.workspace.clone() };
+            let path = if host.remote_host.is_none() { path.canonicalize().unwrap_or_else(|_| path.clone()) } else { path.clone() };
+            let name = match path.strip_prefix(&workspace) {
+                Ok(rel) => rel.to_string_lossy().into_owned(),
+                Err(_) if host.remote_host.is_none() => path.to_string_lossy().into_owned(),
+                Err(_) => { host.flash = Some(("File is outside the remote workspace".into(), Instant::now())); return; }
+            };
+            if !host.view_file(&name, cx) { host.flash = Some(("A file is already opening".into(), Instant::now())); }
+            cx.notify();
+        };
+        if !self.on_host(cx, open) { open(self, cx); }
     }
 
     /// `shown` with `highlights`, plus whatever is selected or quoted of its

@@ -5,6 +5,15 @@ use super::*;
 impl Render for Gx {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let system_dark = matches!(window.appearance(), gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark);
+        // Publish the desktop's resolved system appearance for paired phones.
+        // Avoid writing on every render, and leave the last value for offline use.
+        thread_local! { static LAST_SYSTEM_DARK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
+        LAST_SYSTEM_DARK.with(|last| {
+            if last.get() != Some(system_dark) {
+                crate::app_state::save_state("theme_system_dark", if system_dark { "dark" } else { "light" });
+                last.set(Some(system_dark));
+            }
+        });
         theme::set_palette(None);
         match self.appearance {
             Appearance::Light => theme::set_dark(false),

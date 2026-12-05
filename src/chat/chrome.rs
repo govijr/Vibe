@@ -345,6 +345,12 @@ impl Gx {
             // act on the chat pane with the keyboard.
             .child(div().flex_1().min_w(gpui::px(if lights { LIGHTS_W } else { 8. }) + if tools { px(5. * 24. + 4. * 2. + 12.) } else { px(0.) }))
             .when(tools, |d| d.child(self.render_chat_tools(self.focused_chat_sidebar(cx), lights, hide_icons, cx)))
+            .child(self.topbar_icon("navigation-back", "icons/back.svg", false, false)
+                .when(!self.navigation_back, |d| d.opacity(0.3))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::Navigate { back: true }))))
+            .child(self.topbar_icon("navigation-forward", "icons/chevron.svg", false, false)
+                .when(!self.navigation_forward, |d| d.opacity(0.3))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::Navigate { back: false }))))
             // The workspace picker.
             .child(switcher)
             .child(

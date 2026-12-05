@@ -111,7 +111,7 @@ impl Gx {
                 return;
             }
             // Its filter has nothing to submit, and the prompt behind it mustn't be sent.
-            if this.cookie_import_shown() {
+            if this.cookie_import_shown() || this.pair_phone_shown() {
                 return;
             }
             if this.settings && this.picker.editing_hex {

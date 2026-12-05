@@ -18,7 +18,7 @@ mod prompt;
 mod setup;
 mod side_task;
 mod sidebar;
-mod transcript;
+pub(crate) mod transcript;
 mod turn_checkpoints;
 mod view;
 pub(crate) mod widgets;
@@ -36,7 +36,7 @@ use std::{
 use gpui::{
     div, linear_color_stop, linear_gradient, point, prelude::*, relative, size, svg, Animation,
     AnimationExt as _, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
-    EntityInputHandler, ExternalPaths, FocusHandle, FontStyle, FontWeight, FutureExt as _, ListAlignment, ListState,
+    EntityInputHandler, ExternalPaths, FocusHandle, FontStyle, FontWeight, FutureExt as _, ListAlignment, ListOffset, ListState,
     HighlightStyle, InteractiveText, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, ScrollHandle, SharedString, StrikethroughStyle, StyledText, Task, UTF16Selection, Window,
 };
@@ -96,12 +96,15 @@ pub(crate) struct Gx {
     pub(crate) pane: Bounds<Pixels>,
     /// Whether this pane has the keyboard, and whether there are others.
     pub(crate) pane_focused: bool,
+    pub(crate) navigation_back: bool,
+    pub(crate) navigation_forward: bool,
     pub(crate) pane_multi: bool,
     pub(crate) pane_zoomed: bool,
     /// The window's size in window pixels, as of the last draw.
     pub(crate) window_size: (f32, f32),
     /// A conversation from the last launch to reopen once the agent starts.
     pub(crate) restore_session: Option<String>,
+    agent_connection: Option<std::sync::mpsc::Receiver<Result<Acp, String>>>,
     /// The model and effort the conversation being opened was using, until
     /// the agent is back on them.
     pub(crate) wanted: Option<session::Choice>,
@@ -134,6 +137,8 @@ pub(crate) struct Gx {
     pub(crate) attachments: Vec<Attachment>,
 
     pub(crate) appearance: Appearance,
+    pub(crate) remote_theme_revision: Option<String>,
+    pub(crate) remote_theme_checked: Instant,
     /// The colours of the Custom theme, and its editor in Settings.
     pub(crate) custom_theme: theme::Palette,
     pub(crate) picker: themes::Picker,
@@ -169,6 +174,7 @@ pub(crate) struct Gx {
     pub(crate) exts: extensions::Panel,
     pub(crate) ext_panels: ext_panel::Panels,
     pub(crate) cookie_import: cookie_import::Dialog,
+    pub(crate) pair_phone: crate::pair_phone::Dialog,
     pub(crate) agent_reg: registry::Panel,
     pub(crate) editor_settings: workbench::EditorSettings,
     pub(crate) code_search: panels::CodeSearch,
