@@ -51,6 +51,7 @@ impl Gx {
         self.access_menu = false;
         self.confirm_delete = None;
         self.history_menu = false;
+        self.slide_history_in();
         if self.sidebar && matches!(self.conv.status, Status::Ready) && !self.busy() {
             self.refresh_sessions();
         }
@@ -66,6 +67,7 @@ impl Gx {
         self.settings = true;
         self.exts.open = false;
         self.cookie_import.open = false;
+        self.pair_phone.open = false;
         self.ext_panels.focused = false;
         self.ext_panels.refresh_installed();
         self.agent_reg.open = false;

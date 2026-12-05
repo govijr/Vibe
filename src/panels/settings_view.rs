@@ -7,6 +7,9 @@ impl Gx {
         if self.cookie_import.open {
             return self.render_cookie_import(cx);
         }
+        if self.pair_phone.open {
+            return self.render_pair_phone(cx);
+        }
         if self.exts.open {
             return self.render_extensions(cx);
         }
@@ -141,6 +144,20 @@ impl Gx {
                             })),
                     ),
                 )
+                .when(cfg!(unix), |section| section.child(
+                    settings_row("Phone").child(
+                        div()
+                            .id("settings-pair-phone")
+                            .text_color(rgb(ACCENT))
+                            .hover(|s| s.text_color(rgb(INK)))
+                            .cursor_pointer()
+                            .child("Pair a phone…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_pair_phone(cx);
+                                cx.notify();
+                            })),
+                    ),
+                ))
                 .child(settings_row("Context used").child(div().text_color(rgb(BODY)).child(context))))
             .child(self.render_editor_settings(cx))
             .child(self.render_mcp_settings(cx));
