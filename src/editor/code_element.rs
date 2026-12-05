@@ -69,11 +69,9 @@ impl<V: EditorHost> gpui::Element for CodeElement<V> {
             top += size.height;
         }
         let height = top.max(line_height);
-        let content_width = if self.word_wrap {
-            self.viewport_width
-        } else {
-            self.viewport_width.max(self.gutter + width + px(48.))
-        };
+        // Even wrapped text can contain a glyph or unbreakable run wider than
+        // the viewport. Keep that overflow reachable instead of clipping it.
+        let content_width = self.viewport_width.max(self.gutter + width + px(48.));
         let mut layout_style = Style::default();
         layout_style.size.width = content_width.into();
         layout_style.flex_shrink = 0.;
@@ -110,9 +108,7 @@ impl<V: EditorHost> gpui::Element for CodeElement<V> {
         } else if caret_top + lh * 2. > view.origin.y + view.size.height {
             off.y -= caret_top + lh * 2. - (view.origin.y + view.size.height);
         }
-        if self.word_wrap {
-            off.x = px(0.);
-        } else if caret_x < view.origin.x + self.gutter + px(16.) {
+        if caret_x < view.origin.x + self.gutter + px(16.) {
             off.x += view.origin.x + self.gutter + px(16.) - caret_x;
         } else if caret_x + px(32.) > view.origin.x + view.size.width {
             off.x -= caret_x + px(32.) - (view.origin.x + view.size.width);
