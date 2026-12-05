@@ -26,8 +26,10 @@ notify-rust = "4.11"
 ureq = "3"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 url = "2.5"
+ttf-parser = "0.25"
 sha2 = "0.10"
 velopack = "1.3.39-g8d2844f"
+qrcode = { version = "0.14", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
@@ -66,6 +68,8 @@ embed-resource = "3.0"
 [patch.crates-io]
 # GPUI's zed-async-tar requires xattr 0.2.3. Use ENODATA with current libc on Linux/Android.
 xattr = { path = "vendor/xattr" }
+# Use a nonblocking pipe for terminal child-exit notifications on macOS.
+alacritty_terminal = { path = "vendor/alacritty_terminal" }
 
 [target.'cfg(unix)'.dependencies]
 http-body-util = "0.1"
