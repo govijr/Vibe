@@ -6,6 +6,17 @@ The built-in browser works the same way: gx runs its own MCP server, and that's 
 
 An extension can also have a [panel](#panels): a web page gx shows in a dock, next to the browser and terminal.
 
+## Reels
+
+Install **Reels** from Browse and open its panel. Choose Instagram or TikTok
+at the top. On macOS, it uses the same website data store as the built-in
+browser, including cookies you imported there. To import a sign-in, choose
+**Import sign-in**, select a browser and the sites, then reload the panel.
+You can also sign in on the website directly. The panel keeps login and
+verification pages intact, and hides selected navigation on the video sites.
+The sites may change their layouts, and some sessions may require another
+sign-in. Reels currently requires macOS; other extension panels stay isolated.
+
 ## The Extensions panel
 
 Click the puzzle piece in the top bar (or press ⇧⌘X) to open it.
@@ -220,7 +231,7 @@ A panel is a web page the extension serves, shown in its own dock (the right one
 - `icon` names an `.svg` or `.png` in the extension's folder. An extension needs one to be pinned to the top bar. Draw SVGs as black lines on a 24×24 `viewBox`, like gx's own icons: gx draws them in the top bar's colour, so they suit light and dark themes. PNGs show as they are, at 16 points.
 
 - gx runs the command when you press **Open**, in the extension's folder, with `{dir}` and `{port}` filled in and the port also in `GX_PANEL_PORT`. Serve the page on `127.0.0.1` at that port; gx waits up to 20 seconds for it to listen.
-- The page runs in a web view of its own with a private, in-memory data store, so it never sees the browser panel's sign-ins. Clicks, scrolling and typing go to it directly, as in the browser panel.
+- Ordinary extension pages run in a web view with a private, in-memory data store, so they never see the browser panel's sign-ins. The built-in Reels panel is the macOS-only exception described above. Clicks, scrolling and typing go to it directly, as in the browser panel.
 - gx gives the page its look: a `<style id="gx-theme">` with CSS custom properties, kept current when you change theme or text size (a `gx-theme` event fires on `window` when it does), and `prefers-color-scheme` set to match. Style the page with them so it fits the app: `--gx-bg`, `--gx-surface`, `--gx-hover`, `--gx-border`, `--gx-text`, `--gx-body`, `--gx-muted`, `--gx-faint`, `--gx-accent`, `--gx-on-accent`, `--gx-danger`, `--gx-font`, `--gx-mono`, `--gx-font-size`, `--gx-small`, `--gx-radius` and `--gx-zoom`. It also sets `html, body` to gx's background, text colour, font and size, which your own CSS can build on. Give each property a fallback (`var(--gx-bg, #fff)`) so the page still looks right in a plain browser.
 - Output goes to `panel.log` in the extension's folder. If the process stops, the panel shows the end of the log and a **Restart** button.
 - Closing the panel with × stops the process, and so does quitting gx. Opening another tool in the same dock only hides it.

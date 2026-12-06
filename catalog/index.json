@@ -1,6 +1,18 @@
 {
   "extensions": [
     {
+      "id": "reels",
+      "name": "Reels",
+      "description": "Watch Instagram Reels and TikTok in a focused panel using your browser sign-in.",
+      "author": "gx",
+      "reviewed": true,
+      "needs": ["python3"],
+      "files": ["extensions/reels/server.py"],
+      "icon": "extensions/reels/icon.svg",
+      "server": { "command": "python3", "args": ["{dir}/server.py"] },
+      "panel": { "command": "python3", "args": ["{dir}/server.py", "--panel", "{port}"] }
+    },
+    {
       "id": "ios-simulator",
       "name": "iOS Simulator",
       "description": "See a simulator's screen live in a panel, and let the agent boot, screenshot, open URLs and launch apps on it.",
