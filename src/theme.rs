@@ -74,7 +74,7 @@ pub struct Preset {
     pub palette: Palette,
 }
 
-pub const PRESETS: [Preset; 7] = [
+pub const PRESETS: [Preset; 15] = [
     Preset { id: "paper", name: "Paper", palette: Palette { bg: 0xf5efe3, fg: 0x3a3128, accent: 0xc0612b } },
     Preset { id: "mist", name: "Mist", palette: Palette { bg: 0xedf1f5, fg: 0x1e2833, accent: 0x2f74d0 } },
     Preset { id: "rose", name: "Rose", palette: Palette { bg: 0xfaf1f2, fg: 0x3b2a2f, accent: 0xcf3f68 } },
@@ -82,6 +82,14 @@ pub const PRESETS: [Preset; 7] = [
     Preset { id: "graphite", name: "Graphite", palette: Palette { bg: 0x1a1a1a, fg: 0xe4e4e4, accent: 0xf2a33a } },
     Preset { id: "forest", name: "Forest", palette: Palette { bg: 0x111d17, fg: 0xd5e4d9, accent: 0x58cf94 } },
     Preset { id: "dusk", name: "Dusk", palette: Palette { bg: 0x1c1828, fg: 0xe2dcf0, accent: 0xb996ff } },
+    Preset { id: "linen", name: "Linen", palette: Palette { bg: 0xf8f4eb, fg: 0x343a46, accent: 0x008da3 } },
+    Preset { id: "mint", name: "Mint", palette: Palette { bg: 0xeff8f4, fg: 0x29443d, accent: 0x008c70 } },
+    Preset { id: "buttercream", name: "Buttercream", palette: Palette { bg: 0xfaf0d8, fg: 0x504033, accent: 0xc6532d } },
+    Preset { id: "lavender", name: "Lavender", palette: Palette { bg: 0xf4f0fa, fg: 0x403650, accent: 0x8055bd } },
+    Preset { id: "noir", name: "Noir", palette: Palette { bg: 0x101012, fg: 0xf0f0f0, accent: 0xef3945 } },
+    Preset { id: "sonoran", name: "Sonoran", palette: Palette { bg: 0x1c1715, fg: 0xe7d8c6, accent: 0xeca754 } },
+    Preset { id: "ocean", name: "Ocean", palette: Palette { bg: 0x17232e, fg: 0xdce9ee, accent: 0x57c4d8 } },
+    Preset { id: "ember", name: "Ember", palette: Palette { bg: 0x281b20, fg: 0xf0dfe0, accent: 0xef8793 } },
 ];
 
 /// A starting point for the custom theme before the user picks anything.
@@ -263,6 +271,10 @@ pub fn dark(c: u32) -> u32 {
 
 /// A light-mode colour in a three-colour theme.
 pub fn themed(p: Palette, c: u32) -> u32 {
+    if let Some(colors) = preset_syntax(p) {
+        let index = match c { 0x8e3ab8 => Some(0), 0x2f7d32 => Some(1), 0xb5541c => Some(2), 0x2b6cb0 => Some(3), _ => None };
+        if let Some(i) = index { return colors[i]; }
+    }
     if c == 0x4a6cf7 {
         return p.accent;
     }
@@ -281,6 +293,18 @@ pub fn themed(p: Palette, c: u32) -> u32 {
     } else {
         c
     }
+}
+
+/// Coordinated keyword, string, number and type colours for built-in themes.
+pub fn preset_syntax(p: Palette) -> Option<[u32; 4]> {
+    let id = PRESETS.iter().find(|preset| preset.palette == p)?.id;
+    Some(match id {
+        "paper" | "buttercream" | "linen" => [0x945b9b, 0x628638, 0xb46925, 0x327ca8],
+        "mist" | "mint" | "lavender" | "rose" => [0x9256a2, 0x43865d, 0xb66a2d, 0x347bae],
+        "forest" | "ocean" => [0xc794d8, 0x85c99c, 0xe7ae6c, 0x7db8e0],
+        "noir" | "ember" => [0xd79fdb, 0x9bd491, 0xe6b96e, 0x88b7e7],
+        _ => [0xc4a2e8, 0xa8c97b, 0xe5ad68, 0x8db7e9],
+    })
 }
 
 /// `a` moved toward `b` by `t`.

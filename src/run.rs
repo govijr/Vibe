@@ -664,7 +664,7 @@ impl Gx {
         }
     }
 
-    pub fn render_run_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_run_controls(&self, compact: bool, pane_width: f32, cx: &mut Context<Self>) -> AnyElement {
         if self.remote_host.is_some() {
             return div().into_any_element();
         }
@@ -674,7 +674,7 @@ impl Gx {
                 pill("run-fix", DANGER)
                     .bg(rgba(0xc0392b14))
                     .hover(|s| s.bg(rgba(0xc0392b24)))
-                    .child("Fix with agent")
+                    .child(if compact { "!" } else { "Fix with agent" })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.fix_run_errors(cx);
                         cx.notify();
@@ -684,19 +684,20 @@ impl Gx {
         let targets = &self.run.targets;
         let running = self.run.live.len();
         let button = match targets.len() {
-            0 => pill("run-setup", MUTED).child(play_icon(MUTED)).child("Set up Run").on_click(cx.listener(|this, _, _, cx| {
+            0 => pill("run-setup", MUTED).when(!compact, |d| d.child(play_icon(MUTED)))
+                .child(if compact { "Run" } else { "Set up Run" }).on_click(cx.listener(|this, _, _, cx| {
                 this.set_up_run(cx);
                 cx.notify();
             })),
             1 => {
                 let name = targets[0].name.clone();
                 if running > 0 {
-                    pill("run-stop", INK).child(stop_icon()).child("Stop").on_click(cx.listener(move |this, _, _, cx| {
+                    pill("run-stop", INK).when(!compact, |d| d.child(stop_icon())).child("Stop").on_click(cx.listener(move |this, _, _, cx| {
                         this.stop_target(&name);
                         cx.notify();
                     }))
                 } else {
-                    pill("run-start", INK).child(play_icon(INK)).child("Run").on_click(cx.listener(move |this, _, _, cx| {
+                    pill("run-start", INK).when(!compact, |d| d.child(play_icon(INK))).child("Run").on_click(cx.listener(move |this, _, _, cx| {
                         if let Err(e) = this.start_target(&name) {
                             this.show_flash(e);
                         }
@@ -706,8 +707,12 @@ impl Gx {
             }
             _ => {
                 let mut p = pill("run-menu", INK).when(self.run.menu, |d| d.bg(rgb(HOVER_BG)));
-                p = if running > 0 { p.child(live_dot()).child(format!("{running} running")) } else { p.child(play_icon(INK)).child("Run") };
-                p.child(div().text_size(px(9.)).text_color(rgb(MUTED)).child("⌄")).on_click(cx.listener(|this, _, _, cx| {
+                p = if running > 0 {
+                    p.child(live_dot()).child(if compact { "Run".to_string() } else { format!("{running} running") })
+                } else {
+                    p.when(!compact, |d| d.child(play_icon(INK))).child("Run")
+                };
+                p.when(!compact, |d| d.child(div().text_size(px(9.)).text_color(rgb(MUTED)).child("⌄"))).on_click(cx.listener(|this, _, _, cx| {
                     this.run.menu = !this.run.menu;
                     cx.notify();
                 }))
@@ -728,13 +733,13 @@ impl Gx {
             );
         }
         if self.run.menu && !targets.is_empty() {
-            holder = holder.child(self.render_run_menu(cx));
+            holder = holder.child(self.render_run_menu(pane_width, cx));
         }
         bar.child(holder).into_any_element()
     }
 
-    fn render_run_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut panel = menu_panel().w(px(370.)).on_mouse_down_out(cx.listener(|this, _, _, cx| {
+    fn render_run_menu(&self, pane_width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let mut panel = menu_panel().w(px(370_f32.min((pane_width - 28.).max(120.)))).on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.run.menu = false;
             cx.notify();
         }));

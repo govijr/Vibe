@@ -189,6 +189,61 @@ impl Store {
         self.git(&["diff", "--no-renames", "--no-color", from, to, "--", path])
     }
 
+    /// Reverse only this turn's patch. Git checks the entire patch before writing.
+    pub fn discard_turn(&self, before: &str, files: &[(String, String)]) -> Result<(), String> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut patch = String::new();
+        for (path, displayed) in files { patch.push_str(&self.git(&["diff", "--binary", "--no-renames", before, displayed, "--", path])?); }
+        if patch.is_empty() { return Ok(()); }
+        self.git_input(&["apply", "--reverse", "--check", "-"], &patch)?;
+        self.git_input(&["apply", "--reverse", "-"], &patch)?;
+        Ok(())
+    }
+
+    /// Revert one displayed row, only while the file still matches its displayed snapshot.
+    pub fn discard_line(&self, before: &str, displayed: &str, path: &str, old: Option<usize>, new: Option<usize>, insertion: usize) -> Result<(String, String, Vec<FileChange>), String> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if old.is_none() && new.is_none() { return Err("No changed line selected".into()); }
+        let file = self.work_tree.join(path);
+        let expected_blob = self.git(&["show", &format!("{displayed}:{path}")]);
+        let original_blob = self.git(&["show", &format!("{before}:{path}")]);
+        let expected = expected_blob.as_deref().unwrap_or("");
+        let original = original_blob.as_deref().unwrap_or("");
+        match std::fs::symlink_metadata(&file) {
+            Ok(meta) if meta.file_type().is_file() && expected_blob.is_ok() => {
+                let current = std::fs::read(&file).map_err(|e| e.to_string())?;
+                if current != expected.as_bytes() { return Err("File changed since this diff was shown; reopen it before discarding".into()); }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && expected_blob.is_err() => {},
+            _ => return Err("File changed since this diff was shown; reopen it before discarding".into()),
+        }
+        if (!expected.is_empty() && !expected.ends_with('\n')) || (!original.is_empty() && !original.ends_with('\n')) {
+            return Err("Line discard is unavailable for files without a final newline".into());
+        }
+        let mut lines: Vec<&str> = expected.split_inclusive('\n').collect();
+        let old_lines: Vec<&str> = original.split_inclusive('\n').collect();
+        let replacement = match old { Some(n) => Some(*old_lines.get(n.saturating_sub(1)).ok_or("Old line no longer exists")?), None => None };
+        match (new, replacement) {
+            (Some(n), Some(text)) => *lines.get_mut(n.saturating_sub(1)).ok_or("New line no longer exists")? = text,
+            (Some(n), None) if n > 0 && n <= lines.len() => { lines.remove(n - 1); },
+            (None, Some(text)) if insertion <= lines.len() => { lines.insert(insertion, text); },
+            _ => return Err("This line cannot be discarded individually".into()),
+        }
+        let result = lines.concat();
+        if result.is_empty() && original_blob.is_err() {
+            std::fs::remove_file(&file).map_err(|e| e.to_string())?;
+            remove_empty_parents(&file, &self.work_tree);
+        } else {
+            if let Some(parent) = file.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+            std::fs::write(&file, result).map_err(|e| e.to_string())?;
+        }
+        let snapshot = self.snapshot_locked("After discarding a line")?;
+        let diff = self.git(&["diff", "--no-renames", "--no-color", before, &snapshot, "--", path])?;
+        let status = self.git(&["diff", "--no-renames", "--name-status", "-z", before, &snapshot, "--", path])?;
+        let numstat = self.git(&["diff", "--no-renames", "--numstat", "-z", before, &snapshot, "--", path])?;
+        Ok((snapshot, diff, parse_changes(&status, &numstat)))
+    }
+
     /// Put the work tree's files back as they were at `target`. Files made
     /// since are removed and changed ones rewritten; ignored files are left
     /// alone. First snapshots the files as they are, and returns that, so
@@ -381,6 +436,29 @@ mod tests {
         assert_eq!(read(&work, "edit.txt").as_deref(), Some("one\nTWO\nthree\n"));
         assert!(!work.join("gone.txt").exists());
         assert_eq!(read(&work, "new/dir/made.txt").as_deref(), Some("hi\n"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discard_turn_and_lines_preserve_other_work() {
+        let base = temp("selective");
+        let work = base.join("work");
+        write(&work, "a.txt", "one\ntwo\nthree\n");
+        write(&work, "other.txt", "original\n");
+        let store = Store::open(&base.join("shadow"), &work).unwrap();
+        let before = store.snapshot("before").unwrap();
+        write(&work, "a.txt", "one\nTWO\nthree\nextra\n");
+        let after = store.snapshot("after").unwrap();
+        write(&work, "other.txt", "later\n");
+        let (displayed, _, _) = store.discard_line(&before, &after, "a.txt", Some(2), Some(2), 0).unwrap();
+        assert_eq!(read(&work, "a.txt").as_deref(), Some("one\ntwo\nthree\nextra\n"));
+        store.discard_turn(&before, &[("a.txt".into(), displayed)]).unwrap();
+        assert_eq!(read(&work, "a.txt").as_deref(), Some("one\ntwo\nthree\n"));
+        assert_eq!(read(&work, "other.txt").as_deref(), Some("later\n"));
+        write(&work, "a.txt", "different\n");
+        assert!(store.discard_line(&before, &after, "a.txt", Some(2), Some(2), 0).is_err());
+        assert!(store.discard_turn(&before, &[("a.txt".into(), after)]).is_err());
+        assert_eq!(read(&work, "a.txt").as_deref(), Some("different\n"));
         let _ = std::fs::remove_dir_all(&base);
     }
 

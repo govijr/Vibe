@@ -6,7 +6,8 @@
 //!
 //! The page runs in a web view of its own (the OS's, as in the browser
 //! panel) with a private, in-memory data store, so it never sees the browser
-//! panel's cookies or sign-ins.
+//! panel's cookies or sign-ins. The built-in Reels panel is an exception:
+//! on macOS it opens Instagram and TikTok in the browser's persistent store.
 
 use std::{
     cell::Cell,
@@ -91,6 +92,16 @@ fn theme_script(css: &str) -> String {
          if(s.textContent!==css){{s.textContent=css;window.dispatchEvent(new Event('gx-theme'));}}return true;}};\
          if(!put())document.addEventListener('readystatechange',put,{{once:true}});document.addEventListener('DOMContentLoaded',put);}})()"
     )
+}
+
+/// Pass only Vibe's colors to the first-party Reels presentation script.
+fn reels_theme_script() -> String {
+    let theme = serde_json::json!({
+        "background": css_color(rgb(0xffffff)),
+        "text": css_color(rgb(INK)),
+        "dark": crate::theme::is_dark(),
+    });
+    format!("window.__vibeReelsTheme={theme};window.dispatchEvent(new Event('vibe-reels-theme')); ")
 }
 
 /// The file in an extension's folder that says it has a panel.
@@ -306,6 +317,7 @@ type Started = Result<(u64, u16), String>;
 pub struct Running {
     pub id: String,
     pub name: String,
+    reels_site: usize,
     dir: PathBuf,
     spec: PanelSpec,
     key: Option<u64>,
@@ -319,6 +331,9 @@ pub struct Running {
     visible: bool,
     error: Option<String>,
     checked: Option<Instant>,
+    /// Last development override applied to the live Reels webview.
+    reels_script: Option<String>,
+    reels_script_checked: Option<Instant>,
     /// The theme CSS the page has.
     theme: Option<String>,
     /// The page took keyboard focus; set from the page, read by gx.
@@ -348,6 +363,7 @@ impl Running {
         Running {
             id: id.to_string(),
             name: m.name,
+            reels_site: 0,
             dir,
             spec: m.panel.expect("read_manifest only returns panels"),
             key: None,
@@ -360,6 +376,8 @@ impl Running {
             visible: false,
             error: None,
             checked: None,
+            reels_script: None,
+            reels_script_checked: None,
             theme: None,
             clicked: Rc::default(),
         }
@@ -369,6 +387,38 @@ impl Running {
     /// view once it's listening (the view needs the window).
     fn ensure(&mut self, window: &Window, css: &str, cx: &mut gpui::App) {
         if self.error.is_some() || self.web.is_some() {
+            return;
+        }
+        // This first-party panel opens only the real sites, without a local
+        // extension page or an IPC bridge to their authenticated sessions.
+        if self.id == "reels" {
+            #[cfg(target_os = "macos")]
+            {
+                let url = if self.reels_site == 0 { "https://www.instagram.com/reels/" } else { "https://www.tiktok.com/" };
+                let clicked = self.clicked.clone();
+                match WebViewBuilder::new()
+                    .with_url(url)
+                    .with_bounds(Rect { position: dpi::LogicalPosition::new(0, 0).into(), size: dpi::LogicalSize::new(1, 1).into() })
+                    .with_accept_first_mouse(true)
+                    .with_focused(false)
+                    .with_initialization_script(&reels_theme_script())
+                    .with_initialization_script(include_str!("reels.js"))
+                    .with_initialization_script("addEventListener('mousedown',()=>window.ipc.postMessage('focus'),true);addEventListener('focusin',()=>window.ipc.postMessage('focus'),true);")
+                    .with_ipc_handler(move |req| { if req.body() == "focus" { clicked.set(true); } })
+                    .build_as_child(window)
+                {
+                    Ok(w) => {
+                        let view = crate::native_input::view_of(&w);
+                        crate::native_input::enable_dialogs(&view);
+                        self.web = Some(w);
+                        self.visible = true;
+                        self.placed = None;
+                    }
+                    Err(e) => self.error = Some(format!("Couldn't open Reels: {e}")),
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            { self.error = Some("Reels currently supports macOS. Open Instagram or TikTok in the browser panel on this platform.".into()); }
             return;
         }
         if let Some(port) = self.port {
@@ -433,6 +483,15 @@ impl Running {
     /// Give the page gx's current look, when it changed.
     fn apply_theme(&mut self, css: &str) {
         let Some(w) = &self.web else { return };
+        if self.id == "reels" {
+            if self.theme.as_deref() != Some(css) {
+                self.theme = Some(css.to_string());
+                #[cfg(target_os = "macos")]
+                crate::native_input::set_dark(&crate::native_input::view_of(w), crate::theme::is_dark());
+                let _ = w.evaluate_script(&reels_theme_script());
+            }
+            return;
+        }
         if self.theme.as_deref() == Some(css) {
             return;
         }
@@ -446,6 +505,8 @@ impl Running {
         #[cfg(windows)]
         { self.pending = None; }
         self.theme = None;
+        self.reels_script = None;
+        self.reels_script_checked = None;
         if let Some(w) = self.web.take() {
             let _ = w.set_visible(false);
         }
@@ -465,6 +526,19 @@ impl Running {
     /// Pick up a finished start, drop page events, and notice a process that quit.
     fn drain(&mut self) -> bool {
         let mut changed = false;
+        // Opt-in for local development only. Never load a remote script.
+        if self.id == "reels" && self.reels_script_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+            self.reels_script_checked = Some(Instant::now());
+            if let (Some(w), Some(path)) = (&self.web, std::env::var_os("GX_REELS_SCRIPT")) {
+                if let Ok(script) = std::fs::read_to_string(path) {
+                    // A fresh document loses the installed script even when
+                    // the file has not changed, so reapply it after reload.
+                    let changed = self.reels_script.as_deref() != Some(&script);
+                    let guarded = format!("if ({changed} || !window.__vibeReelsCleanup) {{\n{script}\n}}");
+                    if w.evaluate_script(&guarded).is_ok() { self.reels_script = Some(script); }
+                }
+            }
+        }
         if let Some(rx) = &self.starting {
             match rx.try_recv() {
                 Ok(Ok((key, port))) => {
@@ -782,6 +856,30 @@ impl Gx {
             );
         }
         let current = p.current;
+        let reels_site = p.current().filter(|r| r.id == "reels").map(|r| r.reels_site);
+        let mut reels_controls = div().flex().items_center().gap_1();
+        if let Some(site) = reels_site {
+            for (i, label) in [(0, "Instagram"), (1, "TikTok")] {
+                reels_controls = reels_controls.child(
+                    div().id(ElementId::NamedInteger("reels-site".into(), i as u64))
+                        .px_2().py_1().rounded_md().text_size(px(11.))
+                        .text_color(rgb(if site == i { INK } else { MUTED }))
+                        .when(site == i, |d| d.bg(rgb(HOVER_BG)))
+                        .hover(|d| d.bg(rgb(HOVER_BG))).cursor_pointer().child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(r) = this.ext_panels.current_mut() {
+                                if r.reels_site != i { r.reels_site = i; r.restart(); }
+                            }
+                            cx.notify();
+                        }))
+                );
+            }
+            reels_controls = reels_controls.child(
+                div().id("reels-import-cookies").px_2().py_1().rounded_md().text_size(px(11.))
+                    .text_color(rgb(MUTED)).hover(|d| d.bg(rgb(HOVER_BG))).cursor_pointer().child("Import sign-in")
+                    .on_click(cx.listener(|this, _, _, cx| { this.open_cookie_import(); cx.notify(); }))
+            );
+        }
         let toolbar = div()
             .flex()
             .items_center()
@@ -791,6 +889,7 @@ impl Gx {
             .flex_none()
             .child(self.tool_grip(Tool::Extension))
             .child(tabs)
+            .child(reels_controls)
             .child(icon("ext-reload", "icons/reload.svg").on_click(cx.listener(|this, _, _, cx| {
                 if let Some(r) = this.ext_panels.current_mut() {
                     match &r.web {

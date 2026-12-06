@@ -309,7 +309,8 @@ impl Graphics {
             if src.2 == 0 { img.w.saturating_sub(src.0) } else { src.2 },
             if src.3 == 0 { img.h.saturating_sub(src.1) } else { src.3 },
         );
-        let (cw, ch) = (self.cell_px.0.max(1.), self.cell_px.1.max(1.));
+        // The whole-pixel cell programs are told, which their sizes are in.
+        let (cw, ch) = (self.cell_px.0.round().max(1.), self.cell_px.1.round().max(1.));
         let (x_off, y_off) = (keys.num(b'X'), keys.num(b'Y'));
         let cols = match keys.num(b'c') {
             0 => ((sw + x_off) as f32 / cw).ceil() as u32,

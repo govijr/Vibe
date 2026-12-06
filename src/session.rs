@@ -256,13 +256,24 @@ impl crate::chat::Gx {
     pub(crate) fn saved_view(&self, cx: &gpui::App) -> SavedView {
         let ids: Vec<u64> = self.split_chats.iter().map(|(id, _)| *id).collect();
         let index = |id: u64| if id == 0 { Some(0) } else { ids.iter().position(|x| *x == id).map(|i| i + 1) };
+        // Floating conversations remain visible in the restored split layout.
+        let mut layout = self.chat_tree.clone();
+        for floating in &self.floating_chats {
+            if layout == crate::shell::Node::Leaf(crate::chat::EMPTY_CHAT) {
+                layout = crate::shell::Node::Leaf(floating.id);
+            } else if !layout.contains(floating.id) {
+                let mut leaves = Vec::new();
+                layout.leaves(&mut leaves);
+                layout.split(leaves[0], crate::shell::Axis::Row, floating.id);
+            }
+        }
         SavedView {
             path: self.workspace.clone(),
             machine: self.remote_host.as_ref().map(|h| h.profile()),
             chat: self.saved_chat(),
             tools: self.saved_tools(),
             chats: self.split_chats.iter().map(|(_, g)| g.read(cx).saved_chat()).collect(),
-            chat_layout: (!ids.is_empty()).then(|| SavedNode::from_node(&self.chat_tree, &index)).flatten(),
+            chat_layout: (!ids.is_empty()).then(|| SavedNode::from_node(&layout, &index)).flatten(),
             chat_focus: index(self.chat_focus).unwrap_or(0),
         }
     }

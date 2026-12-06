@@ -9,6 +9,7 @@
 mod access;
 mod acp;
 mod actions;
+mod agent_usage;
 mod app_state;
 mod automation;
 #[cfg(unix)]
@@ -41,6 +42,7 @@ mod media;
 mod native_input;
 mod panels;
 mod platform;
+mod procinfo;
 mod pty_host;
 mod registry;
 mod remote;

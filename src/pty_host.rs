@@ -28,6 +28,7 @@ const RESIZE: u8 = 4;
 const KILL: u8 = 5;
 const RETAIN: u8 = 6;
 const STATUS: u8 = 7;
+const PID: u8 = 8;
 
 /// Output kept per shell to replay when a tab connects again.
 const REPLAY: usize = 1 << 20;
@@ -209,6 +210,17 @@ mod unix {
         Some(std::process::ExitStatus::from_raw(i32::from_le_bytes(payload.try_into().ok()?)))
     }
 
+    /// The process id of shell `id`'s own program (the shell), once it's started.
+    /// None from a host too old to know the request.
+    pub(crate) fn shell_pid(id: u64) -> Option<i32> {
+        let mut conn = UnixStream::connect(socket_path().ok()?).ok()?;
+        conn.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        write_frame(&mut conn, PID, &id.to_le_bytes()).ok()?;
+        let (_, payload) = read_frame(&mut conn).ok()?;
+        let pid = u32::from_le_bytes(payload.get(..4)?.try_into().ok()?);
+        (pid > 0).then_some(pid as i32)
+    }
+
     fn handle(mut conn: UnixStream) -> io::Result<()> {
         let (kind, payload) = read_frame(&mut conn)?;
         match kind {
@@ -242,6 +254,11 @@ mod unix {
                 let id = id_bytes(&payload).ok_or_else(|| io::Error::other("bad id"))?;
                 let code = exits().lock().unwrap().iter().rev().find(|(key, _)| *key == id).map(|(_, status)| *status);
                 write_frame(&mut conn, STATUS, &code.map(i32::to_le_bytes).map(|bytes| bytes.to_vec()).unwrap_or_default())
+            }
+            PID => {
+                let id = id_bytes(&payload).ok_or_else(|| io::Error::other("bad id"))?;
+                let pid = wait_for(id).and_then(|s| s.pty.lock().unwrap().as_ref().map(|p| p.child().id())).unwrap_or(0);
+                write_frame(&mut conn, PID, &pid.to_le_bytes())
             }
             KILL => {
                 if let Some(id) = id_bytes(&payload) {

@@ -126,12 +126,23 @@ impl Gx {
         const GAP: f32 = 8.;
         let columns = (((width + GAP) / (88. + GAP)).floor() as usize).clamp(1, 6);
         let card_width = ((width - GAP * (columns - 1) as f32) / columns as f32).floor();
-        let mut cards = div().flex().flex_wrap().gap(px(GAP));
-        for appearance in Appearance::all() {
-            cards = cards.child(self.theme_card(appearance, card_width, cx));
+        let mut defaults = div().flex().flex_wrap().gap(px(GAP));
+        for appearance in [Appearance::System, Appearance::Light, Appearance::Dark, Appearance::Custom] {
+            defaults = defaults.child(self.theme_card(appearance, card_width, cx));
         }
-
-        let mut picker = div().flex().flex_col().gap(px(10.)).child(cards);
+        let mut light = div().flex().flex_wrap().gap(px(GAP));
+        let mut dark = div().flex().flex_wrap().gap(px(GAP));
+        for (i, preset) in theme::PRESETS.iter().enumerate() {
+            if preset.palette.is_dark() {
+                dark = dark.child(self.theme_card(Appearance::Preset(i), card_width, cx));
+            } else {
+                light = light.child(self.theme_card(Appearance::Preset(i), card_width, cx));
+            }
+        }
+        let heading = |label: &'static str| div().pt(px(5.)).text_size(px(10.5)).text_color(rgb(MUTED)).child(label);
+        let mut picker = div().flex().flex_col().gap(px(8.))
+            .child(defaults).child(heading("Light themes")).child(light)
+            .child(heading("Dark themes")).child(dark);
         if self.appearance == Appearance::Custom {
             let mut slots = div().flex().flex_wrap().gap(px(8.));
             for i in 0..SLOTS.len() {
@@ -477,6 +488,7 @@ fn theme_preview(palette: Palette) -> gpui::Div {
                 .px(px(5.))
                 .child(bar(0.68, 3., palette.fg))
                 .child(bar(0.90, 2., muted))
-                .child(bar(0.38, 5., palette.accent)),
+                .child(div().flex().gap(px(2.))
+                    .children(theme::preset_syntax(palette).unwrap_or([palette.accent; 4]).into_iter().map(|color| div().size(px(4.)).rounded_full().bg(gpui::rgb(color))))),
         )
 }

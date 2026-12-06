@@ -256,6 +256,19 @@ pub fn desktop_command_output(command: &mut Command, input: Option<&[u8]>) -> st
 
 pub fn notify(title: String, body: String) {
     std::thread::spawn(move || {
+        // Left unset, mac-notification-sys looks up an app literally named
+        // "use_default" via Launch Services, which pops a "Choose Application"
+        // dialog. Name the sender explicitly: gx's own bundle when packaged,
+        // Terminal for unbundled dev builds.
+        #[cfg(target_os = "macos")]
+        {
+            static SENDER: std::sync::Once = std::sync::Once::new();
+            SENDER.call_once(|| {
+                let bundled = std::env::current_exe()
+                    .is_ok_and(|exe| exe.to_string_lossy().contains(".app/Contents/MacOS/"));
+                let _ = notify_rust::set_application(if bundled { "dev.gx.app" } else { "com.apple.Terminal" });
+            });
+        }
         let mut notification = notify_rust::Notification::new();
         notification.appname("Vibe").summary(&title).body(&body);
         #[cfg(windows)]

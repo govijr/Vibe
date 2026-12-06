@@ -36,6 +36,8 @@ const SKILL: &str = include_str!("../skills/gx-extension/SKILL.md");
 const TEMPLATE: &str = include_str!("../skills/gx-extension/templates/server.py");
 /// Copies of catalog files that ship with gx, for when GitHub can't be reached.
 const BUNDLED_FILES: &[(&str, &str)] = &[
+    ("extensions/reels/server.py", include_str!("../examples/reels/server.py")),
+    ("extensions/reels/icon.svg", include_str!("../examples/reels/icon.svg")),
     ("extensions/ios-simulator/server.py", include_str!("../examples/ios-simulator/server.py")),
     ("extensions/ios-simulator/icon.svg", include_str!("../examples/ios-simulator/icon.svg")),
 ];
@@ -160,7 +162,12 @@ pub fn bundled() -> Vec<Entry> {
 
 fn fetch_catalog() -> Result<Vec<Entry>, String> {
     let bytes = read(&catalog_source())?;
-    parse_catalog(&String::from_utf8_lossy(&bytes))
+    let mut list = parse_catalog(&String::from_utf8_lossy(&bytes))?;
+    // Ship first-party Reels before the online catalog has been updated.
+    if !list.iter().any(|e| e.id == "reels") {
+        if let Some(reels) = bundled().into_iter().find(|e| e.id == "reels") { list.insert(0, reels); }
+    }
+    Ok(list)
 }
 
 /// Names that are safe as a folder and a config key.
