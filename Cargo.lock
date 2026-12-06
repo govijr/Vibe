@@ -2856,6 +2856,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "image",
+ "libc",
  "notify-rust",
  "objc",
  "objc2",
