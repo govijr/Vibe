@@ -16,9 +16,10 @@ impl Gx {
         if self.agent_reg.open {
             return self.render_agent_registry(cx);
         }
-        let width = 620_f32.min((self.window_size.0 / self.zoom - 40.).max(0.));
+        let width = 760_f32.min((self.window_size.0 / self.zoom - 40.).max(0.));
         let padding = if width < 420. { 16. } else { 24. };
-        let content_width = (width - 2. * padding - 2.).max(0.);
+        let sidebar_width = if width < 500. { 96. } else { 145. };
+        let content_width = (width - sidebar_width - 2. * padding - 2.).max(0.);
 
         let size = div()
             .flex()
@@ -40,6 +41,16 @@ impl Gx {
             })))
             .child(segment("notify-off".into(), "Off", !self.notify).on_click(cx.listener(|this, _, _, cx| {
                 this.set_notify(false);
+                cx.notify();
+            })));
+        let sounds_on = crate::app_state::load_state("agent_sounds").as_deref() != Some("off");
+        let sounds = div().flex().gap_1()
+            .child(segment("agent-sounds-on".into(), "On", sounds_on).on_click(cx.listener(|_, _, _, cx| {
+                crate::app_state::save_state("agent_sounds", "on");
+                cx.notify();
+            })))
+            .child(segment("agent-sounds-off".into(), "Off", !sounds_on).on_click(cx.listener(|_, _, _, cx| {
+                crate::app_state::save_state("agent_sounds", "off");
                 cx.notify();
             })));
         let topbar_hidden = crate::app_state::topbar_icons_auto_hide();
@@ -108,6 +119,23 @@ impl Gx {
                         cx.notify();
                     })),
             );
+        let mut sidebar = div().w(px(sidebar_width)).flex_none().flex().flex_col().gap_1()
+            .p(px(10.)).border_r_1().border_color(rgba(0x00000010));
+        for (index, label) in ["Appearance", "General", "Editor", "Tools"].iter().enumerate() {
+            let active = self.settings_section == index;
+            sidebar = sidebar.child(div().id(ElementId::NamedInteger("settings-category".into(), index as u64))
+                .px(px(10.)).py(px(7.)).rounded_md().cursor_pointer()
+                .text_color(rgb(if active { INK } else { MUTED }))
+                .when(active, |d| d.bg(rgb(HOVER_BG)).font_weight(FontWeight::MEDIUM))
+                .hover(|d| d.bg(rgb(HOVER_BG)))
+                .child(*label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings_section = index;
+                    this.picker.slot = None;
+                    this.picker.editing_hex = false;
+                    cx.notify();
+                })));
+        }
         let body = div()
             .id("settings-body")
             .min_h_0()
@@ -115,11 +143,14 @@ impl Gx {
             .px(px(padding))
             .pt(px(4.))
             .pb(px(20.))
-            .child(settings_heading("Appearance").mb_2())
-            .child(self.render_theme_settings(content_width, cx))
-            .child(settings_row("Text size").mt_2().child(size))
-            .child(settings_section().child(settings_heading("General"))
+            .when(self.settings_section == 0, |body| body
+                .child(settings_heading("Appearance").mb_2())
+                .child(self.render_theme_settings(content_width, cx))
+                .child(settings_row("Text size").mt_2().child(size)))
+            .when(self.settings_section == 1, |body| body.child(settings_section().child(settings_heading("General"))
                 .child(settings_row("Notify when done").child(notify))
+                .child(settings_row("Agent sounds").child(sounds))
+                .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child("Play a sound when an agent finishes, needs you, or encounters an error."))
                 .child(
                     div()
                         .text_size(px(10.5))
@@ -158,9 +189,9 @@ impl Gx {
                             })),
                     ),
                 ))
-                .child(settings_row("Context used").child(div().text_color(rgb(BODY)).child(context))))
-            .child(self.render_editor_settings(cx))
-            .child(self.render_mcp_settings(cx));
+                .child(settings_row("Context used").child(div().text_color(rgb(BODY)).child(context)))))
+            .when(self.settings_section == 2, |body| body.child(self.render_editor_settings(cx)))
+            .when(self.settings_section == 3, |body| body.child(self.render_mcp_settings(cx)));
 
         let card = div()
             .id("settings")
@@ -181,7 +212,7 @@ impl Gx {
                 cx.notify();
             }))
             .child(header)
-            .child(body);
+            .child(div().flex().flex_1().min_h_0().child(sidebar).child(body.flex_1().min_w_0()));
         self.overlay(fade_in(card, "settings-in".into()).into_any_element(), None)
     }
 

@@ -245,6 +245,9 @@ impl Render for Shell {
         if self.inbox.is_some() {
             root = root.child(self.render_inbox(window, cx));
         }
+        if let Some(alert) = self.render_agent_alert(cx) {
+            root = root.child(gpui::deferred(alert).with_priority(OVERLAY_PRIORITY + 1));
+        }
         // Each open sidebar's right edge widens or narrows it. The history's
         // starts past a pinned inbox, and hides under an inbox over it.
         let history_open = self.chats(cx).iter().any(|c| c.read(cx).sidebar);

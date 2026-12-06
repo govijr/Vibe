@@ -3,6 +3,70 @@
 use super::*;
 
 impl Shell {
+    /// Announce state changes once, never replaying restored inbox entries.
+    pub(super) fn check_agent_alerts(&mut self, cx: &mut Context<Self>) {
+        let entries = self.inbox_entries(cx);
+        let mut current = HashMap::new();
+        for entry in entries {
+            let id = entry.id();
+            let previous = self.agent_states.get(&id);
+            let changed = previous.is_some_and(|old| inbox::key(old) != inbox::key(&entry.state));
+            let actionable = matches!(entry.state, inbox::AgentState::NeedsInput | inbox::AgentState::NeedsAuth | inbox::AgentState::Failed(_) | inbox::AgentState::Stopped(_) | inbox::AgentState::Done);
+            if changed && !matches!(entry.state, inbox::AgentState::Idle) && self.agent_alert.as_ref().is_some_and(|a| a.1 == id) {
+                self.agent_alert = None;
+                cx.notify();
+            }
+            if changed && actionable {
+                self.alert_serial += 1;
+                let serial = self.alert_serial;
+                if load_state("agent_sounds").as_deref() != Some("off") {
+                    play_agent_sound(&entry.state);
+                }
+                self.agent_alert = Some((serial, id, entry.state.clone(), entry.agent, entry.title));
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_secs(8)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.agent_alert.as_ref().is_some_and(|a| a.0 == serial) {
+                            this.agent_alert = None;
+                            cx.notify();
+                        }
+                    });
+                }).detach();
+                cx.notify();
+            }
+            current.insert(id, entry.state);
+        }
+        self.agent_states = current;
+    }
+
+    pub(super) fn render_agent_alert(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (_, target, state, agent, title) = self.agent_alert.as_ref()?;
+        let target = *target;
+        let (icon, color) = inbox_icon(state);
+        let label = match state {
+            inbox::AgentState::NeedsInput => "Needs your approval",
+            inbox::AgentState::NeedsAuth => "Sign in required",
+            inbox::AgentState::Failed(_) => "Agent encountered an error",
+            inbox::AgentState::Stopped(_) => "Agent stopped early",
+            inbox::AgentState::Done => "Agent finished",
+            _ => return None,
+        };
+        Some(div().id("agent-alert").absolute().top(px(52.)).right(px(18.))
+            .w(px(310.)).p(px(12.)).rounded_lg().bg(rgb(0xffffff))
+            .border_1().border_color(rgba(0x00000018)).shadow_lg().cursor_pointer()
+            .flex().items_start().gap_2()
+            .child(line_icon(icon, color))
+            .child(div().min_w_0().flex_1().flex().flex_col().gap_1()
+                .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(rgb(INK)).child(label))
+                .child(div().text_size(px(11.)).text_color(rgb(MUTED)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{} · {}", agent, title)))
+                .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child("Open agent inbox")))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.agent_alert = None;
+                if this.inbox.is_none() { this.toggle_inbox(window, cx); }
+                if let Some(inbox) = this.inbox.as_mut() { inbox.only = None; inbox.picked = Some(target); }
+                cx.notify();
+            })).into_any_element())
+    }
     /// Every conversation in this window, most urgent first.
     pub(super) fn inbox_entries(&self, cx: &gpui::App) -> Vec<inbox::Entry> {
         let mut out: Vec<inbox::Entry> = self.views.iter().flat_map(|v| v.gx.read(cx).inbox_entries(&v.gx, v.id, cx)).collect();
@@ -479,4 +543,25 @@ impl Shell {
             .on_click(cx.listener(move |this, _, window, cx| this.inbox_open(id, window, cx)))
             .into_any_element()
     }
+}
+
+/// Use the operating system's short notification sounds without an audio engine.
+fn play_agent_sound(state: &inbox::AgentState) {
+    #[cfg(target_os = "macos")]
+    {
+        let name = match state {
+            inbox::AgentState::Done => "Glass",
+            inbox::AgentState::NeedsInput | inbox::AgentState::NeedsAuth => "Ping",
+            _ => "Basso",
+        };
+        let path = format!("/System/Library/Sounds/{name}.aiff");
+        std::thread::spawn(move || { let _ = std::process::Command::new("/usr/bin/afplay").args(["-v", "0.35", &path]).status(); });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let name = if matches!(state, inbox::AgentState::Done) { "complete" } else { "dialog-warning" };
+        std::thread::spawn(move || { let _ = std::process::Command::new("canberra-gtk-play").args(["-i", name]).status(); });
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = state;
 }

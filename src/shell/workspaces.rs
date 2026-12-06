@@ -18,6 +18,9 @@ impl Shell {
             switcher: false,
             inbox: None,
             attention: 0,
+            agent_states: HashMap::new(),
+            agent_alert: None,
+            alert_serial: 0,
             machine: None,
             machine_menu: false,
             folder_actions: None,
@@ -196,6 +199,7 @@ impl Shell {
             // open, and the inbox badge when what wants you changes.
             cx.observe(&gx, move |this, _, cx| {
                 if this.focused == id { this.record_navigation(cx); }
+                this.check_agent_alerts(cx);
                 let attention = this.attention_count(cx);
                 if this.switcher || this.inbox.is_some() || attention != this.attention {
                     this.attention = attention;

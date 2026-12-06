@@ -313,6 +313,9 @@ pub struct Shell {
     inbox: Option<inbox::Inbox>,
     /// How many conversations want you, as of the last change seen.
     attention: usize,
+    agent_states: HashMap<inbox::Id, inbox::AgentState>,
+    agent_alert: Option<(u64, inbox::Id, inbox::AgentState, String, String)>,
+    alert_serial: u64,
     machine: Option<crate::remote::Host>,
     machine_menu: bool,
     folder_actions: Option<PathBuf>,
