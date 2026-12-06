@@ -127,6 +127,13 @@ pub struct Session {
     /// The terminal host's id for this shell, when it runs there.
     keep: Option<u64>,
     host_id: Option<u64>,
+    /// The shell's process id, 0 until known (a hosted shell's comes from the host).
+    pid: Arc<std::sync::atomic::AtomicI32>,
+    /// What's in front on its terminal, checked now and then (`refresh_front`).
+    front: Option<crate::procinfo::Front>,
+    front_at: Option<Instant>,
+    /// Output or keys since the last check.
+    stirred: StdCell<bool>,
     /// Where its pane was drawn last frame, for mapping mouse positions.
     origin: Rc<StdCell<Point<Pixels>>>,
 }

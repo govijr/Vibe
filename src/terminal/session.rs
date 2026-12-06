@@ -91,7 +91,20 @@ pub(super) fn read_loop(
                 let mut t = term.lock();
                 for piece in split.feed(&buf[..n]) {
                     match piece {
-                        Piece::Text(bytes) => parser.advance(&mut *t, &bytes),
+                        Piece::Text(bytes) => {
+                            // CSI 16 t asks for one cell's size in pixels, which
+                            // alacritty's parser doesn't answer.
+                            const ASK: &[u8] = b"\x1b[16t";
+                            let asks = bytes.windows(ASK.len()).filter(|w| *w == ASK).count();
+                            if asks > 0 {
+                                let (w, h) = graphics.lock().unwrap().cell_px;
+                                let reply = format!("\x1b[6;{};{}t", h.round() as u32, w.round() as u32);
+                                for _ in 0..asks {
+                                    let _ = replies.send(IoMsg::Input(reply.clone().into_bytes().into()));
+                                }
+                            }
+                            parser.advance(&mut *t, &bytes)
+                        }
                         Piece::Graphics(body) => {
                             // Text held back for a synchronized update goes first,
                             // so the cursor is where the program put it.
@@ -209,6 +222,7 @@ impl Session {
         let term = Arc::new(FairMutex::new(Term::new(config, &Size { cols, rows }, listener.clone())));
         let graphics: Arc<std::sync::Mutex<crate::kitty::Graphics>> = Default::default();
         let host_id = crate::pty_host::enabled().then(|| keep.unwrap_or_else(rand::random));
+        let pid: Arc<std::sync::atomic::AtomicI32> = Default::default();
         let tx = if let Some(host_id) = host_id {
             let spawn = crate::pty_host::Spawn {
                 id: host_id,
@@ -222,8 +236,19 @@ impl Session {
                 cell_w: 8,
                 cell_h: 16,
             };
-            start_hosted(&spawn, term.clone(), listener.clone(), graphics.clone())
-                .ok_or_else(|| format!("Couldn't connect {title} to Vibe Host."))?
+            let tx = start_hosted(&spawn, term.clone(), listener.clone(), graphics.clone())
+                .ok_or_else(|| format!("Couldn't connect {title} to Vibe Host."))?;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                // Asked off the UI thread: the host answers once the shell has started.
+                let pid = pid.clone();
+                let _ = std::thread::Builder::new().name("gx-term-pid".into()).spawn(move || {
+                    if let Some(p) = crate::pty_host::shell_pid(host_id) {
+                        pid.store(p, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+            tx
         } else {
                 let mut opts = tty::Options {
                     shell: Some(tty::Shell::new(launch.program, launch.args)),
@@ -237,6 +262,8 @@ impl Session {
                     opts.env.insert(k.into(), v.into());
                 }
                 let pty = tty::new(&opts, ws, id).map_err(|e| format!("Couldn't start {title}: {e}"))?;
+                #[cfg(unix)]
+                pid.store(pty.child().id() as i32, std::sync::atomic::Ordering::Relaxed);
                 let ev = EventLoop::new(term.clone(), listener, pty, false, false).map_err(|e| e.to_string())?;
                 let tx = ev.channel();
                 ev.spawn();
@@ -265,27 +292,71 @@ impl Session {
             focus_in: None,
             keep: keep.filter(|_| host_id.is_some()),
             host_id,
+            pid,
+            front: None,
+            front_at: None,
+            stirred: StdCell::new(true),
             origin: Default::default(),
         })
     }
 
     pub(super) fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        self.stirred.set(true);
         self.tx.input(bytes.into());
+    }
+
+    /// Looks again at which program is in front, at most every quarter second
+    /// after output or keys, and every two seconds regardless. True if it changed.
+    pub(super) fn refresh_front(&mut self) -> bool {
+        if self.remote.is_some() || self.exited {
+            return false;
+        }
+        let pid = self.pid.load(std::sync::atomic::Ordering::Relaxed);
+        if pid <= 0 {
+            return false;
+        }
+        let since = self.front_at.map(|t| t.elapsed());
+        let due = match since {
+            None => true,
+            Some(d) => (self.stirred.get() && d >= Duration::from_millis(250)) || d >= Duration::from_secs(2),
+        };
+        if !due {
+            return false;
+        }
+        self.stirred.set(false);
+        self.front_at = Some(Instant::now());
+        let front = crate::procinfo::front(pid);
+        let changed = front != self.front;
+        self.front = front;
+        changed
+    }
+
+    pub(super) fn front(&self) -> Option<&crate::procinfo::Front> {
+        self.front.as_ref()
     }
 
     /// `cell`: one cell's size in device pixels, which is what programs drawing
     /// pictures are told.
     pub(super) fn resize(&mut self, cols: usize, rows: usize, cell: (f32, f32)) {
-        if cell != self.cell {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let cell_changed = cell != self.cell;
+        if cell_changed {
             self.cell = cell;
             self.graphics.lock().unwrap().cell_px = cell;
         }
-        if (cols, rows) == self.size || cols == 0 || rows == 0 {
+        let grid_changed = (cols, rows) != self.size;
+        if !grid_changed && !cell_changed {
             return;
         }
-        self.size = (cols, rows);
-        self.scroll_fraction = 0.;
-        self.term.lock().resize(Size { cols, rows });
+        // A new cell size alone still goes to the pty: programs drawing
+        // pictures read the pixel size from it (TIOCGWINSZ).
+        if grid_changed {
+            self.size = (cols, rows);
+            self.scroll_fraction = 0.;
+            self.term.lock().resize(Size { cols, rows });
+        }
         self.tx.resize(WindowSize {
             num_lines: rows as u16,
             num_cols: cols as u16,
@@ -303,6 +374,7 @@ impl Session {
                 continue;
             }
             changed = true;
+            self.stirred.set(true);
             match ev {
                 // A command tab keeps the command as its name.
                 Event::Title(t) if self.command.is_none() && self.remote.is_none() => self.title = t,
@@ -318,8 +390,8 @@ impl Session {
                         f(WindowSize {
                             num_lines: rows as u16,
                             num_cols: cols as u16,
-                            cell_width: self.cell.0 as u16,
-                            cell_height: self.cell.1 as u16,
+                            cell_width: self.cell.0.round() as u16,
+                            cell_height: self.cell.1.round() as u16,
                         })
                         .into_bytes(),
                     );

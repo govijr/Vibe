@@ -44,6 +44,10 @@ fn dragging_above_the_viewport_copies_scrollback() {
         focus_in: None,
         keep: None,
         host_id: None,
+        pid: Default::default(),
+        front: None,
+        front_at: None,
+        stirred: StdCell::new(false),
         origin: Default::default(),
     };
     let start = gpui::point(gpui::px(48.), gpui::px(24.));

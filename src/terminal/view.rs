@@ -29,21 +29,51 @@ impl Gx {
         if let Some(g) = self.term.front_group() {
             g.tree.layout(area, &mut Vec::new(), &mut leaves, &mut dividers);
         }
-        // A little room around each pane when there are several.
-        let inset = if leaves.len() > 1 { 4. * zoom } else { 0. };
+        // Keep the grid dimensions in sync with the inset and the pane header.
+        // Mouse coordinates are captured by the grid itself, below the header.
+        let inset = 4. * zoom;
+        let header_h = 28. * zoom;
+        let padding = 8. * zoom;
+        let mut cards = Vec::new();
         for (id, r) in &mut leaves {
-            *r = crate::shell::Rect { x: r.x + inset, y: r.y + inset, w: (r.w - 2. * inset).max(cell_w), h: (r.h - 2. * inset).max(line_h) };
+            let card = crate::shell::Rect { x: r.x + inset, y: r.y + inset, w: (r.w - 2. * inset).max(0.), h: (r.h - 2. * inset).max(0.) };
+            cards.push((*id, card));
+            *r = crate::shell::Rect { x: card.x + padding, y: card.y + header_h, w: (card.w - 2. * padding).max(cell_w), h: (card.h - header_h - padding).max(line_h) };
             let cols = ((r.w / cell_w).floor() as usize).max(2);
             let rows = ((r.h / line_h).floor() as usize).max(1);
             if let Some(s) = self.term.by_id_mut(*id) {
                 s.logical_cell = (cell_w, line_h);
                 s.resize(cols, rows, (cell_w * scale, line_h * scale));
+                s.refresh_front();
             }
         }
 
         let header = self.render_terminal_header(cx);
         let active = self.term.active_id();
         let mut panes: Vec<gpui::AnyElement> = Vec::new();
+        for (id, r) in cards {
+            if let Some(s) = self.term.by_id(id) {
+                let Identity { icon, name, dir } = identity(s);
+                panes.push(div()
+                    .absolute().left(gpui::px(r.x)).top(gpui::px(r.y))
+                    .w(gpui::px(r.w)).h(gpui::px(r.h))
+                    .rounded(px(8.)).border_1()
+                    .border_color(if active == Some(id) { rgba(0x00000028) } else { rgba(0x00000016) })
+                    .bg(rgb(0xfcfcfd))
+                    .overflow_hidden()
+                    .child(div().h(px(28.)).px(px(9.)).flex().items_center().gap(px(6.))
+                        .text_size(px(11.)).text_color(rgb(MUTED))
+                        .child(crate::ui::line_icon(icon, MUTED))
+                        .child(div().flex_shrink().min_w_0().max_w(px(220.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(INK)).child(name))
+                        .children(dir.map(|d| div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(FAINT)).child(d))))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        this.term.focus_session(id);
+                        this.term.focused = true;
+                        cx.notify();
+                    }))
+                    .into_any_element());
+            }
+        }
         for (id, r) in leaves.clone() {
             panes.push(self.render_terminal_pane(id, r, active == Some(id), cell_w, line_h, font_size, scale, cx));
         }
@@ -79,12 +109,6 @@ impl Gx {
                         crate::shell::Axis::Row => gpui::CursorStyle::ResizeLeftRight,
                         crate::shell::Axis::Column => gpui::CursorStyle::ResizeUpDown,
                     })
-                    .child(
-                        div()
-                            .bg(rgba(0x0000001a))
-                            .when(axis == crate::shell::Axis::Row, |d| d.w(gpui::px(1.)).h_full())
-                            .when(axis == crate::shell::Axis::Column, |d| d.h(gpui::px(1.)).w_full()),
-                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -476,6 +500,7 @@ impl Gx {
                     .when(on, |d| d.bg(rgb(HOVER_BG)))
                     .hover(|d| d.text_color(rgb(INK)))
                     .cursor_pointer()
+                    .child(crate::ui::line_icon(identity(s).icon, MUTED))
                     .children(s.command.as_ref().map(|_| {
                         let color = match (s.exited, s.exit_code) {
                             (false, _) => ACCENT,
@@ -487,7 +512,7 @@ impl Gx {
                     .when(s.remote.is_some() && s.exited, |d| d.child(
                         div().text_size(px(10.)).text_color(rgb(FAINT)).child("Closed"),
                     ))
-                    .child(div().max_w(px(160.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(s.title.clone()))
+                    .child(div().max_w(px(160.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(identity(s).name))
                     // How many panes the tab is split into.
                     .when(panes > 1, |d| d.child(div().text_size(px(10.)).text_color(rgb(FAINT)).child(format!("{panes}"))))
                     .child(
@@ -577,5 +602,211 @@ impl Gx {
                 cx.notify();
             })))
             .into_any_element()
+    }
+}
+
+/// What a pane shows it's running: an icon, a name, and the folder it's in.
+struct Identity {
+    icon: &'static str,
+    name: String,
+    dir: Option<String>,
+}
+
+const GENERIC_ICON: &str = "icons/terminal.svg";
+
+/// Programs that only carry another: what runs inside names itself in the title.
+const CARRIERS: &[&str] = &["ssh", "mosh", "mosh-client", "tmux", "screen", "et"];
+
+/// The program in front of the pane's shell, as the system sees it. The title
+/// is only used where the system can't see in (SSH, tmux) or hasn't looked yet:
+/// a title is whatever a program last wrote, and outlives the program.
+fn identity(s: &Session) -> Identity {
+    let titled = || {
+        let (icon, label) = terminal_identity(&s.title);
+        Identity { icon, name: if label.is_empty() { s.title.clone() } else { label.to_string() }, dir: None }
+    };
+    let Some(f) = s.front().filter(|f| !CARRIERS.contains(&f.name.as_str())) else { return titled() };
+    let (icon, label) = program_identity(&f.name);
+    let dir = f.cwd.as_deref().map(tilde);
+    // An agent's command tab keeps the command as its name.
+    let name = match (&s.command, label) {
+        (Some(_), _) => s.title.clone(),
+        (None, "") => f.name.clone(),
+        (None, label) => label.to_string(),
+    };
+    Identity { icon, name, dir }
+}
+
+/// `~/x` for a folder under home.
+fn tilde(path: &std::path::Path) -> String {
+    if let Some(rest) = crate::platform::home_dir().and_then(|home| path.strip_prefix(home).ok().map(|p| p.to_path_buf())) {
+        return if rest.as_os_str().is_empty() { "~".into() } else { format!("~/{}", rest.display()) };
+    }
+    path.display().to_string()
+}
+
+/// A program's name, as the system gives it: `claude-code` falls back to `claude`.
+fn program_identity(name: &str) -> (&'static str, &'static str) {
+    let name = name.to_ascii_lowercase();
+    match known(&name) {
+        (GENERIC_ICON, _) => name.split_once('-').map(|(head, _)| known(head)).unwrap_or((GENERIC_ICON, "")),
+        found => found,
+    }
+}
+
+/// Identify the program named by a terminal-reported title or launched command.
+/// Unknown programs keep their actual title and the generic terminal icon.
+fn terminal_identity(title: &str) -> (&'static str, &'static str) {
+    let token = title.split_whitespace().find(|part| part.chars().any(|c| c.is_ascii_alphanumeric())).unwrap_or("");
+    let token = token.rsplit(['/', '\\']).next().unwrap_or(token)
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-' && c != '_')
+        .to_ascii_lowercase();
+    known(&token)
+}
+
+fn known(token: &str) -> (&'static str, &'static str) {
+    match token {
+        "codex" => ("terminal-program/codex.svg", "Codex"),
+        "grok" => ("terminal-program/grok.svg", "Grok"),
+        "claude" => ("simple-icons/claude.svg", "Claude Code"),
+        "alacritty" => ("simple-icons/alacritty.svg", ""),
+        "ansible" => ("simple-icons/ansible.svg", ""),
+        "anthropic" => ("simple-icons/anthropic.svg", ""),
+        "apachemaven" => ("simple-icons/apachemaven.svg", ""),
+        "apple" => ("simple-icons/apple.svg", ""),
+        "astro" => ("simple-icons/astro.svg", ""),
+        "bash" => ("simple-icons/gnubash.svg", ""),
+        "brew" => ("simple-icons/homebrew.svg", ""),
+        "bun" => ("simple-icons/bun.svg", ""),
+        "bunx" => ("simple-icons/bun.svg", ""),
+        "c" => ("simple-icons/c.svg", ""),
+        "c++" => ("simple-icons/cplusplus.svg", ""),
+        "cargo" => ("simple-icons/rust.svg", ""),
+        "cc" => ("simple-icons/c.svg", ""),
+        "cloudflare" => ("simple-icons/cloudflare.svg", ""),
+        "cmake" => ("simple-icons/cmake.svg", ""),
+        "cplusplus" => ("simple-icons/cplusplus.svg", ""),
+        "curl" => ("simple-icons/curl.svg", ""),
+        "cursor" => ("simple-icons/cursor.svg", ""),
+        "deno" => ("simple-icons/deno.svg", ""),
+        "django" => ("simple-icons/django.svg", ""),
+        "docker" => ("simple-icons/docker.svg", ""),
+        "docker-compose" => ("simple-icons/docker.svg", ""),
+        "dotnet" => ("simple-icons/dotnet.svg", ""),
+        "electron" => ("simple-icons/electron.svg", ""),
+        "elixir" => ("simple-icons/elixir.svg", ""),
+        "erlang" => ("simple-icons/erlang.svg", ""),
+        "fastapi" => ("simple-icons/fastapi.svg", ""),
+        "ffmpeg" => ("simple-icons/ffmpeg.svg", ""),
+        "figma" => ("simple-icons/figma.svg", ""),
+        "firebase" => ("simple-icons/firebase.svg", ""),
+        "fish" => ("simple-icons/fishshell.svg", ""),
+        "fishshell" => ("simple-icons/fishshell.svg", ""),
+        "flask" => ("simple-icons/flask.svg", ""),
+        "g++" => ("simple-icons/cplusplus.svg", ""),
+        "gem" => ("simple-icons/rubygems.svg", ""),
+        "gemini" => ("simple-icons/googlegemini.svg", ""),
+        "gh" => ("simple-icons/github.svg", ""),
+        "ghostty" => ("simple-icons/ghostty.svg", ""),
+        "git" => ("simple-icons/git.svg", ""),
+        "github" => ("simple-icons/github.svg", ""),
+        "gitlab" => ("simple-icons/gitlab.svg", ""),
+        "glab" => ("simple-icons/gitlab.svg", ""),
+        "gnometerminal" => ("simple-icons/gnometerminal.svg", ""),
+        "gnu" => ("simple-icons/gnu.svg", ""),
+        "gnubash" => ("simple-icons/gnubash.svg", ""),
+        "go" => ("simple-icons/go.svg", ""),
+        "googlecloud" => ("simple-icons/googlecloud.svg", ""),
+        "googlegemini" => ("simple-icons/googlegemini.svg", ""),
+        "gradle" => ("simple-icons/gradle.svg", ""),
+        "homebrew" => ("simple-icons/homebrew.svg", ""),
+        "huggingface" => ("simple-icons/huggingface.svg", ""),
+        "java" => ("simple-icons/openjdk.svg", ""),
+        "javac" => ("simple-icons/openjdk.svg", ""),
+        "javascript" => ("simple-icons/javascript.svg", ""),
+        "jest" => ("simple-icons/jest.svg", ""),
+        "k8s" => ("simple-icons/kubernetes.svg", ""),
+        "kotlin" => ("simple-icons/kotlin.svg", ""),
+        "kubectl" => ("simple-icons/kubernetes.svg", ""),
+        "kubernetes" => ("simple-icons/kubernetes.svg", ""),
+        "laravel" => ("simple-icons/laravel.svg", ""),
+        "linux" => ("simple-icons/linux.svg", ""),
+        "mongodb" => ("simple-icons/mongodb.svg", ""),
+        "mongosh" => ("simple-icons/mongodb.svg", ""),
+        "mvn" => ("simple-icons/apachemaven.svg", ""),
+        "mysql" => ("simple-icons/mysql.svg", ""),
+        "neovim" => ("simple-icons/neovim.svg", ""),
+        "next" => ("simple-icons/nextdotjs.svg", ""),
+        "nextdotjs" => ("simple-icons/nextdotjs.svg", ""),
+        "nginx" => ("simple-icons/nginx.svg", ""),
+        "node" => ("simple-icons/nodedotjs.svg", ""),
+        "node.exe" => ("simple-icons/nodedotjs.svg", ""),
+        "nodedotjs" => ("simple-icons/nodedotjs.svg", ""),
+        "nodejs" => ("simple-icons/nodedotjs.svg", ""),
+        "npm" => ("simple-icons/npm.svg", ""),
+        "npx" => ("simple-icons/npm.svg", ""),
+        "nvidia" => ("simple-icons/nvidia.svg", ""),
+        "nvim" => ("simple-icons/neovim.svg", ""),
+        "ollama" => ("simple-icons/ollama.svg", ""),
+        "openjdk" => ("simple-icons/openjdk.svg", ""),
+        "openrouter" => ("simple-icons/openrouter.svg", ""),
+        "php" => ("simple-icons/php.svg", ""),
+        "pip" => ("simple-icons/python.svg", ""),
+        "pip3" => ("simple-icons/python.svg", ""),
+        "pnpm" => ("simple-icons/pnpm.svg", ""),
+        "postgres" => ("simple-icons/postgresql.svg", ""),
+        "postgresql" => ("simple-icons/postgresql.svg", ""),
+        "psql" => ("simple-icons/postgresql.svg", ""),
+        "pytest" => ("simple-icons/pytest.svg", ""),
+        "python" => ("simple-icons/python.svg", ""),
+        "python3" => ("simple-icons/python.svg", ""),
+        "react" => ("simple-icons/react.svg", ""),
+        "redis" => ("simple-icons/redis.svg", ""),
+        "redis-server" => ("simple-icons/redis.svg", ""),
+        "ruby" => ("simple-icons/ruby.svg", ""),
+        "rubygems" => ("simple-icons/rubygems.svg", ""),
+        "rust" => ("simple-icons/rust.svg", ""),
+        "rustc" => ("simple-icons/rust.svg", ""),
+        "sh" => ("simple-icons/gnubash.svg", ""),
+        "sqlite" => ("simple-icons/sqlite.svg", ""),
+        "supabase" => ("simple-icons/supabase.svg", ""),
+        "svelte" => ("simple-icons/svelte.svg", ""),
+        "swift" => ("simple-icons/swift.svg", ""),
+        "tauri" => ("simple-icons/tauri.svg", ""),
+        "terraform" => ("simple-icons/terraform.svg", ""),
+        "tmux" => ("simple-icons/tmux.svg", ""),
+        "tofu" => ("simple-icons/terraform.svg", ""),
+        "tsc" => ("simple-icons/typescript.svg", ""),
+        "typescript" => ("simple-icons/typescript.svg", ""),
+        "uv" => ("simple-icons/uv.svg", ""),
+        "vercel" => ("simple-icons/vercel.svg", ""),
+        "vim" => ("simple-icons/vim.svg", ""),
+        "vite" => ("simple-icons/vite.svg", ""),
+        "vitest" => ("simple-icons/vitest.svg", ""),
+        "vue" => ("simple-icons/vuedotjs.svg", ""),
+        "vuedotjs" => ("simple-icons/vuedotjs.svg", ""),
+        "wezterm" => ("simple-icons/wezterm.svg", ""),
+        "x" => ("simple-icons/x.svg", ""),
+        "yarn" => ("simple-icons/yarn.svg", ""),
+        "zedindustries" => ("simple-icons/zedindustries.svg", ""),
+        "zsh" => ("simple-icons/zsh.svg", ""),
+        _ => (GENERIC_ICON, ""),
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::terminal_identity;
+
+    #[test]
+    fn resolves_programs_and_aliases_without_matching_directory_names() {
+        assert_eq!(terminal_identity("bun run dev").0, "simple-icons/bun.svg");
+        assert_eq!(terminal_identity("/usr/local/bin/node server.js").0, "simple-icons/nodedotjs.svg");
+        assert_eq!(terminal_identity("✳ Claude Code").1, "Claude Code");
+        assert_eq!(terminal_identity("zsh ~/projects/bun").0, "simple-icons/zsh.svg");
+        assert_eq!(terminal_identity("unknown ~/projects/bun").0, "icons/terminal.svg");
+        assert_eq!(super::program_identity("claude-code").1, "Claude Code");
+        assert_eq!(super::program_identity("npx-cli").0, super::program_identity("npx").0);
+        assert_eq!(super::program_identity("vibe").0, super::GENERIC_ICON);
     }
 }

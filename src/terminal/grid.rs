@@ -245,6 +245,11 @@ pub(super) fn render_pictures(s: &Session, cell_w: f32, line_h: f32, scale: f32,
     }
     let mut shown: Vec<&crate::kitty::Placement> = gfx.placements.iter().filter(|p| p.alt == alt).collect();
     shown.sort_by_key(|p| p.z);
+    // Programs are told a whole number of pixels per cell (see `Session::resize`),
+    // but the cell on screen is the font's advance, a fraction. Pictures are
+    // scaled by the difference, so ones laid side by side by cell, like tiles,
+    // meet without gaps.
+    let (px_w, px_h) = (cell_w / (cell_w * scale).round().max(1.), line_h / (line_h * scale).round().max(1.));
     let (mut below, mut above) = (Vec::new(), Vec::new());
     for p in shown {
         let Some(img) = gfx.images.get(&p.image) else { continue };
@@ -255,9 +260,9 @@ pub(super) fn render_pictures(s: &Session, cell_w: f32, line_h: f32, scale: f32,
         if sw == 0 || sh == 0 {
             continue;
         }
-        let w = if p.cols > 0 { p.cols as f32 * cell_w } else { sw as f32 / scale };
-        let h = if p.rows > 0 { p.rows as f32 * line_h } else { sh as f32 / scale };
-        let top = (row as f32 - fraction) * line_h + p.y_off as f32 / scale;
+        let w = if p.cols > 0 { p.cols as f32 * cell_w } else { sw as f32 * px_w };
+        let h = if p.rows > 0 { p.rows as f32 * line_h } else { sh as f32 * px_h };
+        let top = (row as f32 - fraction) * line_h + p.y_off as f32 * px_h;
         if top + h < 0. || top > rows as f32 * line_h {
             continue;
         }
@@ -278,7 +283,7 @@ pub(super) fn render_pictures(s: &Session, cell_w: f32, line_h: f32, scale: f32,
         let (kx, ky) = (w / sw as f32, h / sh as f32);
         let el = div()
             .absolute()
-            .left(gpui::px(p.col as f32 * cell_w + p.x_off as f32 / scale))
+            .left(gpui::px(p.col as f32 * cell_w + p.x_off as f32 * px_w))
             .top(gpui::px(top))
             .w(gpui::px(w))
             .h(gpui::px(h))
