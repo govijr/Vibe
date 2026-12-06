@@ -3,6 +3,32 @@
 use super::*;
 
 impl Gx {
+    pub(crate) fn float_chat(&mut self, id: u64, cx: &mut Context<Self>) {
+        if !self.chat_tree.contains(id) || self.floating_chats.iter().any(|f| f.id == id) { return; }
+        self.chat_tree = self.chat_tree.clone().remove(id).unwrap_or(shell::Node::Leaf(EMPTY_CHAT));
+        let width = (f32::from(self.pane.size.width) * 0.42).clamp(320., 560.);
+        let height = (f32::from(self.pane.size.height) * 0.65).clamp(260., 620.);
+        let rect = shell::Rect { x: 80. + self.floating_chats.len() as f32 * 24., y: 90. + self.floating_chats.len() as f32 * 24., w: width, h: height };
+        self.floating_chats.push(FloatingChat { id, rect, minimized: false });
+        self.chat_focus = id;
+        cx.notify();
+    }
+
+    pub(crate) fn dock_chat(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.floating_chats.retain(|f| f.id != id);
+        if self.chat_tree == shell::Node::Leaf(EMPTY_CHAT) {
+            self.chat_tree = shell::Node::Leaf(id);
+        } else if !self.chat_tree.contains(id) {
+            let mut ids = Vec::new();
+            self.chat_tree.leaves(&mut ids);
+            let target = if self.chat_tree.contains(self.chat_focus) { self.chat_focus } else { ids[0] };
+            self.chat_tree.split(target, shell::Axis::Row, id);
+        }
+        self.chat_focus = id;
+        let focus = self.split_chats.iter().find(|(i, _)| *i == id).map(|(_, g)| g.read(cx).focus.clone()).unwrap_or_else(|| self.focus.clone());
+        window.focus(&focus);
+        cx.notify();
+    }
     pub(crate) fn run_code(&mut self, cmd: workbench::CodeCmd, cx: &mut Context<Self>) {
         if self.bench.editing_code && self.bench.field_ref().is_none() {
             self.code_cmd(cmd);
@@ -45,7 +71,14 @@ impl Gx {
     /// (its own agent) in this workspace's folder beside or below it.
     pub(crate) fn split_chat(&mut self, axis: shell::Axis, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.add_chat(None, window, cx);
-        self.chat_tree.split(self.chat_focus, axis, id);
+        if self.chat_tree == shell::Node::Leaf(EMPTY_CHAT) {
+            self.chat_tree = shell::Node::Leaf(id);
+        } else {
+            let mut ids = Vec::new();
+            self.chat_tree.leaves(&mut ids);
+            let target = if self.chat_tree.contains(self.chat_focus) { self.chat_focus } else { ids[0] };
+            self.chat_tree.split(target, axis, id);
+        }
         self.show_chat(id, window, cx);
     }
 
@@ -102,7 +135,7 @@ impl Gx {
         if id == 0 || !self.chat_tree.contains(id) {
             return;
         }
-        self.chat_tree = self.chat_tree.clone().remove(id).expect("the workspace chat remains");
+        self.chat_tree = self.chat_tree.clone().remove(id).unwrap_or(shell::Node::Leaf(EMPTY_CHAT));
         if let Some((_, chat)) = self.split_chats.iter().find(|(chat_id, _)| *chat_id == id) {
             chat.update(cx, |chat, _| chat.hide_chat_view());
         }
@@ -122,12 +155,26 @@ impl Gx {
             let Some((_, chat)) = self.split_chats.iter().find(|(chat_id, _)| *chat_id == id) else { return };
             chat.read(cx).focus.clone()
         };
+        // Restoring a floating chat must not replace the selected file or tool.
+        if let Some(floating) = self.floating_chats.iter_mut().find(|f| f.id == id) {
+            floating.minimized = false;
+            self.chat_focus = id;
+            if id == 0 { self.bench.blur(); }
+            window.focus(&focus);
+            cx.notify();
+            return;
+        }
         self.show_conversation_with_tabs();
         if self.bench.doc.is_some() {
             return;
         }
-        if !self.chat_tree.contains(id) {
-            self.chat_tree.split(self.chat_focus, shell::Axis::Row, id);
+        if self.chat_tree == shell::Node::Leaf(EMPTY_CHAT) {
+            self.chat_tree = shell::Node::Leaf(id);
+        } else if !self.chat_tree.contains(id) {
+            let mut ids = Vec::new();
+            self.chat_tree.leaves(&mut ids);
+            let target = if self.chat_tree.contains(self.chat_focus) { self.chat_focus } else { ids[0] };
+            self.chat_tree.split(target, shell::Axis::Row, id);
         }
         self.chat_focus = id;
         window.focus(&focus);
@@ -159,6 +206,12 @@ impl Gx {
             tools = tools.opacity(0.);
         }
         tools
+            .child(self.topbar_icon("navigation-back", "icons/back.svg", false, false)
+                .when(!self.navigation_back, |d| d.opacity(0.3))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::Navigate { back: true }))))
+            .child(self.topbar_icon("navigation-forward", "icons/chevron.svg", false, false)
+                .when(!self.navigation_forward, |d| d.opacity(0.3))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::Navigate { back: false }))))
             .child(self.topbar_icon("history", "icons/clock.svg", history_on, false).on_click(cx.listener(|this, _, _, cx| {
                 cx.emit(shell::ShellEvent::CloseInbox);
                 if !this.on_focused_chat(cx, |g, _| g.toggle_sidebar()) {

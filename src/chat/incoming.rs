@@ -24,6 +24,13 @@ impl Gx {
                 cx.notify();
             }
         }
+        if self.shown {
+            let usage = (self.conv.agent.id().to_string(), crate::agent_usage::reading(self.conv.agent.id(), self.remote_host.is_some()));
+            if self.usage_reading.as_ref() != Some(&usage) {
+                self.usage_reading = Some(usage);
+                cx.notify();
+            }
+        }
         self.tick_code_search(cx);
         self.tick_workbench(cx);
         self.tick_terminal(cx);

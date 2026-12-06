@@ -569,6 +569,18 @@ impl Gx {
     }
 
     pub(crate) fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((id, start, rect)) = self.floating_drag {
+            if ev.dragging() {
+                let (_, _, w, h) = self.pane_rect(window);
+                if let Some(f) = self.floating_chats.iter_mut().find(|f| f.id == id) {
+                    f.rect.x = (rect.x + f32::from(ev.position.x - start.x)).clamp(0., (w - 80.).max(0.));
+                    f.rect.y = (rect.y + f32::from(ev.position.y - start.y)).clamp(35., (h - 40.).max(35.));
+                }
+                cx.notify();
+                return;
+            }
+            self.floating_drag = None;
+        }
         if let Some(side) = self.docks.resizing {
             let (x, y, pane_w, pane_h) = self.pane_rect(window);
             let (mx, my, z) = (f32::from(ev.position.x), f32::from(ev.position.y), self.zoom);
@@ -632,6 +644,7 @@ impl Gx {
     }
 
     pub(crate) fn on_mouse_up(&mut self, ev: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.floating_drag = None;
         if let Some(drag) = self.chat_pane_drag.take() {
             if drag.active {
                 let target = drag.target.or_else(|| self.chat_pane_at(ev.position));

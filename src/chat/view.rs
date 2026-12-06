@@ -27,7 +27,8 @@ impl Render for Gx {
         self.window_size = (f32::from(vp.width), f32::from(vp.height));
         // Drawn in a window in front: whatever finished here has been seen.
         let agent_visible = self.bench.doc.is_none();
-        if agent_visible && self.unread && window.is_window_active() && !self.busy() {
+        let root_floating_visible = self.floating_chats.iter().any(|f| f.id == 0 && !f.minimized);
+        if (agent_visible || root_floating_visible) && !self.floating_chats.iter().any(|f| f.id == 0 && f.minimized) && self.unread && window.is_window_active() && !self.busy() {
             self.unread = false;
             cx.defer_in(window, |this, _, cx| {
                 cx.notify();
@@ -78,7 +79,7 @@ impl Render for Gx {
             leaves.push((0, chat_rect));
         }
         for (id, chat) in &self.split_chats {
-            if chat.read(cx).shown && !leaves.iter().any(|(visible, _)| visible == id) {
+            if chat.read(cx).shown && !leaves.iter().any(|(visible, _)| visible == id) && !self.floating_chats.iter().any(|f| f.id == *id && !f.minimized) {
                 chat.update(cx, |chat, _| chat.hide_chat_view());
             }
         }
@@ -88,11 +89,14 @@ impl Render for Gx {
         } else {
             self.chat_pane_rects.clear();
         }
-        let own_rect = leaves.iter().find(|l| l.0 == 0).map(|l| l.1).unwrap_or(chat_rect);
+        let own_rect = self.floating_chats.iter().find(|f| f.id == 0).map(|f| f.rect).or_else(|| leaves.iter().find(|l| l.0 == 0).map(|l| l.1)).unwrap_or(chat_rect);
         let own_w = own_rect.w;
         // A narrow pane narrows the column, and drops the notes margin once
         // it can't hang beside the column.
         let pane = own_w / z;
+        // The two footer groups have independent anchors. Switch before the
+        // longest labels can meet, including at non-default zoom levels.
+        let footer_compact = pane < (360. + self.model_label().chars().count() as f32 * 7.).max(560.);
         let (content, margin, rail_fits) = chat_columns(pane);
         theme::set_columns(content, margin);
         // Where this pane's split and close buttons end (see `pane_controls`).
@@ -113,18 +117,18 @@ impl Render for Gx {
         let top_pad = (top_pad - chat_top / z).max(48.);
 
         let doc = if let Some(t) = self.active_tool_tab() {
-            Some(self.render_tool_tab(t, own_w / z, own_rect.h / z, window, cx))
+            Some(self.render_tool_tab(t, chat_w / z, chat_body_h / z, window, cx))
         } else {
-            self.render_doc(own_w / z, cx)
+            self.render_doc(chat_w / z, cx)
         };
-        let main = div()
+        // The workspace conversation can float while the workspace itself
+        // renders a file or tool tab. Build both independently.
+        let agent_main = div()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(match doc {
-                Some(doc) => doc,
-                None => div()
+            .child(div()
                     .id("page")
                     .size_full()
                     .overflow_y_scroll()
@@ -137,29 +141,24 @@ impl Render for Gx {
                         format!("turn-in-{}", if self.conv.turns.is_empty() { usize::MAX } else { self.active }),
                         12.,
                     )))
-                    .into_any_element(),
-            })
+                    .into_any_element())
             // Text scrolling up fades out before it reaches the pane's buttons.
-            .when(self.bench.doc.is_none(), |d| {
-                d.child(div().absolute().top_0().left_0().right_0().h(px(controls_end + 4.)).bg(rgb(0xffffff)))
-                    .child(div().absolute().top(px(controls_end + 4.)).left_0().right_0().h(px(16.)).bg(page_fade(180., 0.)))
-            })
-            .when(rail_fits && self.conv.turns.len() > 1 && self.bench.doc.is_none(), |d| {
+            .child(div().absolute().top_0().left_0().right_0().h(px(controls_end + 4.)).bg(rgb(0xffffff)))
+            .child(div().absolute().top(px(controls_end + 4.)).left_0().right_0().h(px(16.)).bg(page_fade(180., 0.)))
+            .when(rail_fits && self.conv.turns.len() > 1, |d| {
                 d.child(div().absolute().left(px(RAIL_X)).top(relative(0.36)).child(self.render_minimap(cx)))
             })
             // Same at the bottom, under the model and mode pickers.
-            .when(self.bench.doc.is_none(), |d| d.child(div().absolute().bottom_0().left_0().right_0().h(px(64.)).bg(linear_gradient(
+            .child(div().absolute().bottom_0().left_0().right_0().h(px(64.)).bg(linear_gradient(
                 180.,
                 linear_color_stop(page_alpha(0.), 0.),
                 linear_color_stop(page_alpha(1.), 0.62),
-            ))))
-            .when(self.bench.doc.is_none(), |d| d.children(self.render_selection_bar(cx)))
+            )))
+            .children(self.render_selection_bar(cx))
             // Run lives bottom left, opposite the pickers. A split chat has
             // its own folder and Run targets, and an open file its own tools.
-            .when(self.active_tool_tab().is_none() && self.bench.doc.is_none(), |d| {
-                d.child(div().absolute().left(px(14.)).bottom(px(12.)).child(self.render_run_controls(cx)))
-            })
-            .when(self.active_tool_tab().is_none() && self.bench.doc.is_none(), |d| d.child(
+            .child(div().absolute().left(px(14.)).bottom(px(12.)).child(self.render_run_controls(footer_compact, pane, cx)))
+            .child(
                 div()
                     .absolute()
                     .right(px(14.))
@@ -167,23 +166,23 @@ impl Render for Gx {
                     .flex()
                     .items_end()
                     .gap_1()
-                    .children(self.render_context_meter())
-                    .children(self.render_mode_picker(cx))
-                    .children(self.render_access_picker(cx))
-                    .child(self.render_model_picker(cx)),
-            ));
-        let main = div().size_full().flex().flex_col().child(main).into_any_element();
+                    .when(!footer_compact, |d| d.children(self.render_context_meter())
+                        .children(self.render_mode_picker(cx))
+                        .children(self.render_access_picker(cx)))
+                    .child(self.render_model_picker(footer_compact, pane, cx)),
+            );
+        let agent_main = div().size_full().flex().flex_col().child(agent_main).into_any_element();
 
         // The chat area: one pane, or the split panes with dividers.
-        let chat_area = if leaves.len() < 2 {
-            div().relative().flex_1().min_h_0().w_full().flex().flex_col().child(main)
-        } else {
+        let mut main = Some(agent_main);
+        let mut doc = doc;
+        let chat_area = {
             let mut area = div().relative().flex_1().min_h_0().w_full();
-            let mut main = Some(main);
             for (id, r) in &leaves {
                 let id = *id;
                 let el = if id == 0 {
-                    main.take().unwrap_or_else(|| div().into_any_element())
+                    if !agent_visible { doc.take().unwrap_or_else(|| div().into_any_element()) }
+                    else { main.take().unwrap_or_else(|| div().into_any_element()) }
                 } else if let Some((_, g)) = self.split_chats.iter().find(|(c, _)| *c == id) {
                     let bounds = Bounds::new(point(gpui::px(pane_x + chat_x + r.x), gpui::px(pane_y + chat_top + r.y)), size(gpui::px(r.w), gpui::px(r.h)));
                     g.update(cx, |g, _| {
@@ -308,6 +307,7 @@ impl Render for Gx {
         if host && agent_visible {
             for (id, r) in &leaves {
                 let id = *id;
+                if id == EMPTY_CHAT { continue; }
                 let y = chat_top + r.y;
                 let top = y.max(0.) + controls_top(y < 1.) * z;
                 let right = pane_w - (chat_x + r.x + r.w) + 10. * z;
@@ -350,6 +350,7 @@ impl Render for Gx {
                         }
                     }))
                     .child(grip)
+                    .child(self.topbar_icon("pane-float", "icons/float-pane.svg", false, false).on_click(cx.listener(move |this, _, _, cx| this.float_chat(id, cx))))
                     .child(split(self, "pane-split-right", "icons/split-right.svg", shell::Axis::Row))
                     .child(split(self, "pane-split-down", "icons/split-down.svg", shell::Axis::Column));
                 el = el.child(self.topbar_icon("pane-close", "icons/close.svg", false, false).on_click(cx.listener(move |this, _, window, cx| {
@@ -366,6 +367,63 @@ impl Render for Gx {
         }
         if pane_controls.is_empty() {
             self.pane_controls_hovered = false;
+        }
+        let mut floating_elements = Vec::new();
+        let mut minimized_index = 0;
+        for floating in self.floating_chats.clone() {
+            let id = floating.id;
+            let label = if id == 0 { self.conv.agent.id().to_string() } else {
+                self.split_chats.iter().find(|(chat_id, _)| *chat_id == id)
+                    .map(|(_, chat)| chat.read(cx).conv.agent.id().to_string()).unwrap_or_else(|| "Agent".into())
+            };
+            if floating.minimized {
+                let bottom = 12. + minimized_index as f32 * 38.;
+                minimized_index += 1;
+                floating_elements.push(div().id(ElementId::NamedInteger("floating-chat-chip".into(), id))
+                    .absolute().right(px(14.)).bottom(px(bottom)).px_3().h(px(30.))
+                    .flex().items_center().gap_2().rounded_md().bg(rgb(0xffffff)).shadow_md()
+                    .text_size(px(11.)).text_color(rgb(INK)).cursor_pointer()
+                    .child(label)
+                    .child(svg().path("icons/maximize.svg").size(px(12.)).text_color(rgb(MUTED)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.show_chat(id, window, cx)))
+                    .into_any_element());
+                continue;
+            }
+            let r = floating.rect;
+            let body = if id == 0 {
+                main.take()
+            } else if let Some((_, chat)) = self.split_chats.iter().find(|(chat_id, _)| *chat_id == id) {
+                chat.update(cx, |g, _| {
+                    g.pane = Bounds::new(point(gpui::px(pane_x + r.x), gpui::px(pane_y + r.y + 34.)), size(gpui::px(r.w), gpui::px((r.h - 34.).max(1.))));
+                    g.shown = true;
+                    g.under_bar = false;
+                    g.zoom = z;
+                    g.appearance = self.appearance;
+                });
+                Some(chat.clone().into_any_element())
+            } else { None };
+            let Some(body) = body else { continue };
+            let title = div().id(ElementId::NamedInteger("floating-title".into(), id))
+                .h(px(34.)).w_full().flex().items_center().px_2().gap_1().cursor(CursorStyle::OpenHand)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.chat_focus = id;
+                    this.floating_drag = Some((id, ev.position, r));
+                    let focus = this.split_chats.iter().find(|(i, _)| *i == id).map(|(_, g)| g.read(cx).focus.clone()).unwrap_or_else(|| this.focus.clone());
+                    window.focus(&focus);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(div().flex_1().pl_1().text_size(px(11.)).text_color(rgb(MUTED)).child(label))
+                .child(self.topbar_icon("float-minimize", "icons/minimize-pane.svg", false, false).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(f) = this.floating_chats.iter_mut().find(|f| f.id == id) { f.minimized = true; }
+                    cx.notify();
+                })))
+                .child(self.topbar_icon("float-dock", "icons/restore.svg", false, false).on_click(cx.listener(move |this, _, window, cx| this.dock_chat(id, window, cx))));
+            floating_elements.push(div().id(ElementId::NamedInteger("floating-chat".into(), id))
+                .absolute().left(px(r.x)).top(px(r.y)).w(px(r.w)).h(px(r.h))
+                .flex().flex_col().rounded_lg().overflow_hidden().bg(rgb(0xffffff)).shadow_lg()
+                .border_1().border_color(rgba(0x00000014)).child(title).child(div().flex_1().min_h_0().child(body))
+                .into_any_element());
         }
         let root = self.with_actions(div(), cx);
         root
@@ -422,5 +480,6 @@ impl Render for Gx {
             .when(self.palette.is_some(), |d| d.child(self.render_palette(cx)))
             .when(self.settings, |d| d.child(self.render_settings(cx)))
             .when(self.shortcuts, |d| d.child(self.render_shortcuts(cx)))
+            .when(host, |d| d.children(floating_elements))
     }
 }

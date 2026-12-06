@@ -139,7 +139,7 @@ impl Gx {
         }
     }
 
-    pub(crate) fn render_model_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_model_picker(&self, compact: bool, pane_width: f32, cx: &mut Context<Self>) -> AnyElement {
         let trigger = div()
             .id("model-trigger")
             .flex()
@@ -152,8 +152,11 @@ impl Gx {
             .text_color(rgb(if self.model_menu { BODY } else { 0xa5a5aa }))
             .hover(|s| s.text_color(rgb(BODY)).bg(rgb(0xf6f6f7)))
             .cursor_pointer()
-            .child(self.model_label())
-            .child(div().text_size(px(9.)).child("⌃"))
+            .when(compact, |d| d
+                .flex_none()
+                .child(svg().path("icons/brain.svg").size(px(15.)).flex_none().text_color(rgb(if self.model_menu { BODY } else { MUTED })))
+                .child("Agent"))
+            .when(!compact, |d| d.child(self.model_label()).child(div().text_size(px(9.)).child("⌃")))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.model_menu = !this.model_menu;
                 this.dismiss_sidebar();
@@ -162,10 +165,48 @@ impl Gx {
 
         let mut col = div().flex().flex_col().items_end().gap_1p5();
         if let Some((f, _)) = &self.flash {
-            col = col.child(div().max_w(px(320.)).text_size(px(11.5)).text_color(rgb(MUTED)).child(f.clone()));
+            col = col.child(div().max_w(px(320_f32.min((pane_width - 28.).max(120.)))).text_size(px(11.5)).text_color(rgb(MUTED)).child(f.clone()));
         }
         if self.model_menu {
             let mut list = div().id("model-list").flex().flex_col().max_h(px(420.)).overflow_y_scroll();
+            if compact {
+                list = list.child(div().px_2().pt_1().pb_1().text_size(px(10.5)).text_color(rgb(MUTED))
+                    .overflow_hidden().whitespace_nowrap().text_ellipsis().child(self.model_label()));
+                if let Some((used, size)) = self.conv.context.filter(|(_, size)| *size > 0) {
+                    let percent = (used as f64 * 100. / size as f64).round();
+                    list = list.child(div().px_2().pb_1().text_size(px(10.5)).text_color(rgb(FAINT)).child(format!("{percent}% context used")));
+                }
+                if self.mode_name().is_some() {
+                    list = list.child(div().px_2().pt_2().pb_1().text_size(px(10.5)).text_color(rgb(FAINT)).child("Mode"));
+                    for (i, mode) in self.conv.modes.iter().enumerate() {
+                        let selected = self.conv.mode.as_deref() == Some(mode.value.as_str());
+                        let value = mode.value.clone();
+                        list = list.child(menu_row(ElementId::NamedInteger("compact-mode".into(), i as u64), selected)
+                            .flex().justify_between().gap_2()
+                            .child(mode.name.clone()).child(div().text_color(rgb(ACCENT)).child(if selected { "✓" } else { "" }))
+                            .on_click(cx.listener(move |this, _, _, cx| { this.set_mode(value.clone()); cx.notify(); })));
+                    }
+                }
+                if self.access_applies() {
+                    list = list.child(div().px_2().pt_2().pb_1().text_size(px(10.5)).text_color(rgb(FAINT)).child("Access"));
+                    for (i, access) in crate::access::Access::ALL.into_iter().enumerate() {
+                        let selected = self.conv.access == access;
+                        list = list.child(menu_row(ElementId::NamedInteger("compact-access".into(), i as u64), selected)
+                            .flex().flex_col().gap_0p5()
+                            .child(div().flex().justify_between().gap_2()
+                                .child(div().text_color(rgb(if access == crate::access::Access::Full { DANGER } else { INK })).child(access.label()))
+                                .child(div().text_color(rgb(ACCENT)).child(if selected { "✓" } else { "" })))
+                            .child(div().text_size(px(10.5)).text_color(rgb(MUTED)).child(access.description()))
+                            .on_click(cx.listener(move |this, _, _, cx| { this.set_access(access); cx.notify(); })));
+                    }
+                    let is_default = self.project_access() == self.conv.access;
+                    list = list.child(menu_row("compact-access-default".into(), false)
+                        .text_color(rgb(if is_default { FAINT } else { ACCENT }))
+                        .child(if is_default { "Current access is the project default" } else { "Use current access for new conversations" })
+                        .on_click(cx.listener(move |this, _, _, cx| { if !is_default { this.set_project_access(); } cx.notify(); })));
+                }
+                list = list.child(div().mx_2().my_1p5().h(px(1.)).bg(rgba(0x0000000f)));
+            }
             list = list.child(div().px_2().pt_1().pb_1().text_size(px(10.5)).text_color(rgb(FAINT)).child("Agent"));
             for (i, agent) in Agent::all().into_iter().enumerate() {
                 let installed = self.remote_host.is_some() || agent.installed();
@@ -261,7 +302,7 @@ impl Gx {
             col = col.child(fade_in(
                 menu_panel()
                     .id("model-menu")
-                    .w(px(280.))
+                    .w(px(280_f32.min((pane_width - 28.).max(120.))))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.model_menu = false;
                         cx.notify();
@@ -270,7 +311,49 @@ impl Gx {
                 "model-menu-in".into(),
             ));
         }
-        col.child(trigger).into_any_element()
+        let reading = self.usage_reading.as_ref().filter(|(id, _)| id == self.conv.agent.id()).map(|(_, reading)| reading);
+        let windows = match reading {
+            Some(crate::agent_usage::Reading::Ready(windows)) => Some(windows),
+            _ => None,
+        };
+        // The most constrained reported window is the useful aggregate: it
+        // tells you when any limit will run out without averaging unlike periods.
+        let remaining = windows.and_then(|windows| windows.iter().map(|w| w.left).min());
+        let mut indicator = div().id("agent-usage-indicator").relative().size(px(24.))
+            .flex().items_center().justify_center()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.usage_hovered != *hovered {
+                    this.usage_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .child(div().size(px(15.)).rounded_full().border_1().border_color(rgb(0xd9d9dd))
+                .when_some(remaining, |d, remaining| d.child(
+                    svg().path(SharedString::from(format!("usage-ring/{remaining}.svg"))).size(px(13.)).text_color(rgb(MUTED))
+                )));
+        if self.usage_hovered {
+            let mut card = div().flex().flex_col().gap(px(3.)).w(px(150.))
+                .px_2().py_1p5().rounded_md().bg(rgb(0xffffff))
+                .border_1().border_color(rgba(0x00000012)).shadow_lg()
+                .text_size(px(10.5));
+            if let Some(windows) = windows {
+                card = card.child(div().text_color(rgb(FAINT)).child("Lowest remaining"));
+                for window in windows {
+                    card = card.child(div().flex().justify_between().gap_2()
+                        .child(div().text_color(rgb(MUTED)).child(window.label.clone()))
+                        .child(div().text_color(rgb(INK)).child(format!("{}% left", window.left))));
+                }
+            } else {
+                let message = if matches!(reading, Some(crate::agent_usage::Reading::Loading)) {
+                    "Loading usage…"
+                } else { "Usage unavailable" };
+                card = card.child(div().text_color(rgb(MUTED)).child(message));
+            }
+            indicator = indicator.child(div().absolute().bottom(px(24.))
+                .when(compact, |d| d.right_0()).when(!compact, |d| d.left_0())
+                .pb_1().child(card));
+        }
+        col.child(div().flex().items_center().gap_1().child(indicator).child(trigger)).into_any_element()
     }
 
     /// `title_w`: with a side panel open, the width of the chat column, in
@@ -343,14 +426,8 @@ impl Gx {
             .child(div().absolute().top(px(38.)).left(gpui::px(fade.0)).w(gpui::px(fade.1)).h(px(22.)).bg(page_fade(180., 0.)))
             // History, the inbox, search and a new chat, beside the traffic lights; they
             // act on the chat pane with the keyboard.
-            .child(div().flex_1().min_w(gpui::px(if lights { LIGHTS_W } else { 8. }) + if tools { px(5. * 24. + 4. * 2. + 12.) } else { px(0.) }))
+            .child(div().flex_1().min_w(gpui::px(if lights { LIGHTS_W } else { 8. }) + if tools { px(7. * 24. + 6. * 2. + 12.) } else { px(0.) }))
             .when(tools, |d| d.child(self.render_chat_tools(self.focused_chat_sidebar(cx), lights, hide_icons, cx)))
-            .child(self.topbar_icon("navigation-back", "icons/back.svg", false, false)
-                .when(!self.navigation_back, |d| d.opacity(0.3))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::Navigate { back: true }))))
-            .child(self.topbar_icon("navigation-forward", "icons/chevron.svg", false, false)
-                .when(!self.navigation_forward, |d| d.opacity(0.3))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::Navigate { back: false }))))
             // The workspace picker.
             .child(switcher)
             .child(

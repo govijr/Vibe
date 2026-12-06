@@ -25,6 +25,8 @@ enum Job {
     Diff { turn: usize, from: String, to: String, files: Vec<FileChange> },
     Undo { turn: usize, session: String, target: String },
     Redo { turn: usize, session: String, to: String },
+    DiscardTurn { before: String, files: Vec<(String, String)> },
+    DiscardLine { turn: usize, before: String, displayed: String, path: String, old: Option<usize>, new: Option<usize>, insertion: usize },
     Load { session: String },
     /// A Redo that no longer makes sense (new work happened since the undo).
     Forget { session: String, turn: usize },
@@ -36,6 +38,8 @@ enum Done {
     Diff { turn: usize, files: Vec<(FileChange, String)> },
     Undone { turn: usize, result: Result<String, String> },
     Redone { turn: usize, result: Result<(), String> },
+    Discarded { result: Result<(), String> },
+    LineDiscarded { turn: usize, path: String, result: Result<(String, String, Vec<FileChange>), String> },
     Loaded { kept: HashMap<(usize, Side), String>, files: HashMap<usize, Vec<FileChange>> },
     Nothing,
 }
@@ -110,6 +114,11 @@ fn run(store: &Store, job: Job, befores: &mut HashMap<usize, String>) -> Done {
             }
             Done::Redone { turn, result }
         }
+        Job::DiscardTurn { before, files } => Done::Discarded { result: store.discard_turn(&before, &files) },
+        Job::DiscardLine { turn, before, displayed, path, old, new, insertion } => {
+            let result = store.discard_line(&before, &displayed, &path, old, new, insertion);
+            Done::LineDiscarded { turn, path, result }
+        }
         Job::Load { session } => {
             let kept = store.list(&session).unwrap_or_default();
             let files = kept
@@ -141,6 +150,7 @@ pub(crate) struct Checkpoints {
     /// Undo or Redo clicked once on this turn; a second click before the
     /// time runs out does it.
     armed: Option<(usize, Instant)>,
+    discard_armed: Option<(usize, Instant)>,
     /// Said to the agent with the next prompt: the files changed under it.
     note: Option<String>,
 }
@@ -256,6 +266,32 @@ impl Gx {
         self.checkpoint_job(job);
     }
 
+    pub(crate) fn discard_turn_changes(&mut self, turn: usize) {
+        if self.busy() { self.show_flash(self.wait_message()); return; }
+        if !self.discard_turn_armed(turn) {
+            self.checkpoints.discard_armed = Some((turn, Instant::now() + CONFIRM_FOR));
+            wake::poke();
+            return;
+        }
+        self.checkpoints.discard_armed = None;
+        let Some(c) = self.conv.turns.get(turn).map(|t| &t.checkpoint) else { return };
+        let Some(before) = c.before.clone() else { return };
+        let Some(Doc::TurnDiff(diff)) = &self.bench.doc else { return };
+        if diff.turn != turn { return; }
+        let files = diff.files.iter().zip(&diff.displayed).map(|((change, _), displayed)| (change.path.clone(), displayed.clone())).collect();
+        self.checkpoint_job(Job::DiscardTurn { before, files });
+    }
+
+    pub(crate) fn discard_turn_line(&mut self, turn: usize, path: String, displayed: String, old: Option<usize>, new: Option<usize>, insertion: usize) {
+        if self.busy() { self.show_flash(self.wait_message()); return; }
+        let Some(before) = self.conv.turns.get(turn).and_then(|t| t.checkpoint.before.clone()) else { return };
+        self.checkpoint_job(Job::DiscardLine { turn, before, displayed, path, old, new, insertion });
+    }
+
+    pub(crate) fn discard_turn_armed(&self, turn: usize) -> bool {
+        self.checkpoints.discard_armed.is_some_and(|(t, until)| t == turn && Instant::now() < until)
+    }
+
     pub(crate) fn checkpoint_armed(&self, t: usize) -> bool {
         self.checkpoints.armed.is_some_and(|(turn, until)| turn == t && Instant::now() < until)
     }
@@ -298,6 +334,10 @@ impl Gx {
                 next = Some(next.map_or(until - now, |n: Duration| n.min(until - now)));
             }
         }
+        if let Some((_, until)) = self.checkpoints.discard_armed {
+            if now >= until { self.checkpoints.discard_armed = None; changed = true; }
+            else { next = Some(next.map_or(until - now, |n: Duration| n.min(until - now))); }
+        }
         (changed, next)
     }
 
@@ -329,7 +369,8 @@ impl Gx {
                 if files.is_empty() {
                     self.show_flash("This turn didn't change any files");
                 } else {
-                    self.show_turn_diff(TurnDiff { turn, files, selected: 0 });
+                    let displayed = vec![self.conv.turns.get(turn).and_then(|t| t.checkpoint.after.clone()).unwrap_or_default(); files.len()];
+                    self.show_turn_diff(TurnDiff { turn, files, selected: 0, displayed });
                 }
             }
             Done::Undone { turn, result } => match result {
@@ -359,6 +400,36 @@ impl Gx {
                     self.show_flash("Changes are back");
                 }
                 Err(e) => self.show_flash(format!("Couldn't redo: {e}")),
+            },
+            Done::Discarded { result } => match result {
+                Ok(()) => {
+                    self.checkpoints.note = Some("(Note from Vibe: I discarded changes from an earlier turn. Read affected files again.)".into());
+                    self.files_changed_on_disk(cx);
+                    self.show_flash("Turn changes discarded");
+                }
+                Err(e) => self.show_flash(format!("Couldn't discard turn: {e}")),
+            },
+            Done::LineDiscarded { turn, path, result } => match result {
+                Ok((snapshot, text, changes)) => {
+                    if let Some(Doc::TurnDiff(d)) = &mut self.bench.doc {
+                        if d.turn == turn {
+                            if let Some(i) = d.files.iter().position(|(c, _)| c.path == path) {
+                                if let Some(f) = changes.into_iter().next() {
+                                    d.files[i] = (Change { path: f.path, status: f.status, staged: false, added: f.added, removed: f.removed }, wb::parse_diff(&text));
+                                    d.displayed[i] = snapshot;
+                                } else {
+                                    d.files.remove(i); d.displayed.remove(i);
+                                    d.selected = d.selected.min(d.files.len().saturating_sub(1));
+                                }
+                            }
+                        }
+                    }
+                    if matches!(&self.bench.doc, Some(Doc::TurnDiff(d)) if d.files.is_empty()) { self.bench.doc = None; }
+                    self.refresh_file_tree(cx);
+                    self.checkpoints.note = Some("(Note from Vibe: I discarded a line from an earlier turn. Read affected files again.)".into());
+                    self.show_flash("Line change discarded");
+                }
+                Err(e) => self.show_flash(format!("Couldn't discard line: {e}")),
             },
             Done::Loaded { kept, files } => {
                 for (t, turn) in self.conv.turns.iter_mut().enumerate() {

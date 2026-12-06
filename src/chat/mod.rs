@@ -81,6 +81,15 @@ pub(crate) struct ChatPaneDrag {
     pub(crate) active: bool,
 }
 
+#[derive(Clone)]
+pub(crate) struct FloatingChat {
+    pub(crate) id: u64,
+    pub(crate) rect: shell::Rect,
+    pub(crate) minimized: bool,
+}
+
+pub(crate) const EMPTY_CHAT: u64 = u64::MAX;
+
 pub(crate) struct Gx {
     /// The conversation itself: the agent, its settings and the transcript.
     pub(crate) conv: engine::Conversation,
@@ -96,6 +105,8 @@ pub(crate) struct Gx {
     pub(crate) pane: Bounds<Pixels>,
     /// Whether this pane has the keyboard, and whether there are others.
     pub(crate) pane_focused: bool,
+    pub(crate) usage_reading: Option<(String, crate::agent_usage::Reading)>,
+    pub(crate) usage_hovered: bool,
     pub(crate) navigation_back: bool,
     pub(crate) navigation_forward: bool,
     pub(crate) pane_multi: bool,
@@ -170,6 +181,7 @@ pub(crate) struct Gx {
     pub(crate) palette: Option<panels::Palette>,
     pub(crate) query: Editor,
     pub(crate) settings: bool,
+    pub(crate) settings_section: usize,
     /// The Extensions panel, shown in the settings overlay's place.
     pub(crate) exts: extensions::Panel,
     pub(crate) ext_panels: ext_panel::Panels,
@@ -215,6 +227,8 @@ pub(crate) struct Gx {
     pub(crate) split_chats: Vec<(u64, gpui::Entity<Gx>)>,
     /// Visible panes in the Agent tab, including the workspace conversation (0).
     pub(crate) chat_tree: shell::Node,
+    pub(crate) floating_chats: Vec<FloatingChat>,
+    pub(crate) floating_drag: Option<(u64, gpui::Point<Pixels>, shell::Rect)>,
     pub(crate) chat_focus: u64,
     pub(crate) next_chat: u64,
     /// Whether this view holds the keyboard, read each frame.
