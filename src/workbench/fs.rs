@@ -237,11 +237,14 @@ pub(super) fn remote_file_change(change: &FileChange) -> Result<String, String> 
             "if [ -e {file} ] || [ -L {file} ]; then echo 'An item with that name already exists.' >&2; exit 1; fi\nset -C; : > {file}"
         ),
         FileChange::Delete(_) => format!("rm -rf {file}"),
-        FileChange::Rename { from, to } => {
-            if parent_path(from) != parent_path(to) {
-                return Err("Rename keeps the item in its current folder.".into());
-            }
+        FileChange::Rename { from: _, to } => {
             let destination = entry_path(to)?;
+            let mut dest_parent = parent_path(to);
+            while !dest_parent.is_empty() {
+                let dir = entry_path(dest_parent)?;
+                guards.push_str(&format!("[ -d {dir} ] && [ ! -L {dir} ] || exit 1\n"));
+                dest_parent = parent_path(dest_parent);
+            }
             format!(r#"
                 if [ -e {destination} ] || [ -L {destination} ]; then
                     echo 'An item with that name already exists.' >&2
@@ -260,6 +263,43 @@ pub(super) fn remote_file_change(change: &FileChange) -> Result<String, String> 
         }
     };
     Ok(format!("{guards}{operation}"))
+}
+
+/// Copy an external item without following symlinks or replacing existing items.
+pub(super) fn import_local(dir: &Directory, source: &Path, folder: &str) -> Result<(), String> {
+    if dir.host.is_some() { return Err("Importing files into a remote workspace is not supported yet.".into()); }
+    let name = source.file_name().and_then(|n| n.to_str()).ok_or("Invalid file name.")?;
+    let relative = named_child(folder, name)?;
+    let destination = dir.local_entry(&relative)?;
+    fn copy(source: &Path, destination: &Path) -> std::io::Result<()> {
+        let metadata = std::fs::symlink_metadata(source)?;
+        if metadata.is_symlink() { return Err(std::io::Error::other("Symlinks cannot be imported.")); }
+        if metadata.is_dir() {
+            std::fs::create_dir(destination)?;
+            let result = (|| {
+                for entry in std::fs::read_dir(source)? {
+                    let entry = entry?;
+                    copy(&entry.path(), &destination.join(entry.file_name()))?;
+                }
+                Ok(())
+            })();
+            if result.is_err() { let _ = std::fs::remove_dir_all(destination); }
+            result
+        } else if metadata.is_file() {
+            let mut input = std::fs::File::open(source)?;
+            let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(destination)?;
+            let result = std::io::copy(&mut input, &mut output).map(|_| ());
+            if result.is_err() { let _ = std::fs::remove_file(destination); }
+            result
+        } else { Err(std::io::Error::other("Only files and folders can be imported.")) }
+    }
+    let canonical_source = source.canonicalize().map_err(|e| e.to_string())?;
+    if destination.parent().is_some_and(|p| p.starts_with(&canonical_source)) {
+        return Err("Cannot copy a folder into itself.".into());
+    }
+    copy(source, &destination).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists {
+        format!("An item named “{name}” already exists.")
+    } else { e.to_string() })
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

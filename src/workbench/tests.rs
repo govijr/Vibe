@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn dropped_items_copy_without_overwriting_and_tree_items_move() {
+    let base = std::env::temp_dir().join(format!("gx-drop-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("project");
+    let external = base.join("external");
+    std::fs::create_dir_all(root.join("folder")).unwrap();
+    std::fs::create_dir_all(external.join("nested")).unwrap();
+    std::fs::write(external.join("nested/file.txt"), "original").unwrap();
+    let dir = Directory { path: root.clone(), host: None };
+    import_local(&dir, &external.join("nested"), "folder").unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("folder/nested/file.txt")).unwrap(), "original");
+    assert!(import_local(&dir, &external.join("nested"), "folder").is_err());
+    assert!(import_local(&dir, &root.join("folder"), "folder").is_err());
+    dir.change_local(&FileChange::Rename { from: "folder/nested".into(), to: "nested".into() }).unwrap();
+    assert!(root.join("nested/file.txt").exists());
+    assert!(!root.join("folder/nested").exists());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn remote_listing_adds_folders_and_drops_deleted_files() {
     let output = b"src/main.rs\0src/gone.rs\0README.md\0empty/\0\0src/gone.rs\0";
     let listing = parse_remote_listing(output, 100);
@@ -242,8 +262,11 @@ fn remote_file_commands_quote_names_and_protect_existing_items() {
     assert!(!run(FileChange::Create { path: from.clone(), directory: false }));
     assert!(run(FileChange::Rename { from, to: to.clone() }));
     assert_eq!(std::fs::read_to_string(root.join(&to)).unwrap(), "original");
+    assert!(run(FileChange::Rename { from: to.clone(), to: "moved.txt".into() }));
+    assert_eq!(std::fs::read_to_string(root.join("moved.txt")).unwrap(), "original");
     assert!(run(FileChange::Delete(folder.into())));
     assert!(!root.join(&to).exists());
+    std::fs::remove_file(root.join("moved.txt")).unwrap();
     std::fs::remove_dir(&root).unwrap();
 }
 

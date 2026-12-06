@@ -2,6 +2,7 @@
 //! of the one picked, from the turn's checkpoints.
 
 use super::*;
+use crate::ui::DANGER;
 
 impl Gx {
     /// Open `diff` in the main pane, in place of the conversation.
@@ -30,6 +31,11 @@ impl Gx {
             .child(div().text_size(px(11.5)).text_color(rgb(MUTED)).child(format!("{count} file{}", if count == 1 { "" } else { "s" })))
             .child(counts(added, removed))
             .child(div().flex_1())
+            .child(div().id("discard-turn-diff").px_2().py_1().rounded_md().cursor_pointer()
+                .text_size(px(11.5)).text_color(rgb(if self.discard_turn_armed(diff.turn) { DANGER } else { MUTED }))
+                .hover(|s| s.bg(rgb(HOVER_BG)))
+                .child(if self.discard_turn_armed(diff.turn) { "Discard turn? Click again" } else { "Discard turn changes" })
+                .on_click(cx.listener({ let turn = diff.turn; move |this, _, _, cx| { this.discard_turn_changes(turn); cx.notify(); } })))
             .child(icon_button("turn-diff-close", "✕").on_click(cx.listener(|this, _, _, cx| {
                 this.close_doc();
                 cx.notify();
@@ -99,7 +105,7 @@ impl Gx {
         let body = if lines.is_empty() && change.added + change.removed == 0 {
             empty_state("A binary file, or only its permissions changed.", None)
         } else {
-            self.render_diff_view(lines, &lang_for(&change.path), width, cx)
+            self.render_diff_view(lines, &lang_for(&change.path), width, Some((diff.turn, change.path.clone(), diff.displayed[diff.selected].clone())), cx)
         };
         div()
             .size_full()

@@ -66,6 +66,15 @@ impl Gx {
             .flex()
             .flex_col()
             .bg(rgb(0xffffff))
+            .when(tab == Tab::Files, |pane| pane
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    this.import_dropped_paths(paths.paths(), String::new(), cx);
+                    cx.stop_propagation();
+                }))
+                .on_drop(cx.listener(|this, item: &DraggedTreeItem, _, cx| {
+                    this.move_tree_item(&item.path, "", cx);
+                    cx.stop_propagation();
+                })))
             .when(inset, |d| d.pt(px(38.)))
             .child(header)
             // Switching tab, or opening a file, swings the new view in.
@@ -763,6 +772,9 @@ impl Gx {
         for (i, (node, depth)) in rows.into_iter().enumerate() {
             let path = node.path.clone();
             let menu_path = path.clone();
+            let drag_path = path.clone();
+            let drop_folder = if node.dir { path.clone() } else { parent_path(&path).to_string() };
+            let external_folder = drop_folder.clone();
             let is_dir = node.dir;
             let open = is_dir && b.dirs_open.contains(&node.path);
             let mark: Option<(&str, u32)> = if is_dir {
@@ -788,6 +800,17 @@ impl Gx {
                     .when(showing == Some(node.path.as_str())
                         || b.file_menu.as_ref().is_some_and(|menu| menu.path == node.path), |d| d.bg(rgb(0xf0f0f2)))
                     .hover(|s| s.bg(rgb(HOVER_BG)))
+                    .drag_over::<DraggedTreeItem>(|s, _, _, _| s.bg(rgba(0x4a6cf726)))
+                    .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgba(0x4a6cf726)))
+                    .on_drag(DraggedTreeItem { path: drag_path }, |item, _, _, cx| cx.new(|_| item.clone()))
+                    .on_drop(cx.listener(move |this, item: &DraggedTreeItem, _, cx| {
+                        this.move_tree_item(&item.path, &drop_folder, cx);
+                        cx.stop_propagation();
+                    }))
+                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                        this.import_dropped_paths(paths.paths(), external_folder.clone(), cx);
+                        cx.stop_propagation();
+                    }))
                     .cursor_pointer()
                     .map(|d| {
                         if is_dir {

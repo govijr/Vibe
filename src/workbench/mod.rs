@@ -36,7 +36,7 @@ use std::{
 use gpui::{
     div, prelude::*, relative, svg, AnyElement, Context, ElementId, FontStyle, FontWeight, HighlightStyle,
     Hsla, InteractiveText, MouseButton, MouseDownEvent, ScrollHandle, SharedString, StrikethroughStyle,
-    StyledText,
+    StyledText, ExternalPaths,
 };
 
 use crate::{
@@ -57,6 +57,16 @@ pub(crate) use turn_diff::counts as diff_counts;
 use tree::*;
 pub(crate) use tree::media_kind_for;
 use widgets::*;
+
+#[derive(Clone)]
+struct DraggedTreeItem { path: String }
+
+impl gpui::Render for DraggedTreeItem {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().px_3().py_1().rounded_md().bg(rgb(0xffffff)).shadow_lg()
+            .text_size(px(12.)).child(file_name(&self.path).to_string())
+    }
+}
 
 pub(crate) const ADD_FG: u32 = 0x2d6a3e;
 pub(crate) const DEL_FG: u32 = 0x9b2c2c;
@@ -313,6 +323,7 @@ pub struct TurnDiff {
     pub turn: usize,
     pub files: Vec<(Change, Vec<DiffLine>)>,
     pub selected: usize,
+    pub displayed: Vec<String>,
 }
 
 #[derive(Default)]

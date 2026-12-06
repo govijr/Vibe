@@ -74,7 +74,7 @@ impl Gx {
                             cx.notify();
                         }))
                     });
-                self.render_diff_view(lines, &lang_for(&path), width, cx)
+                self.render_diff_view(lines, &lang_for(&path), width, None, cx)
             }
             Doc::File => {
                 let v = b.file.viewing.as_ref()?;
@@ -119,7 +119,11 @@ impl Gx {
         if staged_note.is_some() {
             header = header.child(close);
         }
-        let mut col = div().size_full().flex().flex_col().pt(px(38.)).bg(rgb(0xffffff))
+        let mut col = div().id("editor-drop-target").size_full().flex().flex_col().pt(px(38.)).bg(rgb(0xffffff))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.import_dropped_paths(paths.paths(), String::new(), cx);
+                cx.stop_propagation();
+            }))
             .when(staged_note.is_some() && (b.files().next().is_some() || self.docks.tabbed.iter().any(|t| self.tool_open(*t))), |d| d.child(
                 div().h(px(36.)).flex().flex_none().border_b_1().border_color(rgba(0x0000000d))
                     .child(self.render_file_tabs(false, cx)),
@@ -253,7 +257,7 @@ impl Gx {
         })
     }
 
-    pub(super) fn render_diff_view(&self, lines: &[DiffLine], lang: &str, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_diff_view(&self, lines: &[DiffLine], lang: &str, width: f32, revert: Option<(usize, String, String)>, cx: &mut Context<Self>) -> AnyElement {
         if lines.is_empty() {
             return empty_state("No differences to show.", None);
         }
@@ -265,8 +269,28 @@ impl Gx {
         let list = gpui::uniform_list(
             "doc-diff",
             count,
-            cx.processor(move |_: &mut Gx, range: std::ops::Range<usize>, _, _| {
-                range.filter_map(|i| rows.get(i)).map(|row| diff_row(row, &lang, width, content_width, offset)).collect::<Vec<_>>()
+            cx.processor(move |_: &mut Gx, range: std::ops::Range<usize>, _, cx| {
+                range.filter_map(|i| rows.get(i).map(|row| {
+                    let rendered = diff_row(row, &lang, width, content_width, offset);
+                    let Some((turn, path, displayed)) = &revert else { return rendered };
+                    let DiffRow::Sides { old, new } = row else { return rendered };
+                    let old_number = old.as_ref().filter(|c| c.kind == LineKind::Del).map(|c| c.number);
+                    let new_number = new.as_ref().filter(|c| c.kind == LineKind::Add).map(|c| c.number);
+                    if old_number.is_none() && new_number.is_none() { return rendered; }
+                    let insertion = rows.iter().skip(i + 1).find_map(|r| match r { DiffRow::Sides { new: Some(c), .. } => Some(c.number.saturating_sub(1)), _ => None })
+                        .or_else(|| rows[..i].iter().rev().find_map(|r| match r { DiffRow::Sides { new: Some(c), .. } => Some(c.number), _ => None })).unwrap_or(0);
+                    let (turn, path, displayed) = (*turn, path.clone(), displayed.clone());
+                    div().relative().child(rendered).child(
+                        div().id(ElementId::NamedInteger("discard-diff-line".into(), i as u64))
+                            .absolute().left(px(width / 2. - 20.)).top_0().w(px(20.)).h(px(22.))
+                            .flex().items_center().justify_center().cursor_pointer().rounded_md()
+                            .bg(rgb(HOVER_BG)).text_color(rgb(INK)).child("←")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.discard_turn_line(turn, path.clone(), displayed.clone(), old_number, new_number, insertion);
+                                cx.notify();
+                            }))
+                    ).into_any_element()
+                })).collect::<Vec<_>>()
             }),
         )
         .track_scroll(self.bench.diff_scroll.clone())

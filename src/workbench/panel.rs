@@ -256,6 +256,8 @@ impl Gx {
         if old_path.is_some_and(|path| !self.save_tabs_before_change(Some(path))) {
             if edit.is_some() {
                 self.bench.file_error = Some("Save the open file before renaming it.".into());
+            } else {
+                self.set_notice("Save the open file before moving it.");
             }
             cx.notify();
             return;
@@ -320,6 +322,11 @@ impl Gx {
                 self.bench.dirs_open = self.bench.dirs_open.drain().map(|path| {
                     if path_within(&path, &from) { remap(&path) } else { path }
                 }).collect();
+                let mut parent = parent_path(&to);
+                while !parent.is_empty() {
+                    self.bench.dirs_open.insert(parent.to_string());
+                    parent = parent_path(parent);
+                }
                 for file in self.bench.files_mut() {
                     if let Some(v) = file.viewing.as_mut().filter(|v| path_within(&v.path, &from)) {
                         v.path = remap(&v.path);
@@ -342,6 +349,45 @@ impl Gx {
             }
         }
         self.refresh_file_tree(cx);
+    }
+
+    pub(super) fn move_tree_item(&mut self, from: &str, folder: &str, cx: &mut Context<Self>) {
+        if path_within(folder, from) { self.set_notice("Cannot move a folder into itself."); cx.notify(); return; }
+        match named_child(folder, file_name(from)) {
+            Ok(to) if to == from => {},
+            Ok(to) => self.apply_file_change(FileChange::Rename { from: from.into(), to }, None, cx),
+            Err(error) => { self.set_notice(error); cx.notify(); }
+        }
+    }
+
+    pub(super) fn import_dropped_paths(&mut self, paths: &[PathBuf], folder: String, cx: &mut Context<Self>) {
+        if self.bench.file_busy { self.set_notice("Please wait for the current file operation."); cx.notify(); return; }
+        self.bench.file_busy = true;
+        let dir = Directory::from_view(self);
+        let paths = paths.to_vec();
+        cx.spawn(async move |this, cx| {
+            let source = dir.clone();
+            let (count, errors) = cx.background_executor().spawn(async move {
+                let mut count = 0;
+                let mut errors = Vec::new();
+                for path in paths {
+                    match import_local(&dir, &path, &folder) {
+                        Ok(()) => count += 1,
+                        Err(error) => errors.push(format!("{}: {error}", path.display())),
+                    }
+                }
+                (count, errors)
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                if Directory::from_view(this) != source { return; }
+                this.bench.file_busy = false;
+                if errors.is_empty() { this.set_notice(format!("Imported {count} item(s).")); }
+                else { this.set_notice(errors.join("; ")); }
+                this.refresh_file_tree(cx);
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
     }
 
     pub(super) fn set_notice(&mut self, text: impl Into<String>) {
