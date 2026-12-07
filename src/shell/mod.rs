@@ -27,6 +27,7 @@ mod automation;
 mod cycler;
 mod git;
 mod helpers;
+mod motion;
 mod persist;
 mod projects;
 mod switcher_view;
@@ -34,6 +35,8 @@ mod view;
 mod workspaces;
 mod navigation;
 mod external_worktrees;
+mod storage;
+mod storage_view;
 
 #[cfg(test)]
 mod tests;
@@ -62,6 +65,7 @@ use git::*;
 pub(crate) use git::{branch_worktree, checkouts, create_worktree, project_of};
 use git::sweep_branch_worktrees;
 use helpers::*;
+pub(crate) use motion::LayoutMotion;
 use external_worktrees::{ExternalWorktree, WorktreeSource};
 pub(crate) use helpers::workspace_label;
 
@@ -73,6 +77,8 @@ pub enum ShellEvent {
     ToggleInbox,
     /// Something else is opening in the inbox's place.
     CloseInbox,
+    /// A workspace's focused conversation changed; pinned history follows it.
+    ChatFocusChanged,
     OpenHistoryChat { agent: String, session: String, cwd: String, split: Option<u64> },
     /// ⌃Tab / ⌃⇧Tab: step through the open workspaces.
     CycleWorkspace { back: bool },
@@ -97,6 +103,8 @@ pub enum ShellEvent {
     PinsChanged,
     /// The top bar icon preference changed: every pane must redraw.
     TopbarIconsChanged,
+    /// The storage manager: worktrees, build output and caches.
+    OpenStorage,
 }
 
 impl EventEmitter<ShellEvent> for Gx {}
@@ -158,6 +166,7 @@ pub(crate) struct Rect {
 }
 
 /// A divider between two panes, for drawing and dragging.
+#[derive(Clone)]
 pub(crate) struct Divider {
     /// Which split: the turns from the root (false = first child).
     pub path: Vec<bool>,
@@ -209,6 +218,53 @@ impl Node {
         }
     }
 
+    /// Split a pane and share each run of same-direction splits evenly.
+    /// Manual divider positions remain intact until another pane is added.
+    pub(crate) fn split_evenly(&mut self, at: u64, axis: Axis, new: u64) {
+        if !self.contains(at) { return; }
+        self.split(at, axis, new);
+        self.equalize();
+        self.independent_grid_columns();
+    }
+
+    fn axis_units(&self, axis: Axis) -> usize {
+        match self {
+            Node::Split { axis: direction, a, b, .. } if *direction == axis => a.axis_units(axis) + b.axis_units(axis),
+            _ => 1,
+        }
+    }
+
+    fn equalize(&mut self) {
+        if let Node::Split { axis, ratio, a, b } = self {
+            a.equalize();
+            b.equalize();
+            let left = a.axis_units(*axis);
+            let right = b.axis_units(*axis);
+            *ratio = left as f32 / (left + right) as f32;
+        }
+    }
+
+    /// A regular two-by-two grid can be expressed as columns of rows or
+    /// rows of columns. The latter lets the two vertical dividers move
+    /// independently, without changing the panes' positions.
+    pub(crate) fn independent_grid_columns(&mut self) {
+        if let Node::Split { a, b, .. } = self {
+            a.independent_grid_columns();
+            b.independent_grid_columns();
+        }
+        let Node::Split { axis: Axis::Row, ratio, a, b } = self else { return };
+        let (Node::Split { axis: Axis::Column, ratio: top_a, a: a_top, b: a_bottom },
+             Node::Split { axis: Axis::Column, ratio: top_b, a: b_top, b: b_bottom }) = (&**a, &**b) else { return };
+        if (top_a - top_b).abs() > 0.001 || !matches!(**a_top, Node::Leaf(_)) || !matches!(**a_bottom, Node::Leaf(_))
+            || !matches!(**b_top, Node::Leaf(_)) || !matches!(**b_bottom, Node::Leaf(_)) { return; }
+        *self = Node::Split {
+            axis: Axis::Column,
+            ratio: *top_a,
+            a: Box::new(Node::Split { axis: Axis::Row, ratio: *ratio, a: a_top.clone(), b: b_top.clone() }),
+            b: Box::new(Node::Split { axis: Axis::Row, ratio: *ratio, a: a_bottom.clone(), b: b_bottom.clone() }),
+        };
+    }
+
     /// The tree without leaf `id`; its sibling takes the split's place.
     pub(crate) fn remove(self, id: u64) -> Option<Node> {
         match self {
@@ -223,9 +279,12 @@ impl Node {
     }
 
     pub(crate) fn set_ratio(&mut self, path: &[bool], r: f32) {
-        if let Node::Split { ratio, a, b, .. } = self {
+        if let Node::Split { axis, ratio, a, b } = self {
             match path.split_first() {
-                None => *ratio = r.clamp(0.15, 0.85),
+                None => {
+                    let min = (0.5 / (a.axis_units(*axis) + b.axis_units(*axis)) as f32).min(0.15);
+                    *ratio = r.clamp(min, 1. - min);
+                }
                 Some((false, rest)) => a.set_ratio(rest, r),
                 Some((true, rest)) => b.set_ratio(rest, r),
             }
@@ -258,7 +317,9 @@ impl Node {
             Node::Split { axis, ratio, a, b } => {
                 let (ra, rb, line) = match axis {
                     Axis::Row => {
-                        let wa = (area.w * ratio).round();
+                        let (left, right) = (a.axis_units(*axis), b.axis_units(*axis));
+                        let content = (area.w - GAP * (left + right - 1) as f32).max(0.);
+                        let wa = (content * ratio + GAP * (left - 1) as f32).round();
                         (
                             Rect { w: wa, ..area },
                             Rect { x: area.x + wa + GAP, w: area.w - wa - GAP, ..area },
@@ -266,7 +327,9 @@ impl Node {
                         )
                     }
                     Axis::Column => {
-                        let ha = (area.h * ratio).round();
+                        let (top, bottom) = (a.axis_units(*axis), b.axis_units(*axis));
+                        let content = (area.h - GAP * (top + bottom - 1) as f32).max(0.);
+                        let ha = (content * ratio + GAP * (top - 1) as f32).round();
                         (
                             Rect { h: ha, ..area },
                             Rect { y: area.y + ha + GAP, h: area.h - ha - GAP, ..area },
@@ -351,6 +414,8 @@ pub struct Shell {
     last_saved: String,
     _saver: Vec<Subscription>,
     _save_loop: Option<Task<()>>,
+    /// The storage manager, while it's open, and what it last found.
+    storage: storage::Storage,
     /// Picks up pinches and refreshes the panes' snapshots.
     _watch_loop: Option<Task<()>>,
     /// Whether the last frame had the switcher or cards over the panes (so

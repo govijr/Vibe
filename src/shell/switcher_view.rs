@@ -168,6 +168,10 @@ impl Shell {
                     .child(status.map(|s| s.0).unwrap_or_default()),
             )
             .when(open_machine.is_none(), |footer| footer.child(
+                small_button("open-storage".into(), "Storage…", BODY).flex_none()
+                    .on_click(cx.listener(|this, _, window, cx| this.open_storage(window, cx))),
+            ))
+            .when(open_machine.is_none(), |footer| footer.child(
                 small_button("new-blank-workspace".into(), "No folder", BODY).flex_none()
                     .on_click(cx.listener(|this, _, window, cx| this.new_blank_workspace(this.focused, window, cx))),
             ))

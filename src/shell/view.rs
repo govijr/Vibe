@@ -72,7 +72,7 @@ impl Render for Shell {
         for old in self.retired.drain(..) {
             let _ = window.drop_image(old);
         }
-        self.overlay_drawn = self.switcher || self.cycler.is_some() || self.inbox.is_some();
+        self.overlay_drawn = self.switcher || self.cycler.is_some() || self.inbox.is_some() || self.storage.open;
         self.attention = self.attention_count(cx);
         let attention = self.attention;
         let inbox_shown = self.inbox.is_some();
@@ -96,7 +96,7 @@ impl Render for Shell {
         let navigation_back = !self.navigation.entries.is_empty() && self.navigation.current > 0;
         let navigation_forward = self.navigation.current + 1 < self.navigation.entries.len();
         // Native web views would show through these, so they step aside.
-        let covered = self.switcher || self.cycler.is_some();
+        let covered = self.switcher || self.cycler.is_some() || self.storage.open;
         let mut root = div().size_full().relative().bg(rgba(0x00000012)).child(self.swipe_watcher(cx));
         for (id, r) in &panes {
             let Some(v) = self.view(*id) else { continue };
@@ -244,6 +244,9 @@ impl Render for Shell {
         }
         if self.inbox.is_some() {
             root = root.child(self.render_inbox(window, cx));
+        }
+        if self.storage.open {
+            root = root.child(gpui::deferred(self.render_storage(window, cx)).with_priority(OVERLAY_PRIORITY));
         }
         if let Some(alert) = self.render_agent_alert(cx) {
             root = root.child(gpui::deferred(alert).with_priority(OVERLAY_PRIORITY + 1));
