@@ -6,6 +6,7 @@ mod automation;
 mod chrome;
 mod controls;
 pub(crate) mod format;
+mod floating_resize;
 mod incoming;
 pub(crate) mod history;
 mod input;
@@ -87,6 +88,8 @@ pub(crate) struct FloatingChat {
     pub(crate) rect: shell::Rect,
     pub(crate) minimized: bool,
 }
+
+pub(crate) use floating_resize::{FloatingPaneKind, FloatingResize};
 
 pub(crate) const EMPTY_CHAT: u64 = u64::MAX;
 
@@ -192,6 +195,8 @@ pub(crate) struct Gx {
     pub(crate) code_search: panels::CodeSearch,
     /// The keyboard shortcuts window, and the command waiting for new keys.
     pub(crate) shortcuts: bool,
+    /// The first-run welcome, while it's open.
+    pub(crate) onboarding: Option<crate::onboarding::Onboarding>,
     pub(crate) recording: Option<&'static str>,
     pub(crate) shortcut_note: Option<String>,
     pub(crate) confirm_delete: Option<String>,
@@ -227,8 +232,10 @@ pub(crate) struct Gx {
     pub(crate) split_chats: Vec<(u64, gpui::Entity<Gx>)>,
     /// Visible panes in the Agent tab, including the workspace conversation (0).
     pub(crate) chat_tree: shell::Node,
+    pub(crate) chat_layout_motion: shell::LayoutMotion,
     pub(crate) floating_chats: Vec<FloatingChat>,
     pub(crate) floating_drag: Option<(u64, gpui::Point<Pixels>, shell::Rect)>,
+    pub(crate) floating_resize: Option<FloatingResize>,
     pub(crate) chat_focus: u64,
     pub(crate) next_chat: u64,
     /// Whether this view holds the keyboard, read each frame.

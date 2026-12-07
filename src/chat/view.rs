@@ -4,6 +4,7 @@ use super::*;
 
 impl Render for Gx {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_onboarding(window, cx);
         let system_dark = matches!(window.appearance(), gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark);
         // Publish the desktop's resolved system appearance for paired phones.
         // Avoid writing on every render, and leave the last value for offline use.
@@ -40,10 +41,14 @@ impl Render for Gx {
         self.has_focus = if self.chat_only { self.focus.contains_focused(window, cx) } else { self.focus.is_focused(window) };
         // The chat pane with the keyboard is the one the top bar acts on.
         if !self.chat_only {
+            let previous_focus = self.chat_focus;
             if let Some(id) = self.split_chats.iter().find(|(_, g)| g.read(cx).focus.contains_focused(window, cx)).map(|(id, _)| *id) {
                 self.chat_focus = id;
             } else if self.has_focus {
                 self.chat_focus = 0;
+            }
+            if self.chat_focus != previous_focus {
+                cx.emit(shell::ShellEvent::ChatFocusChanged);
             }
         }
         let (pane_x, pane_y, pane_w, pane_h) = self.pane_rect(window);
@@ -74,7 +79,11 @@ impl Render for Gx {
         let mut leaves = Vec::new();
         let mut dividers = Vec::new();
         if host && agent_visible {
+            if self.chat_drag.is_none() { self.chat_tree.independent_grid_columns(); }
             self.chat_tree.layout(chat_rect, &mut Vec::new(), &mut leaves, &mut dividers);
+            if self.chat_layout_motion.update(chat_rect, &mut leaves, &mut dividers, self.chat_drag.is_some(), Instant::now()) {
+                window.request_animation_frame();
+            }
         } else {
             leaves.push((0, chat_rect));
         }
@@ -136,8 +145,8 @@ impl Render for Gx {
                     .on_scroll_wheel(cx.listener(|this, _, _, _| this.follow = false))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_page_mouse_down))
                     // Moving between turns swings the new one in.
-                    .child(div().flex().justify_center().pt(px(top_pad)).pb(px(140.)).child(swing_in(
-                        div().child(page),
+                    .child(div().flex().justify_center().min_w_0().pt(px(top_pad)).pb(px(140.)).child(swing_in(
+                        div().min_w_0().max_w_full().child(page),
                         format!("turn-in-{}", if self.conv.turns.is_empty() { usize::MAX } else { self.active }),
                         12.,
                     )))
@@ -185,17 +194,22 @@ impl Render for Gx {
                     else { main.take().unwrap_or_else(|| div().into_any_element()) }
                 } else if let Some((_, g)) = self.split_chats.iter().find(|(c, _)| *c == id) {
                     let bounds = Bounds::new(point(gpui::px(pane_x + chat_x + r.x), gpui::px(pane_y + chat_top + r.y)), size(gpui::px(r.w), gpui::px(r.h)));
-                    g.update(cx, |g, _| {
+                    g.update(cx, |g, child_cx| {
+                        let under_bar = chat_top + r.y < 1.;
+                        let needs_layout = g.pane != bounds || g.zoom != z || g.appearance != self.appearance
+                            || g.under_bar != under_bar || !g.shown || g.custom_theme != self.live_custom_theme();
                         g.pane = bounds;
                         g.shown = true;
-                        g.under_bar = chat_top + r.y < 1.;
+                        g.under_bar = under_bar;
                         wake::poke();
                         g.zoom = z;
                         g.appearance = self.appearance;
+                        g.custom_theme = self.live_custom_theme();
                         g.inbox_count = self.inbox_count;
                         g.inbox_shown = self.inbox_shown;
                         g.dock_left = self.dock_left;
                         g.docked_w = self.docked_w;
+                        if needs_layout { child_cx.notify(); }
                     });
                     g.clone().into_any_element()
                 } else {
@@ -213,6 +227,9 @@ impl Render for Gx {
                         .flex_col()
                         // A click in a pane gives it the keyboard; only it shows a caret.
                         .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                            if this.chat_focus != id {
+                                cx.emit(shell::ShellEvent::ChatFocusChanged);
+                            }
                             this.chat_focus = id;
                             match this.split_chats.iter().find(|(c, _)| *c == id) {
                                 Some((_, g)) => {
@@ -293,7 +310,7 @@ impl Render for Gx {
             self.ext_panels.hide();
             if self.ext_panels.focused { self.ext_panels.release_focus(); }
         }
-        if !self.tool_visible(docks::Tool::Terminal) {
+        if !self.tool_visible(docks::Tool::Terminal) && !self.floating_terminal_focused() {
             self.term.focused = false;
         }
         let tab_content = div().relative().flex_1().min_h_0().flex().flex_col()
@@ -377,14 +394,26 @@ impl Render for Gx {
                     .map(|(_, chat)| chat.read(cx).conv.agent.id().to_string()).unwrap_or_else(|| "Agent".into())
             };
             if floating.minimized {
-                let bottom = 12. + minimized_index as f32 * 38.;
+                let (title, agent) = if id == 0 { self.floating_chat_label() } else {
+                    self.split_chats.iter().find(|(chat_id, _)| *chat_id == id)
+                        .map(|(_, chat)| chat.read(cx).floating_chat_label())
+                        .unwrap_or_else(|| ("New conversation".into(), "Agent".into()))
+                };
+                let bottom = 12. + minimized_index as f32 * 54.;
                 minimized_index += 1;
+                let pill_width = (pane_w / z - 28.).clamp(80., 240.);
+                // Give both lines a definite width. In an absolutely placed
+                // flex pill, an auto-sized column can measure as zero and
+                // make GPUI ellipsize even short labels.
+                let label_width = (pill_width - 48.).max(0.);
                 floating_elements.push(div().id(ElementId::NamedInteger("floating-chat-chip".into(), id))
-                    .absolute().right(px(14.)).bottom(px(bottom)).px_3().h(px(30.))
-                    .flex().items_center().gap_2().rounded_md().bg(rgb(0xffffff)).shadow_md()
-                    .text_size(px(11.)).text_color(rgb(INK)).cursor_pointer()
-                    .child(label)
-                    .child(svg().path("icons/maximize.svg").size(px(12.)).text_color(rgb(MUTED)))
+                    .absolute().right(px(14.)).bottom(px(bottom)).w(px(pill_width)).px_3().h(px(46.))
+                    .flex().items_center().gap_2().rounded_md().bg(rgb(0xf7f7f8))
+                    .border_1().border_color(rgba(0x00000038)).shadow(crate::ui::floating_shadow()).cursor_pointer()
+                    .child(div().w(px(label_width)).flex_none().flex().flex_col().gap_0p5()
+                        .child(div().w_full().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).text_color(rgb(INK)).child(title))
+                        .child(div().w_full().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(10.)).text_color(rgb(MUTED)).child(agent)))
+                    .child(svg().path("icons/maximize.svg").size(px(12.)).flex_none().text_color(rgb(MUTED)))
                     .on_click(cx.listener(move |this, _, window, cx| this.show_chat(id, window, cx)))
                     .into_any_element());
                 continue;
@@ -393,12 +422,17 @@ impl Render for Gx {
             let body = if id == 0 {
                 main.take()
             } else if let Some((_, chat)) = self.split_chats.iter().find(|(chat_id, _)| *chat_id == id) {
-                chat.update(cx, |g, _| {
-                    g.pane = Bounds::new(point(gpui::px(pane_x + r.x), gpui::px(pane_y + r.y + 34.)), size(gpui::px(r.w), gpui::px((r.h - 34.).max(1.))));
+                chat.update(cx, |g, child_cx| {
+                    let bounds = Bounds::new(point(gpui::px(pane_x + r.x), gpui::px(pane_y + r.y + 34. * z)), size(gpui::px(r.w), gpui::px((r.h - 34. * z).max(1.))));
+                    let needs_layout = g.pane != bounds || g.zoom != z || g.appearance != self.appearance
+                        || g.under_bar || !g.shown || g.custom_theme != self.live_custom_theme();
+                    g.pane = bounds;
                     g.shown = true;
                     g.under_bar = false;
                     g.zoom = z;
                     g.appearance = self.appearance;
+                    g.custom_theme = self.live_custom_theme();
+                    if needs_layout { child_cx.notify(); }
                 });
                 Some(chat.clone().into_any_element())
             } else { None };
@@ -419,11 +453,18 @@ impl Render for Gx {
                     cx.notify();
                 })))
                 .child(self.topbar_icon("float-dock", "icons/restore.svg", false, false).on_click(cx.listener(move |this, _, window, cx| this.dock_chat(id, window, cx))));
+            let resize_handles = self.floating_resize_handles(FloatingPaneKind::Chat, id, r, cx);
             floating_elements.push(div().id(ElementId::NamedInteger("floating-chat".into(), id))
-                .absolute().left(px(r.x)).top(px(r.y)).w(px(r.w)).h(px(r.h))
-                .flex().flex_col().rounded_lg().overflow_hidden().bg(rgb(0xffffff)).shadow_lg()
-                .border_1().border_color(rgba(0x00000014)).child(title).child(div().flex_1().min_h_0().child(body))
+                .absolute().left(gpui::px(r.x)).top(gpui::px(r.y)).w(gpui::px(r.w)).h(gpui::px(r.h))
+                .flex().flex_col().rounded_lg().overflow_hidden().bg(rgb(0xf7f7f8)).shadow(crate::ui::floating_shadow())
+                // Let the pane's own scrollable children handle the event,
+                // then keep it from reaching conversations underneath.
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .border_1().border_color(rgba(0x00000038)).child(title).child(div().flex_1().min_h_0().min_w_0().overflow_hidden().child(body)).children(resize_handles)
                 .into_any_element());
+        }
+        if host {
+            floating_elements.extend(self.render_floating_terminals(window, cx, minimized_index));
         }
         let root = self.with_actions(div(), cx);
         root
@@ -436,7 +477,7 @@ impl Render for Gx {
             // typing, Backspace and ⌘C reach the page. App shortcuts stay.
             .key_context(if self.browser_has_focus() || self.ext_has_focus() {
                 "GxPage"
-            } else if self.term.open && self.term.focused {
+            } else if self.terminal_has_focus() {
                 // Keys go to the shell; only app shortcuts stay.
                 "GxTerm"
             } else if self.bench.editing_code && self.bench.field_ref().is_none() && self.palette.is_none() && !self.settings {
@@ -477,6 +518,7 @@ impl Render for Gx {
             .children(self.render_link_menu(cx))
             .when(host && cx.has_active_drag(), |d| d.child(self.render_drop_zones(38., ((chat_x + own_rect.x) / z, (chat_top + own_rect.y) / z + 38., own_w / z), cx)))
             .when(self.sidebar, |d| d.child(self.render_sidebar(cx)))
+            .children(self.render_onboarding(cx))
             .when(self.palette.is_some(), |d| d.child(self.render_palette(cx)))
             .when(self.settings, |d| d.child(self.render_settings(cx)))
             .when(self.shortcuts, |d| d.child(self.render_shortcuts(cx)))

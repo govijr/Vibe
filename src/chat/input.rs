@@ -569,6 +569,14 @@ impl Gx {
     }
 
     pub(crate) fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.move_floating_resize(ev, window) {
+            cx.notify();
+            return;
+        }
+        if self.move_floating_terminal(ev, window) {
+            cx.notify();
+            return;
+        }
         if let Some((id, start, rect)) = self.floating_drag {
             if ev.dragging() {
                 let (_, _, w, h) = self.pane_rect(window);
@@ -644,6 +652,8 @@ impl Gx {
     }
 
     pub(crate) fn on_mouse_up(&mut self, ev: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.floating_resize = None;
+        self.stop_floating_terminal_drag();
         self.floating_drag = None;
         if let Some(drag) = self.chat_pane_drag.take() {
             if drag.active {

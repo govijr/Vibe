@@ -164,4 +164,13 @@ mod layout_tests {
         assert!(chat_columns(380.).2);
         assert_eq!(chat_columns(1200.), (580., 220., true));
     }
+
+    #[test]
+    fn reading_column_never_exceeds_a_narrow_pane() {
+        for pane in 0..400 {
+            let pane = pane as f32;
+            let (content, _, _) = chat_columns(pane);
+            assert!(content >= 0. && content <= pane, "pane {pane}, content {content}");
+        }
+    }
 }

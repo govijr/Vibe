@@ -18,7 +18,7 @@ pub(crate) const CHAT_GUTTER_NARROW: f32 = 24.;
 pub(crate) fn chat_columns(pane: f32) -> (f32, f32, bool) {
     let rail_fits = pane >= 240. + 2. * CHAT_GUTTER;
     let gutter = if rail_fits { CHAT_GUTTER } else { CHAT_GUTTER_NARROW };
-    let content = (pane - 2. * gutter).clamp(160., 580.);
+    let content = (pane - 2. * gutter).clamp(0., 580.);
     let margin = if pane >= content + 2. * (48. + 220.) { 220. } else { 0. };
     (content, margin, rail_fits)
 }
@@ -37,6 +37,8 @@ pub(crate) fn row(content: impl IntoElement, margin: Option<AnyElement>) -> AnyE
     div()
         .relative()
         .w(px(w))
+        .max_w_full()
+        .min_w_0()
         .flex_none()
         .child(content)
         .when(theme::margin_w() > 0. && margin.is_some(), |d| {

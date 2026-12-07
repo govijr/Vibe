@@ -101,6 +101,7 @@ impl Gx {
             editor_settings: *cx.global::<workbench::EditorSettings>(),
             code_search: panels::CodeSearch::default(),
             shortcuts: false,
+            onboarding: None,
             recording: None,
             shortcut_note: None,
             confirm_delete: None,
@@ -123,8 +124,10 @@ impl Gx {
             host: None,
             split_chats: Vec::new(),
             chat_tree: shell::Node::Leaf(0),
+            chat_layout_motion: Default::default(),
             floating_chats: Vec::new(),
             floating_drag: None,
+            floating_resize: None,
             chat_focus: 0,
             next_chat: 1,
             has_focus: true,
@@ -204,9 +207,10 @@ impl Gx {
         // While recording a shortcut, the next keystroke is the shortcut,
         // before any binding gets to act on it.
         let me = cx.entity().downgrade();
-        gx._subscriptions.push(cx.intercept_keystrokes(move |ev, _, cx| {
+        gx._subscriptions.push(cx.intercept_keystrokes(move |ev, window, cx| {
             if let Some(gx) = me.upgrade() {
-                if gx.update(cx, |this, cx| this.record_keystroke(&ev.keystroke, cx)) {
+                let window = window.window_handle().window_id();
+                if gx.update(cx, |this, cx| this.record_keystroke(&ev.keystroke, cx) || this.onboarding_keystroke(&ev.keystroke, window, cx)) {
                     cx.stop_propagation();
                 }
             }

@@ -3,6 +3,17 @@
 use super::*;
 
 impl Gx {
+    /// The same title fallback used for conversations in the agent inbox.
+    pub(crate) fn floating_chat_label(&self) -> (String, String) {
+        let title = self.conv.title.as_deref().filter(|title| !title.trim().is_empty())
+            .or_else(|| self.conv.turns.first().map(|turn| turn.prompt.as_str()).filter(|prompt| !prompt.trim().is_empty()))
+            .and_then(|title| title.lines().find(|line| !line.trim().is_empty()))
+            .map(str::trim)
+            .unwrap_or("New conversation")
+            .to_string();
+        (title, self.conv.agent.label().to_string())
+    }
+
     pub(crate) fn float_chat(&mut self, id: u64, cx: &mut Context<Self>) {
         if !self.chat_tree.contains(id) || self.floating_chats.iter().any(|f| f.id == id) { return; }
         self.chat_tree = self.chat_tree.clone().remove(id).unwrap_or(shell::Node::Leaf(EMPTY_CHAT));
@@ -22,7 +33,7 @@ impl Gx {
             let mut ids = Vec::new();
             self.chat_tree.leaves(&mut ids);
             let target = if self.chat_tree.contains(self.chat_focus) { self.chat_focus } else { ids[0] };
-            self.chat_tree.split(target, shell::Axis::Row, id);
+            self.chat_tree.split_evenly(target, shell::Axis::Row, id);
         }
         self.chat_focus = id;
         let focus = self.split_chats.iter().find(|(i, _)| *i == id).map(|(_, g)| g.read(cx).focus.clone()).unwrap_or_else(|| self.focus.clone());
@@ -77,7 +88,7 @@ impl Gx {
             let mut ids = Vec::new();
             self.chat_tree.leaves(&mut ids);
             let target = if self.chat_tree.contains(self.chat_focus) { self.chat_focus } else { ids[0] };
-            self.chat_tree.split(target, axis, id);
+            self.chat_tree.split_evenly(target, axis, id);
         }
         self.show_chat(id, window, cx);
     }
@@ -119,6 +130,7 @@ impl Gx {
                 }),
                 shell::ShellEvent::CycleWorkspace { back } => cx.emit(shell::ShellEvent::CycleWorkspace { back: *back }),
                 shell::ShellEvent::OpenCards => cx.emit(shell::ShellEvent::OpenCards),
+                shell::ShellEvent::OpenStorage => cx.emit(shell::ShellEvent::OpenStorage),
                 shell::ShellEvent::NewBlankWorkspace => cx.emit(shell::ShellEvent::NewBlankWorkspace),
                 shell::ShellEvent::OpenRemoteFolder(host, path) => cx.emit(shell::ShellEvent::OpenRemoteFolder(host.clone(), path.clone())),
                 _ => {}
@@ -126,6 +138,18 @@ impl Gx {
             cx.notify();
         })
         .detach();
+        // Minimized panes aren't rendered as children, so their title and
+        // agent changes need to invalidate the host's pill explicitly.
+        let mut last_label = chat.read(cx).floating_chat_label();
+        cx.observe(&chat, move |this, chat, cx| {
+            let label = chat.read(cx).floating_chat_label();
+            if label != last_label {
+                last_label = label;
+                if this.floating_chats.iter().any(|pane| pane.id == id && pane.minimized) {
+                    cx.notify();
+                }
+            }
+        }).detach();
         self.split_chats.push((id, chat));
         id
     }
@@ -155,6 +179,9 @@ impl Gx {
             let Some((_, chat)) = self.split_chats.iter().find(|(chat_id, _)| *chat_id == id) else { return };
             chat.read(cx).focus.clone()
         };
+        if self.chat_focus != id {
+            cx.emit(shell::ShellEvent::ChatFocusChanged);
+        }
         // Restoring a floating chat must not replace the selected file or tool.
         if let Some(floating) = self.floating_chats.iter_mut().find(|f| f.id == id) {
             floating.minimized = false;
@@ -174,7 +201,7 @@ impl Gx {
             let mut ids = Vec::new();
             self.chat_tree.leaves(&mut ids);
             let target = if self.chat_tree.contains(self.chat_focus) { self.chat_focus } else { ids[0] };
-            self.chat_tree.split(target, shell::Axis::Row, id);
+            self.chat_tree.split_evenly(target, shell::Axis::Row, id);
         }
         self.chat_focus = id;
         window.focus(&focus);

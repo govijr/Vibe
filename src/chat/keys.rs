@@ -268,6 +268,8 @@ impl Gx {
             } else if std::mem::take(&mut this.shortcuts) {
                 this.recording = None;
             } else if this.palette.take().is_some() || std::mem::take(&mut this.settings) || this.dismiss_file_menu() {
+            } else if this.onboarding.is_some() {
+                this.finish_onboarding();
             } else if this.bench.editing_message {
                 this.bench.editing_message = false;
             } else if this.bench.editing_find || this.bench.editing_replace {
