@@ -1,5 +1,7 @@
 /target
 launch-video
+generated_images
+
 
 .env
 /site/waitlist*.csv
