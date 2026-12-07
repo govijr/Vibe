@@ -1,24 +1,28 @@
 {
-  "name": "vibemobile",
-  "private": true,
-  "type": "module",
+  "dependencies": {
+    "app-codescanner": "workspace:*",
+    "app-vibestore": "workspace:*",
+    "highlight.js": "^11.12.0",
+    "marked": "^18.4.0",
+    "nitro-ui-cli": "0.3.0",
+    "nitro-ui-core": "0.3.0",
+    "nitro-ui-glass": "0.3.0",
+    "nitro-ui-navigation": "0.3.0",
+    "nitro-ui-renderer": "0.3.0",
+    "react": "19.3.0"
+  },
   "workspaces": [
     "Modules/*"
   ],
+  "name": "vibemobile",
+  "private": true,
+  "type": "module",
   "scripts": {
     "postinstall": "nitro-ui prepare",
     "start": "nitro-ui start",
     "ios": "nitro-ui ios",
     "android": "nitro-ui android",
     "typecheck": "tsc --noEmit"
-  },
-  "dependencies": {
-    "nitro-ui-core": "0.3.0",
-    "nitro-ui-renderer": "0.3.0",
-    "nitro-ui-navigation": "0.3.0",
-    "nitro-ui-glass": "0.3.0",
-    "nitro-ui-cli": "0.3.0",
-    "react": "19.3.0"
   },
   "devDependencies": {
     "@types/react": "19.3.0",

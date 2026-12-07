@@ -1,0 +1,5 @@
+// Applied to the NitroUI runtime library.
+dependencies {
+  // Google's code scanner: its own camera UI, no camera permission for the app.
+  implementation "com.google.android.gms:play-services-code-scanner:16.1.0"
+}

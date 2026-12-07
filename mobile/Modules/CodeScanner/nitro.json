@@ -1,0 +1,22 @@
+{
+  "environment": "bare",
+  "cxxNamespace": [
+    "app",
+    "codescanner"
+  ],
+  "apple": {
+    "moduleName": "CodeScanner"
+  },
+  "android": {
+    "namespace": [
+      "app",
+      "codescanner"
+    ],
+    "cxxLibName": "CodeScanner"
+  },
+  "ignorePaths": [
+    "**/node_modules",
+    "**/.build",
+    "**/.swiftpm"
+  ]
+}

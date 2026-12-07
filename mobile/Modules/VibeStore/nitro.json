@@ -1,0 +1,22 @@
+{
+  "environment": "bare",
+  "cxxNamespace": [
+    "app",
+    "vibestore"
+  ],
+  "apple": {
+    "moduleName": "VibeStore"
+  },
+  "android": {
+    "namespace": [
+      "app",
+      "vibestore"
+    ],
+    "cxxLibName": "VibeStore"
+  },
+  "ignorePaths": [
+    "**/node_modules",
+    "**/.build",
+    "**/.swiftpm"
+  ]
+}
