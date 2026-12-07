@@ -373,15 +373,18 @@ impl Gx {
         // A pane against a pinned sidebar leaves the chat buttons to the
         // sidebar's header, which shows them for the pane with the keyboard.
         let tools = !(self.docked_w > 0. && f32::from(self.pane.origin.x) <= self.docked_w + 2.);
+        let switcher_bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
+        let measured_bounds = switcher_bounds.clone();
         let switcher =
                 div()
                     .id("place-switcher")
+                    .relative()
                     .flex()
                     .flex_shrink()
                     .min_w_0()
                     .items_center()
                     .gap_1p5()
-                    .max_w(px(460.))
+                    .max_w(px(125.))
                     .px_2()
                     .py_0p5()
                     .rounded_md()
@@ -398,7 +401,33 @@ impl Gx {
                             .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
                     })
                     .child(div().flex_none().text_size(px(9.)).text_color(rgb(FAINT)).child("⌄"))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::ToggleSwitcher)));
+                    .child(gpui::canvas(move |bounds: Bounds<Pixels>, _, _| measured_bounds.set(Some(bounds)), |_, _, _, _| {})
+                        .absolute().inset_0())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(bounds) = switcher_bounds.get() {
+                            cx.emit(shell::ShellEvent::ToggleSwitcherAt(bounds));
+                        } else {
+                            cx.emit(shell::ShellEvent::ToggleSwitcher);
+                        }
+                    }));
+        let context = match self.active_tool_tab() {
+            Some(docks::Tool::Terminal) => self.render_terminal_header(cx),
+            Some(docks::Tool::Browser) => {
+                let selector = self.render_view_switcher(cx);
+                let tabs = self.render_browser_tabs(cx);
+                div().flex().flex_shrink().min_w_0().items_center().h_full()
+                    .child(selector).children(tabs).into_any_element()
+            }
+            Some(docks::Tool::Extension) => self.render_ext_toolbar(cx),
+            Some(_) => self.render_file_tabs(false, cx),
+            None => {
+                let editing = matches!(self.bench.doc, Some(workbench::Doc::File));
+                let tabs = self.render_file_tabs(editing, cx);
+                let actions = editing.then(|| self.render_editor_actions(cx));
+                div().flex().flex_shrink().min_w_0().items_center().h_full()
+                    .child(tabs).children(actions).into_any_element()
+            }
+        };
         // Three columns: the two sides share what's left equally, so the
         // title stays centred, but the controls never get less than they
         // need and the title gives way instead.
@@ -429,10 +458,12 @@ impl Gx {
             .child(div().flex_1().min_w(gpui::px(if lights { LIGHTS_W } else { 8. }) + if tools { px(7. * 24. + 6. * 2. + 12.) } else { px(0.) }))
             .when(tools, |d| d.child(self.render_chat_tools(self.focused_chat_sidebar(cx), lights, hide_icons, cx)))
             // The workspace picker.
-            .child(switcher)
+            .child(div().flex().flex_shrink().min_w_0().max_w_full().h_full().items_center()
+                .child(switcher).child(context))
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(160.))
                     .flex()
                     .justify_end()
                     .items_center()

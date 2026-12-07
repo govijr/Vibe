@@ -153,6 +153,9 @@ fn main() {
         if let Err(e) = cx.text_system().add_fonts(vec![Cow::Borrowed(file_icons::FONT)]) {
             eprintln!("gx: couldn't load the file icon font: {e}");
         }
+        if let Err(e) = cx.text_system().add_fonts(vec![Cow::Borrowed(onboarding::LOGO_FONT_DATA)]) {
+            eprintln!("gx: couldn't load the onboarding wordmark font: {e}");
+        }
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &CheckForUpdates, cx| updates::check(cx));
         // Extension panel processes go when gx does.

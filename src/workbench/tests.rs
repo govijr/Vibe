@@ -284,10 +284,10 @@ fn remote_git_status_batches_commands_and_preserves_nul_delimiters() {
     std::fs::remove_dir_all(&path).unwrap();
     assert!(output.status.success());
     let git = parse_status_frames(&output.stdout, marker).unwrap();
-    assert_eq!(git[0].as_deref(), Some("true\n"));
-    assert!(git[1].is_none());
-    assert_eq!(git[2].as_deref(), Some("example\n"));
-    assert_eq!(git[7].as_deref(), Some("?? spaces.txt\0"));
+    assert_eq!(git[0].as_deref(), Ok("true\n"));
+    assert!(git[1].is_err());
+    assert_eq!(git[2].as_deref(), Ok("example\n"));
+    assert_eq!(git[7].as_deref(), Ok("?? spaces.txt\0"));
 }
 
 #[cfg(unix)]
@@ -496,4 +496,35 @@ fn file_tree_rows_cover_large_expanded_folder() {
     let rows = visible_file_rows(&tree, &HashSet::from(["glyphs".to_string()]));
     assert_eq!(rows.len(), 100_001);
     assert_eq!(rows.last().unwrap().0.path, "glyphs/file-099999");
+}
+
+#[test]
+fn repository_probe_distinguishes_non_repository_from_transient_failure() {
+    assert_eq!(repo_probe(Ok("true\n".into())), Ok(true));
+    assert_eq!(repo_probe(Ok("false\n".into())), Ok(false));
+    assert_eq!(repo_probe(Err("fatal: not a git repository (or any of the parent directories): .git".into())), Ok(false));
+    assert!(repo_probe(Err("Vibe Host closed without a workspace reply.".into())).is_err());
+    assert!(repo_probe(Err("fatal: unable to access repository: Permission denied".into())).is_err());
+    assert!(repo_probe(Ok(String::new())).is_err());
+
+    let root = std::env::temp_dir().join(format!("gx-repo-probe-{:x}", rand::random::<u64>()));
+    std::fs::create_dir(&root).unwrap();
+    let dir = Directory { path: root.clone(), host: None };
+    assert!(!read_status(&dir).unwrap().repo);
+    std::fs::remove_dir(&root).unwrap();
+    assert!(read_status(&dir).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_status_probe_preserves_error_details() {
+    let root = std::env::temp_dir().join(format!("gx-remote-probe-{:x}", rand::random::<u64>()));
+    std::fs::create_dir(&root).unwrap();
+    let marker = "gx-probe-test";
+    let script = crate::remote::in_folder(&root, &status_script(marker));
+    let output = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+    let frames = parse_status_frames(&output.stdout, marker).unwrap();
+    assert_eq!(repo_probe(frames[0].clone()), Ok(false));
+    assert!(frames[7].is_err());
+    std::fs::remove_dir(&root).unwrap();
 }

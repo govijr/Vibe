@@ -38,7 +38,7 @@ impl Gx {
                     .child(div().flex_none().text_size(px(11.)).text_color(rgb(MUTED)).child(if staged { "Staged" } else { "Working tree" })),
             );
         } else {
-            header = header.h(px(36.)).pr_2().child(self.render_file_tabs(true, cx));
+            header = header.h(px(36.)).pr_2();
         }
         let body = match b.doc.as_ref()? {
             Doc::Diff { change, lines } => {
@@ -78,40 +78,6 @@ impl Gx {
             }
             Doc::File => {
                 let v = b.file.viewing.as_ref()?;
-                if b.dirty() {
-                    header = header.child(
-                        text_button("save-file", format!("Save  {}", crate::keymap::hint("SaveFile"))).on_click(cx.listener(|this, _, _, cx| {
-                            this.save_file();
-                            cx.notify();
-                        })),
-                    );
-                }
-                if b.file.save_conflict && b.dirty() && b.file.remote_save.is_none() {
-                    let rel = v.path.clone();
-                    header = header.child(text_button("reload-edits", "Copy edits & reload").on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(this.bench.file.code.text.clone()));
-                        this.bench.file.code.set_text(&this.bench.file.saved);
-                        let id = this.bench.file.id;
-                        this.load_file_tab(rel.clone(), id, true, None, cx);
-                        cx.notify();
-                    })));
-                }
-                if v.note.is_none() && is_markdown_file(&v.path) {
-                    let label = if b.file.markdown_preview { "Edit" } else { "Preview" };
-                    header = header.child(text_button("markdown-preview-toggle", label).on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_markdown_preview(cx);
-                    })));
-                }
-                if v.note.is_none() && !b.file.markdown_preview {
-                    header = header.child(icon_button("doc-find", "⌕").on_click(cx.listener(|this, _, _, cx| {
-                        if this.bench.find_open {
-                            this.close_find();
-                        } else {
-                            this.open_find(false);
-                        }
-                        cx.notify();
-                    })));
-                }
                 self.render_file_body(v, width, cx)
             }
             Doc::TurnDiff(_) | Doc::Tool(_) => return None,
@@ -124,11 +90,7 @@ impl Gx {
                 this.import_dropped_paths(paths.paths(), String::new(), cx);
                 cx.stop_propagation();
             }))
-            .when(staged_note.is_some() && (b.files().next().is_some() || self.docks.tabbed.iter().any(|t| self.tool_open(*t))), |d| d.child(
-                div().h(px(36.)).flex().flex_none().border_b_1().border_color(rgba(0x0000000d))
-                    .child(self.render_file_tabs(false, cx)),
-            ))
-            .child(header).child(body);
+            .when(staged_note.is_some(), |d| d.child(header)).child(body);
         if let Some((n, _)) = &b.notice {
             col = col.child(
                 div()
@@ -143,6 +105,47 @@ impl Gx {
             );
         }
         Some(col.into_any_element())
+    }
+
+    pub(crate) fn render_editor_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let b = &self.bench;
+        let mut header = div().flex().flex_none().items_center().gap_1();
+        let Some(v) = b.file.viewing.as_ref() else { return header.into_any_element() };
+        if b.dirty() {
+            header = header.child(
+                text_button("save-file", format!("Save  {}", crate::keymap::hint("SaveFile"))).on_click(cx.listener(|this, _, _, cx| {
+                    this.save_file();
+                    cx.notify();
+                })),
+            );
+        }
+        if b.file.save_conflict && b.dirty() && b.file.remote_save.is_none() {
+            let rel = v.path.clone();
+            header = header.child(text_button("reload-edits", "Copy edits & reload").on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(this.bench.file.code.text.clone()));
+                this.bench.file.code.set_text(&this.bench.file.saved);
+                let id = this.bench.file.id;
+                this.load_file_tab(rel.clone(), id, true, None, cx);
+                cx.notify();
+            })));
+        }
+        if v.note.is_none() && is_markdown_file(&v.path) {
+            let label = if b.file.markdown_preview { "Edit" } else { "Preview" };
+            header = header.child(text_button("markdown-preview-toggle", label).on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_markdown_preview(cx);
+            })));
+        }
+        if v.note.is_none() && !b.file.markdown_preview {
+            header = header.child(icon_button("doc-find", "⌕").on_click(cx.listener(|this, _, _, cx| {
+                if this.bench.find_open {
+                    this.close_find();
+                } else {
+                    this.open_find(false);
+                }
+                cx.notify();
+            })));
+        }
+        header.into_any_element()
     }
 
     /// Switch between workspace surfaces; each surface owns its own tabs.
@@ -245,7 +248,7 @@ impl Gx {
     }
 
     pub(crate) fn render_file_tabs(&self, showing_file: bool, cx: &mut Context<Self>) -> AnyElement {
-        let mut strip = div().id("editor-file-tabs").flex().flex_1().min_w_0().h_full()
+        let mut strip = div().id("editor-file-tabs").flex().flex_shrink().min_w_0().h_full()
             .items_center().gap_1().overflow_x_scroll().track_scroll(&self.bench.file_tab_scroll);
         if showing_file {
             let mut names = HashMap::new();
@@ -284,17 +287,9 @@ impl Gx {
                     })));
             }
         }
-        div().flex().flex_1().min_w_0().h_full().items_center()
+        div().flex().flex_shrink().min_w_0().h_full().items_center()
             .child(self.render_view_switcher(cx)).child(strip)
             .child(crate::swipe::keep_for(self.bench.file_tab_scroll.clone())).into_any_element()
-    }
-
-    pub fn render_conversation_file_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        (self.bench.doc.is_none() && (self.bench.files().next().is_some() || self.docks.tabbed.iter().any(|t| self.tool_open(*t)))).then(|| {
-            div().absolute().top(px(38.)).left_0().right_0().h(px(36.))
-                .flex().border_b_1().border_color(rgba(0x0000000d)).bg(rgb(0xffffff))
-                .child(self.render_file_tabs(false, cx)).into_any_element()
-        })
     }
 
     pub(super) fn render_diff_view(&self, lines: &[DiffLine], lang: &str, width: f32, revert: Option<(usize, String, String)>, cx: &mut Context<Self>) -> AnyElement {

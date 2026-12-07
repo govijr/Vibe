@@ -521,11 +521,11 @@ impl Gx {
         let actions = self.row_actions(&group, staged, &section_key, None, None, cx);
         let toggle_key = section_key.clone();
         div().id(ElementId::Name(format!("section-head-{staged}").into())).group(group)
-            .flex().items_center().gap_1().h(px(26.)).px_1p5().rounded_md()
+            .w_full().flex().items_center().gap_1().h(px(26.)).px_1p5().rounded_md()
             .hover(|s| s.bg(rgb(HOVER_BG))).cursor_pointer().child(chevron(open))
             .child(div().flex_1().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(BODY))
                 .child(if staged { "Staged Changes" } else { "Changes" }))
-            .child(actions).child(div().w(px(26.)).flex().justify_center().text_size(px(10.5)).text_color(rgb(FAINT)).child(count.to_string()))
+            .child(actions).child(div().w(px(26.)).flex_none().flex().justify_center().text_size(px(10.5)).text_color(rgb(FAINT)).child(count.to_string()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.bench.collapsed.remove(&toggle_key) { this.bench.collapsed.insert(toggle_key.clone()); }
                 this.bench.change_rows = Arc::new(visible_change_rows(&this.bench.all_change_rows, &this.bench.collapsed));
@@ -615,6 +615,7 @@ impl Gx {
         div()
             .id(ElementId::Name(format!("cdir-{k}").into()))
             .group(group)
+            .w_full()
             .flex()
             .items_center()
             .gap_1()
@@ -627,7 +628,7 @@ impl Gx {
             .child(chevron(open))
             .child(dir_label(&node.name))
             .child(actions)
-            .child(div().w(px(26.)).flex().justify_center().child(div().size(px(6.)).rounded_full().bg(rgb(0xc7c7cc))))
+            .child(div().w(px(26.)).flex_none().flex().justify_center().child(div().size(px(6.)).rounded_full().bg(rgb(0xc7c7cc))))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.bench.collapsed.remove(&toggle) {
                     this.bench.collapsed.insert(toggle.clone());
@@ -648,6 +649,7 @@ impl Gx {
         div()
             .id(ElementId::Name(format!("cfile-{}", c.key()).into()))
             .group(group)
+            .w_full()
             .flex()
             .items_center()
             .gap_1p5()
@@ -763,6 +765,7 @@ impl Gx {
         };
         div()
                 .id(ElementId::NamedInteger("tree".into(), i as u64))
+                .w_full()
                 .flex()
                 .items_center()
                 .gap_1p5()

@@ -175,19 +175,6 @@ impl Gx {
                             })),
                     ),
                 )
-                .child(
-                    settings_row("Setup").child(
-                        div()
-                            .id("settings-onboarding")
-                            .text_color(rgb(ACCENT))
-                            .hover(|s| s.text_color(rgb(INK)))
-                            .cursor_pointer()
-                            .child("Run setup again…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_onboarding(None, cx);
-                            })),
-                    ),
-                )
                 .when(cfg!(unix), |section| section.child(
                     settings_row("Phone").child(
                         div()

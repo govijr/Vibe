@@ -207,10 +207,9 @@ impl Gx {
         // While recording a shortcut, the next keystroke is the shortcut,
         // before any binding gets to act on it.
         let me = cx.entity().downgrade();
-        gx._subscriptions.push(cx.intercept_keystrokes(move |ev, window, cx| {
+        gx._subscriptions.push(cx.intercept_keystrokes(move |ev, _window, cx| {
             if let Some(gx) = me.upgrade() {
-                let window = window.window_handle().window_id();
-                if gx.update(cx, |this, cx| this.record_keystroke(&ev.keystroke, cx) || this.onboarding_keystroke(&ev.keystroke, window, cx)) {
+                if gx.update(cx, |this, cx| this.record_keystroke(&ev.keystroke, cx)) {
                     cx.stop_propagation();
                 }
             }

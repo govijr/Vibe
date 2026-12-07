@@ -113,10 +113,6 @@ impl Gx {
             .flex_col()
             .pt(px(38.))
             .bg(rgb(0xffffff))
-            .when(self.bench.files().next().is_some() || self.docks.tabbed.iter().any(|t| self.tool_open(*t)), |d| d.child(
-                div().h(px(36.)).flex().flex_none().border_b_1().border_color(rgba(0x0000000d))
-                    .child(self.render_file_tabs(false, cx)),
-            ))
             .child(header)
             .child(strip)
             .child(path_bar)

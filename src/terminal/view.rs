@@ -142,7 +142,8 @@ impl Gx {
 
         let window_h = self.pane_rect(window).3;
         let height = fill_h.unwrap_or_else(|| self.term.height.unwrap_or(260.).clamp(MIN_H, (window_h / zoom - 140.).max(MIN_H)));
-        let grid_h = height * zoom - HEADER_H * zoom - 8. * zoom;
+        let in_toolbar = self.active_tool_tab() == Some(crate::docks::Tool::Terminal);
+        let grid_h = height * zoom - if in_toolbar { 0. } else { HEADER_H * zoom } - 8. * zoom;
         let grid_w = main_w - 2. * PAD_X * zoom;
         self.term.avail_w = grid_w;
         let scale = window.scale_factor();
@@ -196,7 +197,7 @@ impl Gx {
             }
         }
 
-        let header = self.render_terminal_header(cx);
+        let header = (!in_toolbar).then(|| self.render_terminal_header(cx));
         let active = self.term.active_id();
         let mut panes: Vec<gpui::AnyElement> = Vec::new();
         for (id, r) in cards {
@@ -205,8 +206,6 @@ impl Gx {
                 panes.push(div().id(ElementId::NamedInteger("term-pane-card".into(), id))
                     .absolute().left(gpui::px(r.x)).top(gpui::px(r.y))
                     .w(gpui::px(r.w)).h(gpui::px(r.h))
-                    .rounded(px(8.)).border_1()
-                    .border_color(if active == Some(id) { rgba(0x00000028) } else { rgba(0x00000016) })
                     .bg(rgb(0xfcfcfd))
                     .overflow_hidden()
                     .child(div().h(px(28.)).px(px(9.)).flex().items_center().gap(px(6.))
@@ -338,7 +337,7 @@ impl Gx {
                 }),
             )
             .when(fill_h.is_none(), |d| d.child(divider))
-            .child(header)
+            .children(header)
             .child(
                 div()
                     .id("term-grid")
@@ -629,8 +628,8 @@ impl Gx {
         true
     }
 
-    pub(super) fn render_terminal_header(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let mut tabs = div().flex().items_center().gap_0p5().min_w_0().overflow_hidden();
+    pub(crate) fn render_terminal_header(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mut tabs = div().id("terminal-session-tabs").flex().items_center().gap_0p5().min_w_0().overflow_x_scroll();
         let front = self.term.front_group_index();
         for (gi, g) in self.term.groups.iter().enumerate() {
             let on = front == Some(gi);
@@ -711,7 +710,8 @@ impl Gx {
             g.tree.leaves(&mut leaves);
             leaves.iter().filter(|id| !self.term.floating.iter().any(|pane| pane.id == **id)).count() > 1
         });
-        let workspace_switcher = (self.active_tool_tab() == Some(crate::docks::Tool::Terminal))
+        let in_toolbar = self.active_tool_tab() == Some(crate::docks::Tool::Terminal);
+        let workspace_switcher = in_toolbar
             .then(|| self.render_view_switcher(cx));
         let split = |this: &Self, key: &'static str, icon: &'static str, axis: crate::shell::Axis| {
             this.topbar_icon(key, icon, false, false).on_click(cx.listener(move |this, _, _, cx| {
@@ -736,10 +736,12 @@ impl Gx {
         };
         div()
             .flex()
+            .min_w_0()
             .items_center()
             .gap_1()
             .h(px(HEADER_H))
-            .flex_none()
+            .when(in_toolbar, |d| d.flex_shrink())
+            .when(!in_toolbar, |d| d.flex_none())
             .px(px(PAD_X - 6.))
             .child(self.tool_grip(crate::docks::Tool::Terminal))
             .children(workspace_switcher)

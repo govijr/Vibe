@@ -172,7 +172,6 @@ impl Gx {
             cmd("Export conversation as Markdown…", &crate::keymap::hint("ExportConversation"), Act::Export);
         }
         cmd("Settings", &crate::keymap::hint("OpenSettings"), Act::Settings);
-        cmd("Set up Vibe…", "Agent, look, Tailscale, keys", Act::Onboarding);
         cmd("Extensions…", &crate::keymap::hint("OpenExtensions"), Act::Extensions);
         cmd("Browse agents…", "", Act::Agents);
         cmd("Edit MCP servers…", "", Act::EditMcp);
@@ -356,7 +355,6 @@ impl Gx {
             Act::Export => self.export(cx),
             Act::History => self.toggle_sidebar(),
             Act::Settings => self.open_settings(),
-            Act::Onboarding => self.start_onboarding(None, cx),
             Act::Extensions => self.open_extensions(cx),
             Act::Agents => self.open_agent_registry(cx),
             Act::RemoteHosts => self.open_remote_hosts(cx),

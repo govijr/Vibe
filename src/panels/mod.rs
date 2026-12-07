@@ -96,7 +96,6 @@ enum Act {
     Export,
     History,
     Settings,
-    Onboarding,
     Extensions,
     Agents,
     Appearance(Appearance),

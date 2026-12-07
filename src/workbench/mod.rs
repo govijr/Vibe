@@ -398,7 +398,7 @@ pub struct Workbench {
     /// A diff or file open in the main pane, over the conversation.
     pub doc: Option<Doc>,
     agent_tab_closed: bool,
-    view_switcher_open: bool,
+    pub(crate) view_switcher_open: bool,
     pub find: Editor,
     pub replace: Editor,
     pub find_open: bool,

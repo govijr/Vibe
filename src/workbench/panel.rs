@@ -556,6 +556,7 @@ impl Gx {
             expanded.insert(change.key());
         }
         cx.spawn(async move |this, cx| {
+            let source = dir.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -578,6 +579,7 @@ impl Gx {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if Directory::from_view(this) != source { return; }
                 let b = &mut this.bench;
                 b.polling = false;
                 b.last_poll = Some(Instant::now());

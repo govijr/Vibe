@@ -16,6 +16,7 @@ impl Shell {
             dragging: None,
             sidebar_drag: None,
             switcher: false,
+            switcher_anchor: None,
             inbox: None,
             attention: 0,
             agent_states: HashMap::new(),
@@ -149,6 +150,12 @@ impl Shell {
                 match ev {
                     ShellEvent::Navigate { back } => this.navigate(*back, window, cx),
                     ShellEvent::ToggleSwitcher => {
+                        this.switcher_anchor = None;
+                        this.set_focus(id, window, cx);
+                        this.toggle_switcher(window, cx);
+                    }
+                    ShellEvent::ToggleSwitcherAt(bounds) => {
+                        this.switcher_anchor = Some(*bounds);
                         this.set_focus(id, window, cx);
                         this.toggle_switcher(window, cx);
                     }

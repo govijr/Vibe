@@ -203,14 +203,19 @@ impl Shell {
             .child(list)
             .child(footer);
 
+        let menu_left = self.switcher_anchor.map(|bounds| {
+            let width = window.viewport_size().width;
+            bounds.origin.x.max(gpx(8.)).min((width - px(376.) - gpx(8.)).max(gpx(8.)))
+        });
+        let menu_top = self.switcher_anchor.map(|bounds| bounds.origin.y + bounds.size.height + gpx(4.));
         div()
             .id("switcher-scrim")
             .absolute()
             .inset_0()
             .flex()
-            .justify_center()
+            .when(menu_left.is_none(), |d| d.justify_center())
             .items_start()
-            .pt(px(40.))
+            .when(menu_top.is_none(), |d| d.pt(px(40.)))
             .px_2()
             .pb_2()
             .track_focus(&self.focus)
@@ -228,7 +233,9 @@ impl Shell {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close_switcher(window, cx)),
             )
-            .child(panel)
+            .child(div().when_some(menu_left, |d, left| d.absolute().left(left))
+                .when_some(menu_top, |d, top| d.top(top))
+                .max_w_full().max_h_full().child(panel))
             .into_any_element()
     }
 

@@ -70,10 +70,8 @@ impl Render for Gx {
         let chat_w = pane_w - (left_w.unwrap_or(0.) + right_w.unwrap_or(0.)) * z;
         let chat_h = pane_h - bottom_h.unwrap_or(0.) * z;
 
-        // The Agent tab owns the whole split layout. Its tab strip spans
-        // the workspace, and file and tool tabs use the same area.
-        let agent_tabs = self.render_conversation_file_tabs(cx);
-        let chat_top = if agent_tabs.is_some() { 74. * z } else { 0. };
+        // Workspace selection and view tabs live in the window toolbar.
+        let chat_top = 0. * z;
         let chat_body_h = (chat_h - chat_top).max(0.);
         let chat_rect = shell::Rect { x: 0., y: 0., w: chat_w, h: chat_body_h };
         let mut leaves = Vec::new();
@@ -314,7 +312,7 @@ impl Render for Gx {
             self.term.focused = false;
         }
         let tab_content = div().relative().flex_1().min_h_0().flex().flex_col()
-            .pt(gpui::px(chat_top)).child(chat_area).children(agent_tabs);
+            .pt(gpui::px(chat_top)).child(chat_area);
         let center = div().flex_1().min_w_0().h_full().flex().flex_col().child(tab_content).children(bottom_el);
 
         let hide_pane_controls = crate::app_state::topbar_icons_auto_hide() && !(self.topbar_hovered || self.pane_controls_hovered);

@@ -121,6 +121,7 @@ impl Gx {
                 }
                 shell::ShellEvent::LeftFolder => cx.emit(shell::ShellEvent::LeftFolder),
                 shell::ShellEvent::ToggleSwitcher => cx.emit(shell::ShellEvent::ToggleSwitcher),
+                shell::ShellEvent::ToggleSwitcherAt(bounds) => cx.emit(shell::ShellEvent::ToggleSwitcherAt(*bounds)),
                 shell::ShellEvent::ToggleInbox => cx.emit(shell::ShellEvent::ToggleInbox),
                 shell::ShellEvent::PinsChanged => cx.emit(shell::ShellEvent::PinsChanged),
                 shell::ShellEvent::TopbarIconsChanged => cx.emit(shell::ShellEvent::TopbarIconsChanged),

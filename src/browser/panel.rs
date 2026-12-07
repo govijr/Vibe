@@ -69,6 +69,7 @@ impl Gx {
             || (self.inbox_shown && f32::from(self.pane.origin.x) < crate::app_state::sidebar_width(crate::app_state::Sidebar::Inbox) * self.zoom)
             || self.model_menu
             || self.mode_menu
+            || self.bench.view_switcher_open
             || self.confirm_delete.is_some()
             || cx.has_active_drag()
     }
@@ -112,11 +113,14 @@ impl Gx {
         false
     }
 
-    pub(super) fn render_browser_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_browser_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.browser.tabs.is_empty() { return None; }
         let b = &self.browser;
         let title = |tab: &Tab| if !tab.title.is_empty() { tab.title.clone() } else if !tab.url.is_empty() { tab.url.clone() } else { "New tab".into() };
-        let mut row = div().flex().gap_1().px_3().pb_2().text_size(px(11.)).overflow_hidden();
+        let in_toolbar = self.active_tool_tab() == Some(crate::docks::Tool::Browser);
+        let mut row = div().id("browser-toolbar-tabs").flex().min_w_0().gap_1().px_3().text_size(px(11.)).overflow_x_scroll()
+            .when(in_toolbar, |d| d.flex_shrink().items_center())
+            .when(!in_toolbar, |d| d.pb_2());
         for (index, tab) in b.tabs.iter().enumerate() {
             row = row.child(div().id(("browser-tab", index)).px_2().py_1().max_w(px(140.)).overflow_hidden()
                 .whitespace_nowrap().text_ellipsis().rounded_md().cursor_pointer().text_color(rgb(MUTED))
@@ -257,10 +261,7 @@ impl Gx {
             .min_h_0()
             .mx_3()
             .mb_3()
-            .rounded_lg()
             .overflow_hidden()
-            .border_1()
-            .border_color(rgba(0x0000000f))
             .child(surface);
         // These show only while the view is out of the way.
         if let Some(e) = &b.error {
@@ -341,7 +342,7 @@ impl Gx {
             .bg(rgb(0xffffff))
             .when(inset, |d| d.pt(px(38.)))
             .child(toolbar)
-            .children(self.render_browser_tabs(cx))
+            .children((self.active_tool_tab() != Some(crate::docks::Tool::Browser)).then(|| self.render_browser_tabs(cx)).flatten())
             .children(b.notice.clone().map(|n| {
                 div()
                     .id("browser-notice")

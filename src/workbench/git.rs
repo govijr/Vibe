@@ -76,15 +76,16 @@ pub(super) const STATUS_COMMANDS: &[&[&str]] = &[
 ];
 
 pub(super) fn status_script(marker: &str) -> String {
-    let mut script = String::from("GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0; export GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT; ");
-    for args in STATUS_COMMANDS {
+    let mut script = String::from("GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 LC_ALL=C; export GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT LC_ALL; ");
+    for (index, args) in STATUS_COMMANDS.iter().enumerate() {
         let args = args.iter().map(|arg| crate::platform::quote_posix(arg)).collect::<Vec<_>>().join(" ");
-        script.push_str(&format!(r#"git {args} 2>/dev/null; printf '\000{marker}:%s\000' "$?"; "#));
+        let stderr = if index == 0 || index == 7 { "2>&1" } else { "2>/dev/null" };
+        script.push_str(&format!(r#"git {args} {stderr}; printf '\000{marker}:%s\000' "$?"; "#));
     }
     script
 }
 
-pub(super) fn parse_status_frames(raw: &[u8], marker: &str) -> Result<Vec<Option<String>>, String> {
+pub(super) fn parse_status_frames(raw: &[u8], marker: &str) -> Result<Vec<Result<String, String>>, String> {
     let result = String::from_utf8_lossy(raw);
     let separator = format!("\0{marker}:");
     let mut segments = result.split(&separator);
@@ -93,10 +94,27 @@ pub(super) fn parse_status_frames(raw: &[u8], marker: &str) -> Result<Vec<Option
     for _ in STATUS_COMMANDS {
         let (code, next) = segments.next().and_then(|segment| segment.split_once('\0'))
             .ok_or("The remote host returned an incomplete Git status.")?;
-        values.push((code == "0").then(|| text.to_owned()));
+        values.push(if code == "0" { Ok(text.to_owned()) } else { Err(if text.trim().is_empty() { format!("Git status command failed (exit {code})") } else { text.trim().to_string() }) });
         text = next;
     }
     Ok(values)
+}
+
+pub(super) fn repo_probe(result: Result<String, String>) -> Result<bool, String> {
+    match result {
+        Ok(value) if value.trim() == "true" => Ok(true),
+        Ok(value) if value.trim() == "false" => Ok(false),
+        Err(error) if error.contains("not a git repository") => Ok(false),
+        Ok(_) => Err("Git returned an unexpected repository check result.".into()),
+        Err(error) => Err(error),
+    }
+}
+
+fn local_repo_probe(dir: &Directory) -> Result<String, String> {
+    #[cfg(all(unix, not(test)))]
+    { crate::host::workspace::git(&dir.path, STATUS_COMMANDS[0], &[("LC_ALL", Path::new("C"))]) }
+    #[cfg(any(not(unix), test))]
+    { git_local_with_env(&dir.path, STATUS_COMMANDS[0], &[("LC_ALL".to_string(), PathBuf::from("C"))]) }
 }
 
 pub(super) fn read_status(dir: &Directory) -> Result<Status, String> {
@@ -112,14 +130,15 @@ pub(super) fn read_status(dir: &Directory) -> Result<Status, String> {
     };
     let value = |index: usize| match &snapshot {
         Some(values) => values[index].clone(),
-        None => git(dir, STATUS_COMMANDS[index]).ok(),
+        None if index == 0 => local_repo_probe(dir),
+        None => git(dir, STATUS_COMMANDS[index]),
     };
-    if value(0).as_deref().map(str::trim) != Some("true") {
+    if !repo_probe(value(0))? {
         return Ok(Status::default());
     }
-    let has_commits = value(1).is_some();
-    let branch = value(2).or_else(|| value(3)).unwrap_or_default().trim().to_string();
-    let upstream = value(4).is_some();
+    let has_commits = value(1).is_ok();
+    let branch = value(2).or_else(|_| value(3)).unwrap_or_default().trim().to_string();
+    let upstream = value(4).is_ok();
     let (behind, ahead) = if upstream {
         let raw = value(5).unwrap_or_default();
         let mut n = raw.split_whitespace().map(|n| n.parse().unwrap_or(0));
@@ -127,8 +146,8 @@ pub(super) fn read_status(dir: &Directory) -> Result<Status, String> {
     } else {
         (0, 0)
     };
-    let has_remote = value(6).is_some_and(|r| !r.trim().is_empty());
-    let raw = value(7).unwrap_or_default();
+    let has_remote = value(6).is_ok_and(|r| !r.trim().is_empty());
+    let raw = value(7)?;
     let mut changes = Vec::new();
     let mut parts = raw.split('\0').filter(|s| !s.is_empty());
     while let Some(entry) = parts.next() {

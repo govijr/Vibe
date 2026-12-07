@@ -73,6 +73,7 @@ pub(crate) use helpers::workspace_label;
 pub enum ShellEvent {
     Navigate { back: bool },
     ToggleSwitcher,
+    ToggleSwitcherAt(gpui::Bounds<gpui::Pixels>),
     /// The agent inbox: every conversation's state, the ones that want you first.
     ToggleInbox,
     /// Something else is opening in the inbox's place.
@@ -372,6 +373,7 @@ pub struct Shell {
     /// in the window.
     sidebar_drag: Option<(Sidebar, f32)>,
     switcher: bool,
+    switcher_anchor: Option<gpui::Bounds<gpui::Pixels>>,
     /// The agent inbox's sidebar, while it's open.
     inbox: Option<inbox::Inbox>,
     /// How many conversations want you, as of the last change seen.

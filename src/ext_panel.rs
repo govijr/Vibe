@@ -31,7 +31,7 @@ use wry::{dpi, Rect, WebView, WebViewBuilder};
 use crate::{
     browser::rect_of,
     docks::Tool,
-    theme::{px, rgb, rgba},
+    theme::{px, rgb},
     chat::Gx,
     ui::{ACCENT, BODY, DANGER, FAINT, HOVER_BG, INK, MUTED},
 };
@@ -809,13 +809,10 @@ impl Gx {
         false
     }
 
-    pub fn render_ext_panel(&mut self, width: f32, inset: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let css = theme_css();
-        if let Some(r) = self.ext_panels.current_mut() {
-            r.ensure(window, &css, cx);
-            r.apply_theme(&css);
-        }
+    pub(crate) fn render_ext_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.ext_panels;
+        let in_toolbar = self.active_tool_tab() == Some(Tool::Extension);
+        let selector = in_toolbar.then(|| self.render_view_switcher(cx));
         let icon = |id: &'static str, path: &'static str| {
             div()
                 .id(id)
@@ -829,7 +826,7 @@ impl Gx {
                 .cursor_pointer()
                 .child(gpui::svg().path(path).size(px(15.)).text_color(rgb(MUTED)))
         };
-        let mut tabs = div().flex_1().min_w_0().flex().items_center().gap_1().overflow_hidden();
+        let mut tabs = div().id("extension-toolbar-tabs").flex_shrink().min_w_0().flex().items_center().gap_1().overflow_x_scroll();
         for (i, r) in p.list.iter().enumerate() {
             let on = i == p.current;
             tabs = tabs.child(
@@ -884,10 +881,13 @@ impl Gx {
             .flex()
             .items_center()
             .gap_1()
-            .h(px(48.))
+            .h(px(if in_toolbar { 34. } else { 48. }))
+            .min_w_0()
+            .when(in_toolbar, |d| d.flex_shrink())
+            .when(!in_toolbar, |d| d.flex_none())
             .px_3()
-            .flex_none()
             .child(self.tool_grip(Tool::Extension))
+            .children(selector)
             .child(tabs)
             .child(reels_controls)
             .child(icon("ext-reload", "icons/reload.svg").on_click(cx.listener(|this, _, _, cx| {
@@ -904,6 +904,17 @@ impl Gx {
                 cx.notify();
             })));
 
+        toolbar.into_any_element()
+    }
+
+    pub fn render_ext_panel(&mut self, width: f32, inset: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let css = theme_css();
+        if let Some(r) = self.ext_panels.current_mut() {
+            r.ensure(window, &css, cx);
+            r.apply_theme(&css);
+        }
+        let toolbar = (self.active_tool_tab() != Some(Tool::Extension)).then(|| self.render_ext_toolbar(cx));
+        let p = &self.ext_panels;
         let Some(r) = p.current() else {
             return div().into_any_element();
         };
@@ -931,11 +942,8 @@ impl Gx {
             .min_h_0()
             .mx_3()
             .mb_3()
-            .rounded_lg()
             .overflow_hidden()
             .bg(rgb(0xffffff))
-            .border_1()
-            .border_color(rgba(0x0000000f))
             .child(surface);
         if let Some(e) = &r.error {
             content = content.child(
@@ -982,7 +990,7 @@ impl Gx {
             .flex_col()
             .bg(rgb(0xffffff))
             .when(inset, |d| d.pt(px(38.)))
-            .child(toolbar)
+            .children(toolbar)
             .child(content)
             .into_any_element()
     }
