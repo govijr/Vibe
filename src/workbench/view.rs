@@ -295,8 +295,7 @@ impl Gx {
             Some(true) => {}
         }
         let s = &b.status;
-        let staged: Vec<&Change> = s.changes.iter().filter(|c| c.staged).collect();
-        let unstaged: Vec<&Change> = s.changes.iter().filter(|c| !c.staged).collect();
+        let has_staged = s.changes.iter().any(|c| c.staged);
 
         // ----- commit box -----
         let branch = if s.branch.is_empty() { "this branch".to_string() } else { s.branch.clone() };
@@ -370,7 +369,7 @@ impl Gx {
         let (label, enabled) = if b.busy {
             ("Working…".to_string(), false)
         } else if !nothing {
-            (if staged.is_empty() { "Commit all".to_string() } else { "Commit".to_string() }, true)
+            (if !has_staged { "Commit all".to_string() } else { "Commit".to_string() }, true)
         } else if s.ahead > 0 {
             (format!("Push  ↑{}", s.ahead), true)
         } else if publish {
@@ -483,20 +482,20 @@ impl Gx {
         }
 
         // ----- lists -----
-        let mut list = div().id("changes-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().px_1p5().pb_4();
-        if nothing {
-            list = list.child(div().px_3().pt_4().text_size(px(12.)).text_color(rgb(FAINT)).child(if s.ahead > 0 {
+        let list = if nothing {
+            div().flex_1().min_h_0().px_4().pt_4().text_size(px(12.)).text_color(rgb(FAINT)).child(if s.ahead > 0 {
                 format!("No changes. {} commit{} to push.", s.ahead, if s.ahead == 1 { "" } else { "s" })
-            } else {
-                "No changes since the last commit.".into()
-            }));
-        }
-        if !staged.is_empty() {
-            list = list.child(self.render_section(true, &staged, width, cx));
-        }
-        if !unstaged.is_empty() {
-            list = list.child(self.render_section(false, &unstaged, width, cx));
-        }
+            } else { "No changes since the last commit.".into() }).into_any_element()
+        } else {
+            let rows = b.change_rows.clone();
+            gpui::uniform_list("changes-list", rows.len(), cx.processor(move |this: &mut Gx, range: std::ops::Range<usize>, _, cx| {
+                range.filter_map(|i| match rows.get(i)? {
+                    ChangeRow::Section(staged, count) => Some(this.render_section(*staged, *count, cx)),
+                    ChangeRow::Directory(staged, node, depth) => Some(this.render_change_dir(*staged, node, *depth, i, cx)),
+                    ChangeRow::File(index, depth) => this.bench.status.changes.get(*index).map(|c| this.render_change_file(c, *depth, i, cx)),
+                }).collect::<Vec<_>>()
+            })).track_scroll(b.changes_scroll.clone()).flex_1().min_h_0().px_1p5().into_any_element()
+        };
 
         let mut col = div().flex().flex_col().size_full().children(self.render_branch_bar(cx)).child(commit_area).child(list);
         if let (Some((n, _)), None) = (&b.notice, &b.doc) {
@@ -515,61 +514,23 @@ impl Gx {
         col.into_any_element()
     }
 
-    pub(super) fn render_section(&self, staged: bool, changes: &[&Change], _width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let b = &self.bench;
+    pub(super) fn render_section(&self, staged: bool, count: usize, cx: &mut Context<Self>) -> AnyElement {
         let section_key = key(staged, "");
-        let open = !b.collapsed.contains(&section_key);
+        let open = !self.bench.collapsed.contains(&section_key);
         let group: SharedString = format!("section-{staged}").into();
-        let paths: Vec<String> = changes.iter().map(|c| c.path.clone()).collect();
-        let owned: Vec<Change> = changes.iter().map(|c| (*c).clone()).collect();
-        let actions = self.row_actions(&group, staged, &section_key, paths, owned, None, cx);
+        let actions = self.row_actions(&group, staged, &section_key, None, None, cx);
         let toggle_key = section_key.clone();
-        let header = div()
-            .id(ElementId::Name(format!("section-head-{staged}").into()))
-            .group(group)
-            .flex()
-            .items_center()
-            .gap_1()
-            .h(px(28.))
-            .px_1p5()
-            .mt_1()
-            .rounded_md()
-            .hover(|s| s.bg(rgb(HOVER_BG)))
-            .cursor_pointer()
-            .child(chevron(open))
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(BODY))
-                    .child(if staged { "Staged Changes" } else { "Changes" }),
-            )
-            .child(actions)
-            .child(div().w(px(26.)).flex().justify_center().text_size(px(10.5)).text_color(rgb(FAINT)).child(changes.len().to_string()))
+        div().id(ElementId::Name(format!("section-head-{staged}").into())).group(group)
+            .flex().items_center().gap_1().h(px(26.)).px_1p5().rounded_md()
+            .hover(|s| s.bg(rgb(HOVER_BG))).cursor_pointer().child(chevron(open))
+            .child(div().flex_1().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(BODY))
+                .child(if staged { "Staged Changes" } else { "Changes" }))
+            .child(actions).child(div().w(px(26.)).flex().justify_center().text_size(px(10.5)).text_color(rgb(FAINT)).child(count.to_string()))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.bench.collapsed.remove(&toggle_key) {
-                    this.bench.collapsed.insert(toggle_key.clone());
-                }
+                if !this.bench.collapsed.remove(&toggle_key) { this.bench.collapsed.insert(toggle_key.clone()); }
+                this.bench.change_rows = Arc::new(visible_change_rows(&this.bench.all_change_rows, &this.bench.collapsed));
                 cx.notify();
-            }));
-        let mut col = div().flex().flex_col().child(header);
-        if !open {
-            return col.into_any_element();
-        }
-        let refs: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
-        let tree = compact(build_tree(&refs));
-        let by_path: HashMap<&str, &Change> = changes.iter().map(|c| (c.path.as_str(), *c)).collect();
-        let mut rows = Vec::new();
-        flatten(&tree, 0, &|n| !b.collapsed.contains(&key(staged, &n.path)), &mut rows);
-        for (i, (node, depth)) in rows.into_iter().enumerate() {
-            if node.dir {
-                col = col.child(self.render_change_dir(staged, node, depth, i, changes, cx));
-            } else if let Some(c) = by_path.get(node.path.as_str()) {
-                col = col.child(self.render_change_file(c, depth, i, cx));
-            }
-        }
-        col.into_any_element()
+            })).into_any_element()
     }
 
     /// The hover actions on a section, folder or file row: open, discard
@@ -580,12 +541,12 @@ impl Gx {
         group: &SharedString,
         staged: bool,
         confirm_key: &str,
-        paths: Vec<String>,
-        changes: Vec<Change>,
+        target: Option<String>,
         open_path: Option<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let confirming = self.bench.confirm.as_deref() == Some(confirm_key);
+        let discard_target = target.clone();
         let id = |name: &str| ElementId::Name(format!("{name}-{confirm_key}").into());
         let mut row = div()
             .flex()
@@ -620,7 +581,7 @@ impl Gx {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         if this.bench.confirm.as_deref() == Some(k.as_str()) {
-                            let set = changes.clone();
+                            let set: Vec<Change> = this.bench.status.changes.iter().filter(|c| !c.staged && matches_change_target(&c.path, discard_target.as_deref())).cloned().collect();
                             this.git_action(cx, move |dir| discard(dir, &set));
                         } else {
                             this.bench.confirm = Some(k.clone());
@@ -631,7 +592,10 @@ impl Gx {
         }
         row = row.child(icon_button(id("stage"), if staged { "−" } else { "+" }).on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
-            let p = paths.clone();
+            let p: Vec<String> = match &target {
+                Some(path) => vec![path.clone()],
+                None => vec![".".to_string()],
+            };
             if staged {
                 this.git_action(cx, move |dir| unstage(dir, &p));
             } else {
@@ -642,13 +606,11 @@ impl Gx {
         row.into_any_element()
     }
 
-    pub(super) fn render_change_dir(&self, staged: bool, node: &Node, depth: usize, i: usize, all: &[&Change], cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_change_dir(&self, staged: bool, node: &Node, depth: usize, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let k = key(staged, &node.path);
         let open = !self.bench.collapsed.contains(&k);
         let group: SharedString = format!("cdir-{staged}-{i}").into();
-        let prefix = format!("{}/", node.path);
-        let inside: Vec<Change> = all.iter().filter(|c| c.path.starts_with(&prefix)).map(|c| (*c).clone()).collect();
-        let actions = self.row_actions(&group, staged, &k, vec![node.path.clone()], inside, None, cx);
+        let actions = self.row_actions(&group, staged, &k, Some(node.path.clone()), None, cx);
         let toggle = k.clone();
         div()
             .id(ElementId::Name(format!("cdir-{k}").into()))
@@ -670,6 +632,7 @@ impl Gx {
                 if !this.bench.collapsed.remove(&toggle) {
                     this.bench.collapsed.insert(toggle.clone());
                 }
+                this.bench.change_rows = Arc::new(visible_change_rows(&this.bench.all_change_rows, &this.bench.collapsed));
                 cx.notify();
             }))
             .into_any_element()
@@ -680,7 +643,7 @@ impl Gx {
         let group: SharedString = format!("cfile-{}-{i}", c.staged).into();
         let (letter, color) = status_style(c);
         let deleted = c.status == 'D';
-        let actions = self.row_actions(&group, c.staged, &c.key(), vec![c.path.clone()], vec![c.clone()], (!deleted).then(|| c.path.clone()), cx);
+        let actions = self.row_actions(&group, c.staged, &c.key(), Some(c.path.clone()), (!deleted).then(|| c.path.clone()), cx);
         let change = c.clone();
         div()
             .id(ElementId::Name(format!("cfile-{}", c.key()).into()))
@@ -748,10 +711,6 @@ impl Gx {
 
     pub(super) fn render_files(&self, cx: &mut Context<Self>) -> AnyElement {
         let b = &self.bench;
-        let showing = match (&b.doc, &b.file.viewing) {
-            (Some(Doc::File), Some(v)) => Some(v.path.as_str()),
-            _ => None,
-        };
         let Some(tree) = &b.tree else {
             if self.remote_host.is_some() && b.tree_requested && !b.loading_tree {
                 let retry = text_button("retry-files", "Retry").on_click(cx.listener(|this, _, _, cx| {
@@ -765,117 +724,124 @@ impl Gx {
         if tree.is_empty() {
             return empty_state("No files here yet.", None);
         }
-        let changed: HashMap<&str, &Change> = b.status.changes.iter().map(|c| (c.path.as_str(), c)).collect();
-        let mut rows = Vec::new();
-        flatten(tree, 0, &|n| b.dirs_open.contains(&n.path), &mut rows);
-        let mut list = div().id("file-tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().px_1p5().pb_4();
-        for (i, (node, depth)) in rows.into_iter().enumerate() {
-            let path = node.path.clone();
-            let menu_path = path.clone();
-            let drag_path = path.clone();
-            let drop_folder = if node.dir { path.clone() } else { parent_path(&path).to_string() };
-            let external_folder = drop_folder.clone();
-            let is_dir = node.dir;
-            let open = is_dir && b.dirs_open.contains(&node.path);
-            let mark: Option<(&str, u32)> = if is_dir {
-                let pre = format!("{}/", node.path);
-                b.status.changes.iter().any(|c| c.path.starts_with(&pre)).then_some(("●", 0xb0b0b5))
-            } else {
-                changed.get(node.path.as_str()).map(|c| status_style(c))
-            };
-            let name_color = match mark {
-                Some((_, c)) if !is_dir => c,
-                _ => INK,
-            };
-            list = list.child(
-                div()
-                    .id(ElementId::NamedInteger("tree".into(), i as u64))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .h(px(26.))
-                    .pl(px(6. + depth as f32 * 12.))
-                    .pr_1p5()
-                    .rounded_md()
-                    .when(showing == Some(node.path.as_str())
-                        || b.file_menu.as_ref().is_some_and(|menu| menu.path == node.path), |d| d.bg(rgb(0xf0f0f2)))
-                    .hover(|s| s.bg(rgb(HOVER_BG)))
-                    .drag_over::<DraggedTreeItem>(|s, _, _, _| s.bg(rgba(0x4a6cf726)))
-                    .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgba(0x4a6cf726)))
-                    .on_drag(DraggedTreeItem { path: drag_path }, |item, _, _, cx| cx.new(|_| item.clone()))
-                    .on_drop(cx.listener(move |this, item: &DraggedTreeItem, _, cx| {
-                        this.move_tree_item(&item.path, &drop_folder, cx);
-                        cx.stop_propagation();
-                    }))
-                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
-                        this.import_dropped_paths(paths.paths(), external_folder.clone(), cx);
-                        cx.stop_propagation();
-                    }))
-                    .cursor_pointer()
-                    .map(|d| {
-                        if is_dir {
-                            d.child(chevron(open))
-                        } else {
-                            d.child(div().w(px(6.)).flex_none()).child(file_icons::icon(&node.name))
-                        }
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(12.5))
-                            .text_color(rgb(name_color))
-                            .child(node.name.clone()),
-                    )
-                    .children(mark.map(|(m, c)| {
-                        div()
-                            .w(px(22.))
-                            .flex()
-                            .flex_none()
-                            .justify_center()
-                            .font_family(crate::platform::MONO_FONT)
-                            .text_size(px(if is_dir { 8. } else { 11. }))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(c))
-                            .child(m.to_string())
-                    }))
-                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                        this.open_file_menu(menu_path.clone(), is_dir, ev.position, window);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if is_dir {
-                            if !this.bench.dirs_open.remove(&path) {
-                                this.bench.dirs_open.insert(path.clone());
-                                if this.bench.tree_partial.contains(&path) {
-                                    this.load_tree_dir(path.clone(), cx);
-                                }
-                            }
-                        } else {
-                            this.view_file(&path, cx);
-                        }
-                        cx.notify();
-                    })),
-            );
-            if open && b.tree_loading_dirs.contains(&node.path) {
-                list = list.child(
-                    div().h(px(26.)).flex().items_center().pl(px(6. + (depth + 1) as f32 * 12. + 20.))
-                        .text_size(px(12.)).text_color(rgb(FAINT)).child("Listing the rest…"),
-                );
-            }
-        }
+        let rows = b.file_rows.clone();
+        let list = gpui::uniform_list("file-tree", rows.len(), cx.processor(move |this: &mut Gx, range: std::ops::Range<usize>, _, cx| {
+            range.filter_map(|i| rows.get(i).map(|(node, depth)| this.render_file_tree_row(node, *depth, i, cx))).collect::<Vec<_>>()
+        })).track_scroll(b.files_scroll.clone()).flex_1().min_h_0().px_1p5();
+        let mut panel = div().flex_1().min_h_0().flex().flex_col().child(list);
         if b.tree_partial.contains("") {
-            list = list.child(
-                div().px(px(6.)).pt_3().text_size(px(11.5)).text_color(rgb(FAINT)).child(format!(
-                    "This folder has more than {} items, so some aren’t listed. Open a subfolder to see all of it.",
-                    group_thousands(compose::LIST_LIMIT),
-                )),
-            );
+            panel = panel.child(div().px_3().py_2().text_size(px(11.5)).text_color(rgb(FAINT)).child(format!(
+                "This remote listing is incomplete ({} items). Open a subfolder to load more.", group_thousands(compose::LIST_LIMIT))));
         }
-        list.into_any_element()
+        panel.into_any_element()
     }
+
+    fn render_file_tree_row(&self, node: &Node, depth: usize, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let b = &self.bench;
+        let showing = match (&b.doc, &b.file.viewing) {
+            (Some(Doc::File), Some(v)) => Some(v.path.as_str()),
+            _ => None,
+        };
+        let path = node.path.clone();
+        let menu_path = path.clone();
+        let drag_path = path.clone();
+        let drop_folder = if node.dir { path.clone() } else { parent_path(&path).to_string() };
+        let external_folder = drop_folder.clone();
+        let is_dir = node.dir;
+        let open = is_dir && b.dirs_open.contains(&node.path);
+        let mark: Option<(&str, u32)> = if is_dir {
+            let pre = format!("{}/", node.path);
+            let index = b.status.changes.partition_point(|c| c.path.as_str() < pre.as_str());
+            b.status.changes.get(index).is_some_and(|c| c.path.starts_with(&pre)).then_some(("●", 0xb0b0b5))
+        } else {
+            let index = b.status.changes.partition_point(|c| c.path.as_str() < node.path.as_str());
+            b.status.changes.get(index).filter(|c| c.path == node.path).map(status_style)
+        };
+        let name_color = match mark {
+            Some((_, c)) if !is_dir => c,
+            _ => INK,
+        };
+        div()
+                .id(ElementId::NamedInteger("tree".into(), i as u64))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .h(px(26.))
+                .pl(px(6. + depth as f32 * 12.))
+                .pr_1p5()
+                .rounded_md()
+                .when(showing == Some(node.path.as_str())
+                    || b.file_menu.as_ref().is_some_and(|menu| menu.path == node.path), |d| d.bg(rgb(0xf0f0f2)))
+                .hover(|s| s.bg(rgb(HOVER_BG)))
+                .drag_over::<DraggedTreeItem>(|s, _, _, _| s.bg(rgba(0x4a6cf726)))
+                .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgba(0x4a6cf726)))
+                .on_drag(DraggedTreeItem { path: drag_path }, |item, _, _, cx| cx.new(|_| item.clone()))
+                .on_drop(cx.listener(move |this, item: &DraggedTreeItem, _, cx| {
+                    this.move_tree_item(&item.path, &drop_folder, cx);
+                    cx.stop_propagation();
+                }))
+                .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                    this.import_dropped_paths(paths.paths(), external_folder.clone(), cx);
+                    cx.stop_propagation();
+                }))
+                .cursor_pointer()
+                .map(|d| {
+                    if is_dir {
+                        d.child(chevron(open))
+                    } else {
+                        d.child(div().w(px(6.)).flex_none()).child(file_icons::icon(&node.name))
+                    }
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.5))
+                        .text_color(rgb(name_color))
+                        .child(node.name.clone()),
+                )
+                .children(mark.map(|(m, c)| {
+                    div()
+                        .w(px(22.))
+                        .flex()
+                        .flex_none()
+                        .justify_center()
+                        .font_family(crate::platform::MONO_FONT)
+                        .text_size(px(if is_dir { 8. } else { 11. }))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(c))
+                        .child(m.to_string())
+                }))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.open_file_menu(menu_path.clone(), is_dir, ev.position, window);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if is_dir {
+                        if !this.bench.dirs_open.remove(&path) {
+                            this.bench.dirs_open.insert(path.clone());
+                            if this.bench.tree_partial.contains(&path) {
+                                this.load_tree_dir(path.clone(), cx);
+                            }
+                        }
+                    } else {
+                        this.view_file(&path, cx);
+                    }
+                    if is_dir {
+                        if let Some(tree) = &this.bench.tree {
+                            this.bench.file_rows = Arc::new(visible_file_rows(tree, &this.bench.dirs_open));
+                        }
+                    }
+                    cx.notify();
+                }))
+        .into_any_element()
+    }
+}
+
+fn matches_change_target(path: &str, target: Option<&str>) -> bool {
+    target.is_none_or(|target| path == target || path.strip_prefix(target).is_some_and(|rest| rest.starts_with('/')))
 }

@@ -364,6 +364,9 @@ impl Gx {
                 self.bench.dirs_open.insert(folder.to_string());
                 folder = parent_path(folder);
             }
+            if let Some(tree) = &self.bench.tree {
+                self.bench.file_rows = Arc::new(visible_file_rows(tree, &self.bench.dirs_open));
+            }
             id
         };
         if activate {

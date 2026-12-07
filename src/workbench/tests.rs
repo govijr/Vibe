@@ -456,3 +456,44 @@ fn markdown_preview_styles_keep_unicode_on_character_boundaries() {
     assert!(styles[0].1.background_color.is_some());
     assert!(ranges.iter().all(|range| text.get(range.clone()).is_some()));
 }
+
+#[test]
+fn change_rows_handle_large_lists_and_collapsed_folders() {
+    let changes = (0..100_000).map(|i| Change {
+        path: format!("glyphs/U{i:06}.svg"), status: '?', staged: false, added: 0, removed: 0,
+    }).collect();
+    let status = Status { repo: true, changes, ..Default::default() };
+    let rows = change_rows(&status, &HashSet::new());
+    assert_eq!(rows.len(), 100_002);
+    assert!(matches!(&rows[0], ChangeRow::Section(false, 100_000)));
+    assert!(matches!(&rows[1], ChangeRow::Directory(false, node, 0) if node.path == "glyphs"));
+    assert!(matches!(&rows[100_001], ChangeRow::File(_, 1)));
+    let collapsed = HashSet::from([key(false, "glyphs")]);
+    assert_eq!(visible_change_rows(&rows, &collapsed).len(), 2);
+    let collapsed = HashSet::from([key(false, "")]);
+    assert_eq!(visible_change_rows(&rows, &collapsed).len(), 1);
+}
+
+#[test]
+fn local_file_tree_lists_more_than_twenty_thousand_entries() {
+    let root = std::env::temp_dir().join(format!("gx-large-tree-{:x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&root).unwrap();
+    for i in 0..20_001 {
+        std::fs::write(root.join(format!("file-{i:05}")), b"").unwrap();
+    }
+    let (paths, _) = scan_local_tree(&root, None).unwrap();
+    assert_eq!(paths.len(), 20_001);
+    assert!(paths.contains(&"file-20000".to_string()));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn file_tree_rows_cover_large_expanded_folder() {
+    let paths: Vec<String> = (0..100_000).map(|i| format!("glyphs/file-{i:06}")).collect();
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let tree = build_tree(&refs);
+    assert_eq!(visible_file_rows(&tree, &HashSet::new()).len(), 1);
+    let rows = visible_file_rows(&tree, &HashSet::from(["glyphs".to_string()]));
+    assert_eq!(rows.len(), 100_001);
+    assert_eq!(rows.last().unwrap().0.path, "glyphs/file-099999");
+}

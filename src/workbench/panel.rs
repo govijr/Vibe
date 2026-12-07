@@ -71,20 +71,21 @@ impl Gx {
         self.bench.loading_tree = true;
         let dir = Directory::from_view(self);
         let revision = self.bench.tree_revision;
+        let open = self.bench.dirs_open.clone();
         cx.spawn(async move |this, cx| {
             let source = dir.clone();
             let result = cx.background_executor().spawn(async move {
                 let (listing, dirs) = if dir.host.is_some() {
                     (dir.remote_listing("", compose::LIST_LIMIT)?, None)
                 } else if let Some((paths, dirs)) = scan_local_tree(&dir.path, previous.as_deref()) {
-                    // Local folders aren't listed in parts; just say the list is incomplete.
-                    let partial = if paths.len() >= compose::LIST_LIMIT { HashSet::from([String::new()]) } else { HashSet::new() };
-                    (Listing { paths, partial }, Some(Arc::new(dirs)))
+                    (Listing { paths, partial: HashSet::new() }, Some(Arc::new(dirs)))
                 } else {
                     return Ok(None);
                 };
                 let refs: Vec<&str> = listing.paths.iter().map(String::as_str).collect();
-                Ok::<_, String>(Some((build_tree(&refs), listing, dirs)))
+                let tree = build_tree(&refs);
+                let rows = visible_file_rows(&tree, &open);
+                Ok::<_, String>(Some((tree, listing, dirs, rows, open)))
             }).await;
             let _ = this.update(cx, |this, cx| {
                 if this.bench.tree_revision != revision || Directory::from_view(this) != source {
@@ -96,7 +97,8 @@ impl Gx {
                     crate::wake::poke();
                 }
                 match result {
-                    Ok(Some((tree, listing, dirs))) => {
+                    Ok(Some((tree, listing, dirs, rows, open))) => {
+                        this.bench.file_rows = Arc::new(if this.bench.dirs_open == open { rows } else { visible_file_rows(&tree, &this.bench.dirs_open) });
                         this.bench.tree = Some(tree);
                         this.bench.tree_partial = listing.partial;
                         this.bench.tree_paths = if source.host.is_some() { listing.paths } else { Vec::new() };
@@ -146,7 +148,9 @@ impl Gx {
                     Ok(listing) => {
                         merge_listing(&mut this.bench.tree_paths, &mut this.bench.tree_partial, &path, listing);
                         let refs: Vec<&str> = this.bench.tree_paths.iter().map(String::as_str).collect();
-                        this.bench.tree = Some(build_tree(&refs));
+                        let tree = build_tree(&refs);
+                        this.bench.file_rows = Arc::new(visible_file_rows(&tree, &this.bench.dirs_open));
+                        this.bench.tree = Some(tree);
                         this.load_open_partial_dirs(cx);
                     }
                     Err(error) => {
@@ -546,6 +550,7 @@ impl Gx {
         let look_worktree = self.bench.linked_worktree.is_none() && self.remote_host.is_none();
         // Outside git, a remote Files tree has nothing else to say it changed.
         let fingerprint = self.remote_host.is_some() && self.bench.open && self.bench.tab() == Tab::Files;
+        let collapsed = self.bench.collapsed.clone();
         let mut expanded: HashSet<String> = self.bench.expanded.clone();
         if let Some(Doc::Diff { change, .. }) = &self.bench.doc {
             expanded.insert(change.key());
@@ -555,6 +560,9 @@ impl Gx {
                 .background_executor()
                 .spawn(async move {
                     let status = read_status(&dir)?;
+                    let all_rows = change_rows(&status, &HashSet::new());
+                    let rows = visible_change_rows(&all_rows, &collapsed);
+                    let count = status.changes.iter().map(|c| c.path.as_str()).collect::<HashSet<_>>().len();
                     let fingerprint = (fingerprint && !status.repo).then(|| dir.remote_tree_fingerprint().ok()).flatten();
                     let diffs: HashMap<String, Vec<DiffLine>> = status
                         .changes
@@ -566,14 +574,14 @@ impl Gx {
                         let here = dir.path.canonicalize().unwrap_or_else(|_| dir.path.clone());
                         crate::shell::project_of(&here) != here
                     });
-                    Ok::<_, String>((status, diffs, linked, fingerprint))
+                    Ok::<_, String>((status, diffs, linked, fingerprint, rows, all_rows, count, collapsed))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 let b = &mut this.bench;
                 b.polling = false;
                 b.last_poll = Some(Instant::now());
-                let (status, diffs, linked, fingerprint) = match result {
+                let (status, diffs, linked, fingerprint, rows, all_rows, count, collapsed) = match result {
                     Ok(data) => data,
                     Err(error) => {
                         let lost = crate::remote::unreachable(&error) || crate::remote::needs_login(&error);
@@ -599,14 +607,19 @@ impl Gx {
                     b.tree_fingerprint = Some(fingerprint);
                 }
                 b.repo = Some(status.repo);
+                b.change_rows = Arc::new(if b.collapsed == collapsed { rows } else { visible_change_rows(&all_rows, &b.collapsed) });
+                b.all_change_rows = all_rows;
+                b.change_count = count;
                 b.status = status;
                 if linked.is_some() {
                     b.linked_worktree = linked;
                 }
-                let live: HashSet<String> = b.status.changes.iter().map(Change::key).collect();
-                b.expanded.retain(|k| live.contains(k));
-                // Keep diffs opened while this poll ran; refresh the rest.
-                b.diffs.retain(|k, _| live.contains(k));
+                if !b.expanded.is_empty() || !b.diffs.is_empty() {
+                    let live: HashSet<String> = b.status.changes.iter().map(Change::key).collect();
+                    b.expanded.retain(|k| live.contains(k));
+                    // Keep diffs opened while this poll ran; refresh the rest.
+                    b.diffs.retain(|k, _| live.contains(k));
+                }
                 if let Some(Doc::Diff { change, lines }) = &mut b.doc {
                     if let Some(fresh) = diffs.get(&change.key()) {
                         *lines = fresh.clone();

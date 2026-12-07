@@ -163,12 +163,6 @@ pub(super) fn read_status(dir: &Directory) -> Result<Status, String> {
         let counts = if c.staged { staged.get(&c.path) } else { unstaged.get(&c.path) };
         if let Some((a, d)) = counts {
             (c.added, c.removed) = (*a, *d);
-        } else if c.status == '?' && dir.host.is_none() {
-            c.added = dir.read_file(&c.path)
-                .ok()
-                .filter(|b| !b.iter().take(8000).any(|&x| x == 0))
-                .map(|b| b.iter().filter(|&&x| x == b'\n').count())
-                .unwrap_or(0);
         }
     }
     changes.sort_by(|a, b| a.path.cmp(&b.path));

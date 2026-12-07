@@ -145,93 +145,76 @@ impl Gx {
         Some(col.into_any_element())
     }
 
-    pub(crate) fn render_file_tabs(&self, showing_file: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// Switch between workspace surfaces; each surface owns its own tabs.
+    pub(crate) fn render_view_switcher(&self, cx: &mut Context<Self>) -> AnyElement {
         let b = &self.bench;
-        let mut names = HashMap::new();
-        for path in b.files().filter_map(FileBuffer::path) {
-            *names.entry(file_name(path)).or_insert(0) += 1;
-        }
-        let tab_close = |id: ElementId| div().id(id)
-            .flex_none().flex().items_center().justify_center().size(px(17.))
-            .rounded_sm().text_size(px(10.)).text_color(rgb(MUTED))
-            .hover(|s| s.bg(rgb(0xebebed)).text_color(rgb(INK)))
-            .child("×");
+        let title = match &b.doc {
+            None => "Agent".to_string(),
+            Some(Doc::File) => "Editor".to_string(),
+            Some(Doc::Tool(t)) => t.label().to_string(),
+            Some(Doc::Diff { change, .. }) => file_name(&change.path).to_string(),
+            Some(Doc::TurnDiff(_)) => "Changes".to_string(),
+        };
+        let close_button = |id: ElementId| div().id(id)
+            .flex_none().flex().items_center().justify_center().size(px(22.))
+            .rounded_sm().text_size(px(13.)).text_color(rgb(MUTED))
+            .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(INK))).child("×");
+        let row = |id: ElementId, active: bool| div().id(id)
+            .flex().items_center().gap_2().h(px(30.)).px_2().rounded_md().cursor_pointer()
+            .when(active, |d| d.bg(rgb(0xf0f0f2)))
+            .hover(|d| d.bg(rgb(HOVER_BG)));
+        let mut menu = crate::ui::menu_panel().id("workspace-view-menu")
+            .w(px(300.)).max_h(px(400.)).overflow_y_scroll().gap_0().p_1()
+            .rounded_lg().bg(rgb(0xffffff)).shadow_md().occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.bench.view_switcher_open = false;
+                cx.notify();
+            }))
+            .child(div().px_2().py_1().text_size(px(10.)).text_color(rgb(FAINT)).child("OPEN VIEWS"));
         let agent_active = b.doc.is_none();
-        let agent_tab = div().id("editor-agent-tab")
-            .flex().flex_none().items_center().gap_1p5().h(px(27.)).pl_2().pr_1()
-            .rounded_md().cursor_pointer()
-            .when(agent_active, |d| d.bg(rgb(0xf0f0f2)))
-            .hover(|s| s.bg(rgb(HOVER_BG)))
-            .child(div().text_size(px(11.5)).text_color(rgb(if agent_active { INK } else { MUTED }))
+        menu = menu.child(row("view-agent".into(), agent_active)
+            .child(div().flex_1().text_size(px(12.)).text_color(rgb(INK))
                 .child(if b.agent_tab_closed { "Open Agent" } else { "Agent" }))
-            .when(!b.agent_tab_closed, |d| d.child(
-                tab_close("editor-agent-tab-close".into())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.close_agent_tab();
-                        cx.notify();
-                    })),
-            ))
+            .when(self.busy(), |d| d.child(div().text_size(px(10.)).text_color(rgb(FAINT)).child("Running")))
+            .when(!b.agent_tab_closed, |d| d.child(close_button("view-agent-close".into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_agent_tab();
+                    this.bench.view_switcher_open = false;
+                    cx.notify();
+                }))))
             .on_click(cx.listener(|this, _, window, cx| {
                 window.focus(&this.focus);
                 this.browser.release_focus();
                 this.term.focused = false;
                 this.show_conversation_with_tabs();
+                this.bench.view_switcher_open = false;
                 this.touch_caret();
                 cx.notify();
-            }));
-        let mut strip = div().id("editor-tabs").flex().flex_1().min_w_0().h_full()
-            .items_center().gap_1().px_1p5().overflow_x_scroll().track_scroll(&b.file_tab_scroll);
-        for file in b.files() {
-            let Some(path) = file.path() else { continue };
-            let id = file.id;
-            let active = showing_file && id == b.file.id;
-            let name = file_name(path);
-            let close = tab_close(ElementId::NamedInteger("editor-tab-close".into(), id))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.close_file_tab(id);
+            })));
+        if let Some(file) = b.files().find(|file| file.path().is_some()) {
+            let id = if b.file.path().is_some() { b.file.id } else { file.id };
+            menu = menu.child(row("view-editor".into(), matches!(b.doc, Some(Doc::File)))
+                .child(div().flex_1().text_size(px(12.)).text_color(rgb(INK)).child("Editor"))
+                .when(b.files().any(|file| file.dirty()), |d| d.child(
+                    div().size(px(5.)).rounded_full().bg(rgb(ACCENT))))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus);
+                    this.activate_file_tab(id);
+                    this.bench.view_switcher_open = false;
                     cx.notify();
-                }));
-            strip = strip.child(
-                div().id(ElementId::NamedInteger("editor-tab".into(), id))
-                    .flex().flex_none().items_center().gap_1p5().max_w(px(230.)).h(px(27.))
-                    .pl_2().pr_1().rounded_md().cursor_pointer()
-                    .when(active, |d| d.bg(rgb(0xf0f0f2)))
-                    .hover(|s| s.bg(rgb(HOVER_BG)))
-                    .child(div().flex_none().child(file_icons::icon(name)))
-                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
-                        .text_size(px(11.5)).text_color(rgb(if active { INK } else { MUTED }))
-                        .child(name.to_string()))
-                    .when(names.get(name).copied().unwrap_or(0) > 1, |d| d.child(
-                        div().min_w_0().max_w(px(82.)).overflow_hidden().whitespace_nowrap()
-                            .text_ellipsis().text_size(px(10.)).text_color(rgb(FAINT))
-                            .child(if parent_path(path).is_empty() { ".".into() } else { parent_path(path).to_string() }),
-                    ))
-                    .when(file.dirty(), |d| d.child(div().flex_none().size(px(4.)).rounded_full().bg(rgb(ACCENT))))
-                    .child(close)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        window.focus(&this.focus);
-                        this.activate_file_tab(id);
-                        cx.notify();
-                    })),
-            );
+                })));
         }
         for t in self.docks.tabbed.iter().copied().filter(|t| self.tool_open(*t)) {
-            let active = self.active_tool_tab() == Some(t);
             let icon = match t {
                 crate::docks::Tool::Browser => "icons/globe.svg",
                 crate::docks::Tool::Terminal => "icons/terminal.svg",
                 _ => "icons/extensions.svg",
             };
-            strip = strip.child(div().id(SharedString::from(format!("editor-tool-{}", t.id())))
-                .flex().flex_none().items_center().gap_1p5().h(px(27.)).pl_2().pr_1()
-                .rounded_md().cursor_pointer()
-                .when(active, |d| d.bg(rgb(0xf0f0f2)))
-                .hover(|s| s.bg(rgb(HOVER_BG)))
+            menu = menu.child(row(SharedString::from(format!("view-tool-{}", t.id())).into(), self.active_tool_tab() == Some(t))
                 .child(gpui::svg().path(icon).size(px(13.)).text_color(rgb(MUTED)))
-                .child(div().text_size(px(11.5)).text_color(rgb(if active { INK } else { MUTED })).child(t.label()))
-                .child(tab_close(SharedString::from(format!("editor-tool-close-{}", t.id())).into())
+                .child(div().flex_1().text_size(px(12.)).text_color(rgb(INK)).child(t.label()))
+                .child(close_button(SharedString::from(format!("view-tool-close-{}", t.id())).into())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.close_tool(t);
@@ -241,12 +224,69 @@ impl Gx {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     window.focus(&this.focus);
                     this.activate_tool_tab(t);
+                    this.bench.view_switcher_open = false;
                     cx.notify();
                 })));
         }
-        div().flex().flex_1().min_w_0().h_full().items_center().pl_1p5()
-            .child(agent_tab).child(strip)
-            .child(crate::swipe::keep_for(b.file_tab_scroll.clone())).into_any_element()
+        div().relative().flex().flex_none().h_full().items_center().px_1()
+            .child(div().id("workspace-view-switcher").flex().items_center().gap_2()
+                .max_w(px(260.)).px_2().h(px(27.)).rounded_md().cursor_pointer()
+                .hover(|d| d.bg(rgb(HOVER_BG)))
+                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                    .text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(rgb(INK)).child(title))
+                .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("⌄"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.bench.view_switcher_open = !this.bench.view_switcher_open;
+                    cx.notify();
+                })))
+            .when(b.view_switcher_open, |d| d.child(
+                gpui::deferred(div().absolute().top(px(33.)).left(px(8.)).child(menu)).with_priority(2)))
+            .into_any_element()
+    }
+
+    pub(crate) fn render_file_tabs(&self, showing_file: bool, cx: &mut Context<Self>) -> AnyElement {
+        let mut strip = div().id("editor-file-tabs").flex().flex_1().min_w_0().h_full()
+            .items_center().gap_1().overflow_x_scroll().track_scroll(&self.bench.file_tab_scroll);
+        if showing_file {
+            let mut names = HashMap::new();
+            for path in self.bench.files().filter_map(FileBuffer::path) {
+                *names.entry(file_name(path)).or_insert(0) += 1;
+            }
+            for file in self.bench.files() {
+                let Some(path) = file.path() else { continue };
+                let id = file.id;
+                let name = file_name(path);
+                let active = id == self.bench.file.id;
+                strip = strip.child(div().id(ElementId::NamedInteger("editor-file-tab".into(), id))
+                    .flex().flex_none().items_center().gap_1p5().max_w(px(230.)).h(px(27.))
+                    .pl_2().pr_1().rounded_md().cursor_pointer()
+                    .when(active, |d| d.bg(rgb(0xf0f0f2)))
+                    .hover(|d| d.bg(rgb(HOVER_BG)))
+                    .child(file_icons::icon(name))
+                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .text_size(px(11.5)).text_color(rgb(if active { INK } else { MUTED })).child(name.to_string()))
+                    .when(names.get(name).copied().unwrap_or(0) > 1, |d| d.child(
+                        div().max_w(px(82.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                            .text_size(px(10.)).text_color(rgb(FAINT)).child(parent_path(path).to_string())))
+                    .when(file.dirty(), |d| d.child(div().size(px(5.)).rounded_full().bg(rgb(ACCENT))))
+                    .child(div().id(ElementId::NamedInteger("editor-file-tab-close".into(), id))
+                        .size(px(17.)).flex().items_center().justify_center().rounded_sm()
+                        .text_size(px(10.)).text_color(rgb(MUTED)).hover(|d| d.bg(rgb(HOVER_BG)).text_color(rgb(INK)))
+                        .child("×").on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_file_tab(id);
+                            cx.notify();
+                        })))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus);
+                        this.activate_file_tab(id);
+                        cx.notify();
+                    })));
+            }
+        }
+        div().flex().flex_1().min_w_0().h_full().items_center()
+            .child(self.render_view_switcher(cx)).child(strip)
+            .child(crate::swipe::keep_for(self.bench.file_tab_scroll.clone())).into_any_element()
     }
 
     pub fn render_conversation_file_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

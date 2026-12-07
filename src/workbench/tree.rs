@@ -12,9 +12,9 @@ pub(super) fn scan_local_tree(root: &Path, previous: Option<&TreeDirectories>) -
     // Record each directory before reading it so a change during the scan
     // can still invalidate this snapshot on the next check.
     let mut dirs = Vec::new();
-    let files = compose::scan_project_entries(root, true, |dir| {
+    let files = compose::scan_project_entries_with_limit(root, true, |dir| {
         dirs.push((dir.to_path_buf(), mtime(dir)));
-    });
+    }, None);
     Some((files, dirs))
 }
 
@@ -272,4 +272,14 @@ pub(super) fn status_style(c: &Change) -> (&'static str, u32) {
         'R' => ("R", 0x2b6cb0),
         _ => ("M", MOD_FG),
     }
+}
+
+pub(super) fn visible_file_rows(tree: &[Node], open: &HashSet<String>) -> Vec<(Node, usize)> {
+    let mut rows = Vec::new();
+    let mut refs = Vec::new();
+    flatten(tree, 0, &|node| open.contains(&node.path), &mut refs);
+    for (node, depth) in refs {
+        rows.push((Node { name: node.name.clone(), path: node.path.clone(), dir: node.dir, children: Vec::new() }, depth));
+    }
+    rows
 }

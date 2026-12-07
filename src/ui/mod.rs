@@ -23,6 +23,25 @@ pub(crate) const LIME: u32 = 0xe2f86b;
 pub(crate) const HOVER_BG: u32 = 0xf2f2f4;
 pub(crate) const DANGER: u32 = 0xc0392b;
 
+/// A dark shadow plus a faint theme-coloured halo keeps floating panes
+/// distinct even against a black or custom-coloured workspace.
+pub(crate) fn floating_shadow() -> Vec<gpui::BoxShadow> {
+    vec![
+        gpui::BoxShadow {
+            color: gpui::rgba(0x00000055).into(),
+            offset: gpui::point(px(0.), px(8.)),
+            blur_radius: px(24.),
+            spread_radius: px(0.),
+        },
+        gpui::BoxShadow {
+            color: rgba(0x00000018).into(),
+            offset: gpui::point(px(0.), px(0.)),
+            blur_radius: px(6.),
+            spread_radius: px(0.),
+        },
+    ]
+}
+
 pub(crate) fn fade_in(el: impl IntoElement + Styled + 'static, id: String) -> impl IntoElement {
     swing_in(el, id, 10.)
 }

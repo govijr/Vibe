@@ -208,11 +208,70 @@ struct Status {
     changes: Vec<Change>,
 }
 
+#[derive(Clone)]
 struct Node {
     name: String,
     path: String,
     dir: bool,
     children: Vec<Node>,
+}
+
+#[derive(Clone)]
+enum ChangeRow {
+    Section(bool, usize),
+    Directory(bool, Node, usize),
+    File(usize, usize),
+}
+
+fn change_rows(status: &Status, collapsed: &HashSet<String>) -> Vec<ChangeRow> {
+    let mut rows = Vec::new();
+    for staged in [true, false] {
+        let indices: HashMap<&str, usize> = status.changes.iter().enumerate()
+            .filter(|(_, c)| c.staged == staged).map(|(i, c)| (c.path.as_str(), i)).collect();
+        if indices.is_empty() { continue; }
+        rows.push(ChangeRow::Section(staged, indices.len()));
+        if collapsed.contains(&key(staged, "")) { continue; }
+        let paths: Vec<&str> = indices.keys().copied().collect();
+        let tree = compact(build_tree(&paths));
+        let mut flattened = Vec::new();
+        flatten(&tree, 0, &|n| !collapsed.contains(&key(staged, &n.path)), &mut flattened);
+        for (node, depth) in flattened {
+            if node.dir {
+                rows.push(ChangeRow::Directory(staged, Node { name: node.name.clone(), path: node.path.clone(), dir: true, children: Vec::new() }, depth));
+            } else if let Some(&index) = indices.get(node.path.as_str()) {
+                rows.push(ChangeRow::File(index, depth));
+            }
+        }
+    }
+    rows
+}
+
+fn visible_change_rows(rows: &[ChangeRow], collapsed: &HashSet<String>) -> Vec<ChangeRow> {
+    let mut visible = Vec::new();
+    let mut section_closed = false;
+    let mut hidden_depth: Option<usize> = None;
+    for row in rows {
+        match row {
+            ChangeRow::Section(staged, _) => {
+                section_closed = collapsed.contains(&key(*staged, ""));
+                hidden_depth = None;
+                visible.push(row.clone());
+            }
+            ChangeRow::Directory(staged, node, depth) => {
+                if section_closed { continue; }
+                if hidden_depth.is_some_and(|d| *depth > d) { continue; }
+                hidden_depth = collapsed.contains(&key(*staged, &node.path)).then_some(*depth);
+                visible.push(row.clone());
+            }
+            ChangeRow::File(_, depth) => {
+                if !section_closed && !hidden_depth.is_some_and(|d| *depth > d) {
+                    hidden_depth = None;
+                    visible.push(row.clone());
+                }
+            }
+        }
+    }
+    visible
 }
 
 struct FileMenu {
@@ -339,6 +398,7 @@ pub struct Workbench {
     /// A diff or file open in the main pane, over the conversation.
     pub doc: Option<Doc>,
     agent_tab_closed: bool,
+    view_switcher_open: bool,
     pub find: Editor,
     pub replace: Editor,
     pub find_open: bool,
@@ -351,6 +411,10 @@ pub struct Workbench {
     pub editing_repo: bool,
     public: bool,
     diff_scroll: gpui::UniformListScrollHandle,
+    changes_scroll: gpui::UniformListScrollHandle,
+    change_rows: Arc<Vec<ChangeRow>>,
+    all_change_rows: Vec<ChangeRow>,
+    change_count: usize,
     pub open: bool,
     pub tab: Option<Tab>,
     repo: Option<bool>,
@@ -369,6 +433,8 @@ pub struct Workbench {
     last_poll: Option<Instant>,
     notice: Option<(String, Instant)>,
     tree: Option<Vec<Node>>,
+    file_rows: Arc<Vec<(Node, usize)>>,
+    files_scroll: gpui::UniformListScrollHandle,
     /// A remote Files tree's entries, kept to add folders listed later.
     tree_paths: Vec<String>,
     /// Folders the Files tree lists only in part ("" for the top level);
@@ -512,8 +578,7 @@ impl Workbench {
     }
 
     pub fn change_count(&self) -> usize {
-        let mut seen = HashSet::new();
-        self.status.changes.iter().filter(|c| seen.insert(c.path.as_str())).count()
+        self.change_count
     }
 
     /// Stop typing into any of the workbench's fields.
