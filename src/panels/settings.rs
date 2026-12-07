@@ -15,6 +15,7 @@ impl Gx {
     pub fn set_appearance(&mut self, a: Appearance, cx: &mut Context<Self>) {
         self.appearance = a;
         save_state("theme", &a.id());
+        crate::app_state::publish_theme_change();
         cx.notify();
     }
 
