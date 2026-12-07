@@ -2,6 +2,31 @@
 
 use super::*;
 
+/// Translate a divider path from the visible tree back to the full tree.
+/// Detached leaves are removed only for layout, so its paths can be shorter.
+pub(super) fn visible_divider_path(tree: &crate::shell::Node, hidden: &[u64], path: &[bool]) -> Option<Vec<bool>> {
+    fn visible(node: &crate::shell::Node, hidden: &[u64]) -> bool {
+        let mut leaves = Vec::new();
+        node.leaves(&mut leaves);
+        leaves.iter().any(|id| !hidden.contains(id))
+    }
+    let mut node = tree;
+    let mut rest = path;
+    let mut original = Vec::new();
+    loop {
+        let crate::shell::Node::Split { a, b, .. } = node else { return None };
+        match (visible(a, hidden), visible(b, hidden)) {
+            (true, true) => match rest.split_first() {
+                None => return Some(original),
+                Some((right, tail)) => { original.push(*right); node = if *right { b } else { a }; rest = tail; }
+            },
+            (true, false) => { original.push(false); node = a; }
+            (false, true) => { original.push(true); node = b; }
+            (false, false) => return None,
+        }
+    }
+}
+
 impl Terminal {
     pub fn tab_count(&self) -> usize {
         self.tabs.len()
@@ -28,9 +53,16 @@ impl Terminal {
         if let Some(i) = self.index_of(id) {
             self.active = i;
         }
+        if self.floating.iter().any(|pane| pane.id == id) { return; }
+        self.dock_front = Some(id);
         if let Some(g) = self.group_of(id) {
             self.groups[g].focus = id;
         }
+    }
+
+    /// Focusing a floating shell must not switch the terminal tab behind it.
+    pub(super) fn focus_floating_session(&mut self, id: u64) {
+        if let Some(i) = self.index_of(id) { self.active = i; }
     }
 
     /// Add a shell: as a new tab, or with `split` beside the pane in front.
@@ -39,7 +71,7 @@ impl Terminal {
         let beside = self.active_id().and_then(|a| self.group_of(a).map(|g| (a, g)));
         self.tabs.push(s);
         match (split, beside) {
-            (Some(axis), Some((at, g))) => self.groups[g].tree.split(at, axis, id),
+            (Some(axis), Some((at, g))) => self.groups[g].tree.split_evenly(at, axis, id),
             _ => self.groups.push(Group { tree: crate::shell::Node::Leaf(id), focus: id }),
         }
         self.focus_session(id);
@@ -63,6 +95,10 @@ impl Terminal {
             return;
         }
         let id = self.tabs[i].id;
+        self.floating.retain(|pane| pane.id != id);
+        if self.floating_drag.as_ref().is_some_and(|(dragged, _, _)| *dragged == id) {
+            self.floating_drag = None;
+        }
         let was_active = i == self.active;
         self.tabs.remove(i);
         if i < self.active {
@@ -99,7 +135,19 @@ impl Terminal {
 
     /// The panes of the tab in front.
     pub(super) fn front_group(&self) -> Option<&Group> {
-        self.active_id().and_then(|a| self.group_of(a)).map(|g| &self.groups[g])
+        self.front_group_index().map(|g| &self.groups[g])
+    }
+
+    pub(super) fn front_group_index(&self) -> Option<usize> {
+        let active = self.active_id()?;
+        let id = if self.floating.iter().any(|pane| pane.id == active) { self.dock_front.unwrap_or(active) } else { active };
+        let has_visible = |g: &Group| {
+            let mut leaves = Vec::new();
+            g.tree.leaves(&mut leaves);
+            leaves.iter().any(|id| !self.floating.iter().any(|pane| pane.id == *id))
+        };
+        self.group_of(id).filter(|&i| has_visible(&self.groups[i]))
+            .or_else(|| self.groups.iter().position(has_visible))
     }
 
     /// Move the keyboard to the next (or previous) pane in the tab.

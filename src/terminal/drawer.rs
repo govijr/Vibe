@@ -155,7 +155,7 @@ impl Gx {
 
     pub fn tick_terminal(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
-        let selecting = self.term.active_id().filter(|_| self.term.open && self.window_active);
+        let selecting = self.term.active_id().filter(|_| self.window_active && (self.term.open || self.floating_terminal_focused()));
         for s in &mut self.term.tabs {
             changed |= s.drain();
             if let Some(pos) = s.selection_pointer {
@@ -291,7 +291,7 @@ impl Gx {
     }
 
     pub fn terminal_has_focus(&self) -> bool {
-        self.tool_visible(crate::docks::Tool::Terminal) && self.term.focused
+        self.term.focused && (self.tool_visible(crate::docks::Tool::Terminal) || self.floating_terminal_focused())
     }
 
     pub(super) fn send_to_terminal(&mut self, bytes: impl Into<Cow<'static, [u8]>>) {

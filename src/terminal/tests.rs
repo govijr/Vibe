@@ -6,6 +6,19 @@ fn ks(s: &str) -> Keystroke {
 }
 
 #[test]
+fn detached_panes_keep_divider_paths_in_the_original_tree() {
+    use crate::shell::{Axis, Node};
+    let mut tree = Node::Leaf(1);
+    tree.split(1, Axis::Row, 2);
+    tree.split(2, Axis::Column, 3);
+    tree.split(3, Axis::Row, 4);
+    assert_eq!(panes::visible_divider_path(&tree, &[1], &[]), Some(vec![true]));
+    assert_eq!(panes::visible_divider_path(&tree, &[1], &[true]), Some(vec![true, true]));
+    assert_eq!(panes::visible_divider_path(&tree, &[1, 2], &[]), Some(vec![true, true]));
+    assert_eq!(panes::visible_divider_path(&tree, &[1, 2, 3], &[]), None);
+}
+
+#[test]
 fn viewport_scroll_keeps_fractional_motion_and_clamps_at_ends() {
     assert_eq!(scroll_position(0, 0., 0.25, 10), (1, 0.75));
     assert_eq!(scroll_position(1, 0.75, 1., 10), (2, 0.75));

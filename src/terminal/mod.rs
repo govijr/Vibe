@@ -219,8 +219,20 @@ pub struct Terminal {
     /// The header's tabs, each a set of panes side by side or stacked
     /// (leaves are tab ids in `tabs`).
     groups: Vec<Group>,
+    layout_motion: crate::shell::LayoutMotion,
     /// A divider between panes being dragged: which split, its axis, its area.
     pane_drag: Option<(Vec<bool>, crate::shell::Axis, crate::shell::Rect)>,
+    floating: Vec<FloatingTerminal>,
+    floating_drag: Option<(u64, Point<Pixels>, crate::shell::Rect)>,
+    /// The visible docked group while a floating session owns keyboard focus.
+    dock_front: Option<u64>,
+}
+
+#[derive(Clone)]
+struct FloatingTerminal {
+    id: u64,
+    rect: crate::shell::Rect,
+    minimized: bool,
 }
 
 struct Group {

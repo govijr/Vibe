@@ -3,6 +3,133 @@
 use super::*;
 
 impl Gx {
+    pub(crate) fn set_floating_terminal_rect(&mut self, id: u64, rect: crate::shell::Rect) {
+        if let Some(pane) = self.term.floating.iter_mut().find(|pane| pane.id == id && !pane.minimized) { pane.rect = rect; }
+    }
+
+    pub(crate) fn focus_floating_terminal(&mut self, id: u64, window: &mut Window) {
+        self.term.focus_floating_session(id);
+        self.term.focused = true;
+        window.focus(&self.focus);
+    }
+
+    fn float_terminal(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.term.by_id(id).is_none() || self.term.floating.iter().any(|pane| pane.id == id) { return; }
+        let (_, _, w, h) = self.pane_rect(window);
+        let offset = self.term.floating.len() as f32 * 24.;
+        if self.term.dock_front.is_none() { self.term.dock_front = self.term.active_id(); }
+        self.term.floating.push(FloatingTerminal {
+            id,
+            rect: crate::shell::Rect { x: 80. + offset, y: 90. + offset, w: (w * 0.48).clamp(320., 640.), h: (h * 0.65).clamp(240., 620.) },
+            minimized: false,
+        });
+        self.term.focus_floating_session(id);
+        self.term.focused = true;
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    pub(crate) fn floating_terminal_focused(&self) -> bool {
+        self.term.active_id().is_some_and(|id| self.term.floating.iter().any(|pane| pane.id == id && !pane.minimized))
+    }
+
+    pub(crate) fn move_floating_terminal(&mut self, ev: &MouseMoveEvent, window: &Window) -> bool {
+        let Some((id, start, rect)) = self.term.floating_drag else { return false };
+        if !ev.dragging() { self.term.floating_drag = None; return false; }
+        let (_, _, w, h) = self.pane_rect(window);
+        if let Some(pane) = self.term.floating.iter_mut().find(|pane| pane.id == id) {
+            pane.rect.x = (rect.x + f32::from(ev.position.x - start.x)).clamp(0., (w - 80.).max(0.));
+            pane.rect.y = (rect.y + f32::from(ev.position.y - start.y)).clamp(35., (h - 40.).max(35.));
+        }
+        true
+    }
+
+    pub(crate) fn stop_floating_terminal_drag(&mut self) { self.term.floating_drag = None; }
+
+    /// Draw each detached shell from the same session used by the terminal tab.
+    pub(crate) fn render_floating_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>, mut chip_index: usize) -> Vec<gpui::AnyElement> {
+        let zoom = theme::zoom();
+        let font_size = FONT_SIZE * zoom;
+        let line_h = (font_size * LINE_HEIGHT).round();
+        let font = gpui::font(FONT);
+        let ts = window.text_system();
+        let cell_w = ts.advance(ts.resolve_font(&font), gpui::px(font_size), 'm').map(|s| f32::from(s.width)).unwrap_or(font_size * 0.6);
+        let scale = window.scale_factor();
+        let mut elements = Vec::new();
+        for pane in self.term.floating.clone() {
+            let id = pane.id;
+            let Some(session) = self.term.by_id(id) else { continue };
+            let Identity { icon, name, .. } = identity(session);
+            if pane.minimized {
+                let bottom = 12. + chip_index as f32 * 54.;
+                chip_index += 1;
+                elements.push(div().id(ElementId::NamedInteger("floating-terminal-chip".into(), id))
+                    .absolute().right(px(14.)).bottom(px(bottom)).px_3().h(px(30.))
+                    .flex().items_center().gap_2().rounded_md().bg(rgb(0xffffff)).shadow_md()
+                    .text_size(px(11.)).text_color(rgb(INK)).cursor_pointer()
+                    .child(crate::ui::line_icon(icon, MUTED)).child(name)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(pane) = this.term.floating.iter_mut().find(|pane| pane.id == id) { pane.minimized = false; }
+                        this.term.focus_floating_session(id);
+                        this.term.focused = true;
+                        window.focus(&this.focus);
+                        cx.notify();
+                    })).into_any_element());
+                continue;
+            }
+            let r = pane.rect;
+            let pad = 8. * zoom;
+            let header = 34. * zoom;
+            let grid_rect = crate::shell::Rect { x: pad, y: header, w: (r.w - 2. * pad).max(cell_w), h: (r.h - header - pad).max(line_h) };
+            if let Some(session) = self.term.by_id_mut(id) {
+                session.logical_cell = (cell_w, line_h);
+                session.resize(((grid_rect.w / cell_w).floor() as usize).max(2), ((grid_rect.h / line_h).floor() as usize).max(1), (cell_w * scale, line_h * scale));
+                session.refresh_front();
+            }
+            let active = self.term.active_id() == Some(id);
+            let grid = self.render_terminal_pane(id, grid_rect, active, cell_w, line_h, font_size, scale, cx);
+            let title = div().id(ElementId::NamedInteger("floating-terminal-title".into(), id))
+                .absolute().top_0().left_0().right_0().h(px(34.)).px_2().flex().items_center().gap_1().cursor(gpui::CursorStyle::OpenHand)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.term.floating_drag = Some((id, ev.position, r));
+                    this.term.focus_floating_session(id);
+                    this.term.focused = true;
+                    window.focus(&this.focus);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(crate::ui::line_icon(icon, MUTED))
+                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.)).text_color(rgb(MUTED)).child(name))
+                .child(self.topbar_icon("floating-terminal-minimize", "icons/minimize-pane.svg", false, false).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(pane) = this.term.floating.iter_mut().find(|pane| pane.id == id) { pane.minimized = true; }
+                    if this.term.active_id() == Some(id) { this.term.focused = false; }
+                    cx.notify();
+                })))
+                .child(self.topbar_icon("floating-terminal-dock", "icons/restore.svg", false, false).on_click(cx.listener(move |this, _, window, cx| {
+                    this.term.floating.retain(|pane| pane.id != id);
+                    this.term.focus_session(id);
+                    this.make_room(crate::docks::Tool::Terminal);
+                    this.term.open = true;
+                    this.term.focused = true;
+                    window.focus(&this.focus);
+                    cx.notify();
+                })));
+            let resize_handles = self.floating_resize_handles(crate::chat::FloatingPaneKind::Terminal, id, r, cx);
+            elements.push(div().id(ElementId::NamedInteger("floating-terminal".into(), id))
+                .absolute().left(gpui::px(r.x)).top(gpui::px(r.y)).w(gpui::px(r.w)).h(gpui::px(r.h))
+                .rounded_lg().overflow_hidden().bg(rgb(0xfcfcfd)).border_1().border_color(rgba(0x00000038)).shadow(crate::ui::floating_shadow())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                    this.term.focus_session(id);
+                    this.term.focused = true;
+                    window.focus(&this.focus);
+                    cx.notify();
+                }))
+                .child(grid).child(title).children(resize_handles).into_any_element());
+        }
+        elements
+    }
+
     /// Drawer under the conversation. `main_w` is the width it gets, in window pixels.
     /// `fill_h`: the height to fill, in points, when a dock sizes it.
     pub fn render_terminal(&mut self, main_w: f32, fill_h: Option<f32>, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -26,8 +153,24 @@ impl Gx {
         // The tab in front, split into panes.
         let area = crate::shell::Rect { x: 0., y: 0., w: grid_w, h: grid_h };
         let (mut leaves, mut dividers) = (Vec::new(), Vec::new());
+        if self.term.pane_drag.is_none() && self.term.floating.is_empty() {
+            if let Some(index) = self.term.front_group_index() {
+                self.term.groups[index].tree.independent_grid_columns();
+            }
+        }
         if let Some(g) = self.term.front_group() {
-            g.tree.layout(area, &mut Vec::new(), &mut leaves, &mut dividers);
+            let mut tree = Some(g.tree.clone());
+            for floating in &self.term.floating {
+                tree = tree.and_then(|tree| tree.remove(floating.id));
+            }
+            if let Some(tree) = tree {
+                tree.layout(area, &mut Vec::new(), &mut leaves, &mut dividers);
+            }
+        }
+        let target_leaves = leaves.clone();
+        let animating = self.term.layout_motion.update(area, &mut leaves, &mut dividers, self.term.pane_drag.is_some(), Instant::now());
+        if animating {
+            window.request_animation_frame();
         }
         // Keep the grid dimensions in sync with the inset and the pane header.
         // Mouse coordinates are captured by the grid itself, below the header.
@@ -39,8 +182,13 @@ impl Gx {
             let card = crate::shell::Rect { x: r.x + inset, y: r.y + inset, w: (r.w - 2. * inset).max(0.), h: (r.h - 2. * inset).max(0.) };
             cards.push((*id, card));
             *r = crate::shell::Rect { x: card.x + padding, y: card.y + header_h, w: (card.w - 2. * padding).max(cell_w), h: (card.h - header_h - padding).max(line_h) };
-            let cols = ((r.w / cell_w).floor() as usize).max(2);
-            let rows = ((r.h / line_h).floor() as usize).max(1);
+            // Resize the PTY to its final grid once, rather than making a
+            // running TUI redraw for every animation frame.
+            let target = target_leaves.iter().find(|(target_id, _)| target_id == id).map(|(_, target)| *target).unwrap_or(*r);
+            let grid_w = (target.w - 2. * inset - 2. * padding).max(cell_w);
+            let grid_h = (target.h - 2. * inset - header_h - padding).max(line_h);
+            let cols = ((grid_w / cell_w).floor() as usize).max(2);
+            let rows = ((grid_h / line_h).floor() as usize).max(1);
             if let Some(s) = self.term.by_id_mut(*id) {
                 s.logical_cell = (cell_w, line_h);
                 s.resize(cols, rows, (cell_w * scale, line_h * scale));
@@ -54,7 +202,7 @@ impl Gx {
         for (id, r) in cards {
             if let Some(s) = self.term.by_id(id) {
                 let Identity { icon, name, dir } = identity(s);
-                panes.push(div()
+                panes.push(div().id(ElementId::NamedInteger("term-pane-card".into(), id))
                     .absolute().left(gpui::px(r.x)).top(gpui::px(r.y))
                     .w(gpui::px(r.w)).h(gpui::px(r.h))
                     .rounded(px(8.)).border_1()
@@ -65,7 +213,13 @@ impl Gx {
                         .text_size(px(11.)).text_color(rgb(MUTED))
                         .child(crate::ui::line_icon(icon, MUTED))
                         .child(div().flex_shrink().min_w_0().max_w(px(220.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(INK)).child(name))
-                        .children(dir.map(|d| div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(FAINT)).child(d))))
+                        .children(dir.map(|d| div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(FAINT)).child(d)))
+                        .child(div().flex_1())
+                        .child(self.topbar_icon("term-detach", "icons/float-pane.svg", false, false)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.float_terminal(id, window, cx);
+                                cx.stop_propagation();
+                            }))))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         this.term.focus_session(id);
                         this.term.focused = true;
@@ -82,7 +236,7 @@ impl Gx {
                 div()
                     .text_size(px(12.5))
                     .text_color(rgb(MUTED))
-                    .child(self.term.error.clone().unwrap_or_else(|| "No shell running".into()))
+                    .child(self.term.error.clone().unwrap_or_else(|| if !self.term.floating.is_empty() { "Terminal detached".into() } else { "No shell running".into() }))
                     .into_any_element(),
             );
         }
@@ -90,7 +244,9 @@ impl Gx {
             .iter()
             .enumerate()
             .map(|(i, d)| {
-                let (path, axis, area) = (d.path.clone(), d.axis, d.area);
+                let hidden: Vec<u64> = self.term.floating.iter().map(|pane| pane.id).collect();
+                let path = self.term.front_group().and_then(|g| super::panes::visible_divider_path(&g.tree, &hidden, &d.path)).unwrap_or_else(|| d.path.clone());
+                let (axis, area) = (d.axis, d.area);
                 let grab = match d.axis {
                     crate::shell::Axis::Row => crate::shell::Rect { x: d.line.x - 3., w: d.line.w + 6., ..d.line },
                     crate::shell::Axis::Column => crate::shell::Rect { y: d.line.y - 3., h: d.line.h + 6., ..d.line },
@@ -168,7 +324,7 @@ impl Gx {
                         crate::shell::Axis::Row => (f32::from(ev.position.x - o.x) - area.x) / area.w,
                         crate::shell::Axis::Column => (f32::from(ev.position.y - o.y) - area.y) / area.h,
                     };
-                    if let Some(g) = this.term.active_id().and_then(|a| this.term.group_of(a)) {
+                    if let Some(g) = this.term.front_group_index() {
                         this.term.groups[g].tree.set_ratio(&path, r);
                     }
                     cx.notify();
@@ -475,14 +631,17 @@ impl Gx {
 
     pub(super) fn render_terminal_header(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let mut tabs = div().flex().items_center().gap_0p5().min_w_0().overflow_hidden();
-        let front = self.term.active_id().and_then(|a| self.term.group_of(a));
+        let front = self.term.front_group_index();
         for (gi, g) in self.term.groups.iter().enumerate() {
-            let Some(s) = self.term.tabs.iter().find(|s| s.id == g.focus) else { continue };
             let on = front == Some(gi);
             let mut leaves = Vec::new();
             g.tree.leaves(&mut leaves);
+            leaves.retain(|id| !self.term.floating.iter().any(|pane| pane.id == *id));
+            if leaves.is_empty() { continue; }
             let panes = leaves.len();
-            let (focus, gid) = (g.focus, s.id);
+            let focus = if leaves.contains(&g.focus) { g.focus } else { leaves[0] };
+            let Some(s) = self.term.by_id(focus) else { continue };
+            let gid = s.id;
             let group: SharedString = format!("term-tab-{gid}").into();
             tabs = tabs.child(
                 div()
@@ -547,7 +706,13 @@ impl Gx {
                     })),
             );
         }
-        let split_in_front = self.term.front_group().is_some_and(|g| matches!(g.tree, crate::shell::Node::Split { .. }));
+        let split_in_front = self.term.front_group().is_some_and(|g| {
+            let mut leaves = Vec::new();
+            g.tree.leaves(&mut leaves);
+            leaves.iter().filter(|id| !self.term.floating.iter().any(|pane| pane.id == **id)).count() > 1
+        });
+        let workspace_switcher = (self.active_tool_tab() == Some(crate::docks::Tool::Terminal))
+            .then(|| self.render_view_switcher(cx));
         let split = |this: &Self, key: &'static str, icon: &'static str, axis: crate::shell::Axis| {
             this.topbar_icon(key, icon, false, false).on_click(cx.listener(move |this, _, _, cx| {
                 this.split_terminal(axis);
@@ -577,7 +742,9 @@ impl Gx {
             .flex_none()
             .px(px(PAD_X - 6.))
             .child(self.tool_grip(crate::docks::Tool::Terminal))
-            .child(div().pl_1().pr_1().text_size(px(11.)).text_color(rgb(FAINT)).child("Terminal"))
+            .children(workspace_switcher)
+            .when(self.active_tool_tab() != Some(crate::docks::Tool::Terminal), |d| d
+                .child(div().pl_1().pr_1().text_size(px(11.)).text_color(rgb(FAINT)).child("Terminal")))
             .child(tabs)
             .child(button("term-new", "+").on_click(cx.listener(|this, _, _, cx| {
                 this.new_terminal_tab();
@@ -589,8 +756,13 @@ impl Gx {
             // Close the pane with the keyboard, when the tab has several.
             .when(split_in_front, |d| {
                 d.child(self.topbar_icon("term-close-pane", "icons/close.svg", false, false).on_click(cx.listener(|this, _, _, cx| {
-                    let i = this.term.active;
-                    this.close_terminal_tab(i);
+                    let id = this.term.front_group().and_then(|group| {
+                        let mut leaves = Vec::new();
+                        group.tree.leaves(&mut leaves);
+                        leaves.retain(|id| !this.term.floating.iter().any(|pane| pane.id == *id));
+                        if leaves.contains(&group.focus) { Some(group.focus) } else { leaves.first().copied() }
+                    });
+                    if let Some(i) = id.and_then(|id| this.term.index_of(id)) { this.close_terminal_tab(i); }
                     cx.notify();
                 })))
             })
