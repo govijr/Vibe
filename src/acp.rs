@@ -299,6 +299,14 @@ impl Launch {
     }
 }
 
+/// How ready an agent is to start here; see [`Agent::readiness`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readiness {
+    Installed,
+    Npx,
+    Missing,
+}
+
 /// A coding agent gx can drive over ACP: one of the built-ins, or one you
 /// add in `~/.gx/agents.json`.
 #[derive(Clone, Debug, PartialEq)]
@@ -424,6 +432,19 @@ impl Agent {
         let fx_log = std::env::temp_dir().join("gx-fx-acp.log").to_string_lossy().into_owned();
         let fx_args = ["acp", "--log-file", fx_log.as_str()];
         vec![
+            Agent {
+                id: "vibe".into(),
+                label: "vibe CLI".into(),
+                launches: vec![Launch::new("~/.local/bin/vibe", &["acp"]), Launch::new("vibe", &["acp"])],
+                bin_env: Some("VIBE_BIN".into()),
+                env: vec![],
+                install_hint: "Build vibe, then install it with: cmake --install build --prefix ~/.local --strip".into(),
+                notices: vec![],
+                startup_noise: vec![],
+                cli: None,
+                remote_install: None,
+                local_launches: false,
+            },
             Agent {
                 id: "fx".into(),
                 label: "fx".into(),
@@ -566,7 +587,7 @@ impl Agent {
     }
 
     pub fn default_agent() -> Agent {
-        Self::builtins().remove(0)
+        Self::builtins().into_iter().find(|agent| agent.id == "fx").unwrap()
     }
 
     pub fn id(&self) -> &str {
@@ -694,6 +715,19 @@ impl Agent {
 
     pub fn installed(&self) -> bool {
         self.find().is_some()
+    }
+
+    /// Whether the agent can start on this computer without fetching
+    /// anything (`Installed`), through npx (`Npx`), or not yet (`Missing`).
+    /// Looks only at what's here: no npx update check.
+    pub fn readiness(&self) -> Readiness {
+        if self.find_installed().is_some() {
+            Readiness::Installed
+        } else if self.launches.iter().any(|l| l.bin == "npx" && l.resolve().is_some()) {
+            Readiness::Npx
+        } else {
+            Readiness::Missing
+        }
     }
 
     /// A shell command that runs the agent with `extra` arguments, for
@@ -947,7 +981,11 @@ mkdir -p "$d/node_modules/.bin"; printf '#!/bin/sh\necho ran "$@"\n' > "$d/node_
     #[test]
     fn builtins_include_claude_codex_gemini() {
         let ids: Vec<String> = Agent::builtins().iter().map(|a| a.id().to_string()).collect();
-        assert_eq!(ids, ["fx", "opencode", "claude", "codex", "gemini"]);
+        assert_eq!(ids, ["vibe", "fx", "opencode", "claude", "codex", "gemini"]);
+        let vibe = Agent::builtins().into_iter().find(|agent| agent.id == "vibe").unwrap();
+        assert_eq!(vibe.label(), "vibe CLI");
+        assert_eq!(vibe.launches[1].bin, "vibe");
+        assert_eq!(vibe.launches[1].args, ["acp"]);
         assert!(Agent::default_agent().is_notice("[context] 40%"));
     }
 

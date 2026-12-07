@@ -26,6 +26,9 @@
       height: 100vh !important; height: 100dvh !important;
       min-height: 100vh !important; min-height: 100dvh !important;
       max-height: 100vh !important; max-height: 100dvh !important;
+      display: flex !important;
+      align-items: center !important;
+      justify-content: center !important;
       flex-shrink: 0 !important;
       scroll-snap-align: start !important;
       scroll-snap-stop: always;

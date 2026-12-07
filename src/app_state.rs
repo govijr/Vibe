@@ -18,6 +18,15 @@ pub(crate) fn save_state(name: &str, value: &str) {
     }
 }
 
+/// Tell every desktop view that the shared appearance has changed.
+pub(crate) fn publish_theme_change() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_nanos();
+    save_state("theme_remote_revision", &format!("{}-{time}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+}
+
 pub(crate) fn load_state(name: &str) -> Option<String> {
     state_file(name).and_then(|f| std::fs::read_to_string(f).ok()).map(|s| s.trim().to_string())
 }

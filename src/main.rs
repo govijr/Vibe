@@ -36,6 +36,7 @@ mod inbox;
 mod keymap;
 mod kitty;
 mod mcp;
+mod onboarding;
 mod md;
 mod media;
 #[cfg(target_os = "macos")]
@@ -53,6 +54,7 @@ mod session;
 mod shell;
 mod shortcuts;
 mod snapshot;
+mod storage;
 mod swipe;
 mod terminal;
 mod theme;

@@ -50,6 +50,7 @@ impl Gx {
     pub fn save_custom_theme(&self) {
         save_state("theme_custom", &self.custom_theme.encode());
         save_state("theme", "custom");
+        crate::app_state::publish_theme_change();
     }
 
     fn set_custom(&mut self, slot: usize, c: u32) {
@@ -161,7 +162,7 @@ impl Gx {
         picker.into_any_element()
     }
 
-    fn theme_card(&self, appearance: Appearance, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn theme_card(&self, appearance: Appearance, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let active = appearance == self.appearance;
         let preview = match appearance {
             Appearance::System => div().flex().child(theme_preview(LIGHT)).child(theme_preview(DARK)),

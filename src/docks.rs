@@ -351,10 +351,11 @@ impl Gx {
     }
 
     pub(crate) fn render_tool_tab(&mut self, t: Tool, w: f32, h: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let tabs = self.render_file_tabs(false, cx);
-        let body = self.render_tool(t, Side::Bottom, w, (h - 74.).max(1.), window, cx);
+        let terminal = t == Tool::Terminal;
+        let tabs = (!terminal).then(|| self.render_file_tabs(false, cx));
+        let body = self.render_tool(t, Side::Bottom, w, (h - if terminal { 38. } else { 74. }).max(1.), window, cx);
         div().size_full().flex().flex_col().pt(px(38.)).bg(rgb(0xffffff))
-            .child(div().h(px(36.)).flex().flex_none().border_b_1().border_color(rgba(0x0000000d)).child(tabs))
+            .children(tabs.map(|tabs| div().h(px(36.)).flex().flex_none().border_b_1().border_color(rgba(0x0000000d)).child(tabs)))
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))
             .into_any_element()
     }

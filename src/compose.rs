@@ -654,6 +654,10 @@ pub(crate) const LIST_LIMIT: usize = 20_000;
 pub(crate) const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "out", "vendor", "__pycache__", "venv", ".venv", "Pods", "DerivedData"];
 
 pub(crate) fn scan_project_entries(root: &Path, show_hidden: bool, mut visit_dir: impl FnMut(&Path)) -> Vec<String> {
+    scan_project_entries_with_limit(root, show_hidden, &mut visit_dir, Some(LIST_LIMIT))
+}
+
+pub(crate) fn scan_project_entries_with_limit(root: &Path, show_hidden: bool, mut visit_dir: impl FnMut(&Path), limit: Option<usize>) -> Vec<String> {
     const SKIP: &[&str] = SKIP_DIRS;
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -677,7 +681,7 @@ pub(crate) fn scan_project_entries(root: &Path, show_hidden: bool, mut visit_dir
             } else if ft.is_file() {
                 out.push(path);
             }
-            if out.len() >= LIST_LIMIT {
+            if limit.is_some_and(|limit| out.len() >= limit) {
                 return out;
             }
         }
