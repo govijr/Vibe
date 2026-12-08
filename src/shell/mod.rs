@@ -48,7 +48,7 @@ use std::{
 };
 
 use gpui::{
-    div, prelude::*, px as gpx, AnimationExt as _, AnyElement, Context, CursorStyle, ElementId, Entity, EventEmitter, FocusHandle, FontWeight,
+    div, prelude::*, px as gpx, AnyElement, Context, CursorStyle, ElementId, Entity, EventEmitter, FocusHandle, FontWeight,
     KeyDownEvent, MouseButton, MouseMoveEvent, SharedString, Subscription, Task, Window,
 };
 

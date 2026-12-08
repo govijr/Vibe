@@ -450,7 +450,10 @@ impl Gx {
             .flex()
             .items_center()
             .gap_1p5()
-            .child(div().flex_none().text_size(px(12.)).text_color(rgb(MUTED)).child("Chats"))
+            .child(div().flex_none().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).child("Chats"))
+            .child(div().id("history-show-inbox").flex_none().text_size(px(13.)).text_color(rgb(MUTED)).cursor_pointer()
+                .child(if self.inbox_count > 0 { format!("Inbox ({})", self.inbox_count) } else { "Inbox".to_string() })
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::ToggleInbox))))
             .child(div().flex_1())
             .when_some(only_agent.as_ref(), |d, agent| {
                 d.child(chip("clear-agent", self.agent_name(agent, &model.names)).on_click(cx.listener(|_, _, _, cx| {
@@ -557,15 +560,6 @@ impl Gx {
             .child(bar)
             .child(list)
             .when(self.history_menu, |d| d.child(self.render_history_filters(&model.agents, &model.projects, cx)));
-        let panel = if self.history_list.moved {
-            panel.into_any_element()
-        } else {
-            panel
-                .with_animation("sidebar-in", Animation::new(Duration::from_millis(SWING_MS)), |el, t| {
-                    el.opacity((t * 2.2).min(1.)).ml(px(-28. * (1. - theme::swing(t))))
-                })
-                .into_any_element()
-        };
         gpui::deferred(panel).with_priority(2).into_any_element()
     }
 }

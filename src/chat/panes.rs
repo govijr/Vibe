@@ -240,17 +240,15 @@ impl Gx {
             .child(self.topbar_icon("navigation-forward", "icons/chevron.svg", false, false)
                 .when(!self.navigation_forward, |d| d.opacity(0.3))
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::Navigate { back: false }))))
-            .child(self.topbar_icon("history", "icons/clock.svg", history_on, false).on_click(cx.listener(|this, _, _, cx| {
+            .child(self.topbar_icon("history", "icons/clock.svg", history_on || self.inbox_shown, self.inbox_count > 0).on_click(cx.listener(|this, _, _, cx| {
                 cx.emit(shell::ShellEvent::CloseInbox);
-                if !this.on_focused_chat(cx, |g, _| g.toggle_sidebar()) {
-                    this.toggle_sidebar();
+                if !this.inbox_shown {
+                    if !this.on_focused_chat(cx, |g, _| g.toggle_sidebar()) {
+                        this.toggle_sidebar();
+                    }
                 }
                 cx.notify();
             })))
-            .child(
-                self.topbar_icon("inbox", "icons/inbox.svg", self.inbox_shown, self.inbox_count > 0)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::ToggleInbox))),
-            )
             .child(self.topbar_icon("chat-search", "icons/search.svg", false, false).on_click(cx.listener(|this, _, window, cx| {
                 cx.emit(shell::ShellEvent::CloseInbox);
                 let mut open = |g: &mut Gx, cx: &mut Context<Gx>| {

@@ -169,11 +169,12 @@ impl Gx {
         let header = div()
             .id(ElementId::Name(format!("steps-{t}-{key}").into()))
             .flex()
+            .items_center()
             .gap_2()
             .text_color(rgb(MUTED))
             .hover(|s| s.text_color(rgb(BODY)))
             .cursor_pointer()
-            .child(div().text_color(rgb(FAINT)).child(if open { "⌄" } else { "›" }))
+            .child(crate::ui::disclosure_chevron(FAINT, if open { std::f32::consts::FRAC_PI_2 } else { 0. }))
             .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.conv.turns[t].toggle(key);

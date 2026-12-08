@@ -34,7 +34,7 @@ impl Gx {
                         .child("worktree"),
                 )
             })
-            .child(div().text_size(px(9.)).text_color(rgb(FAINT)).child("⌄"))
+            .child(crate::ui::dropdown_chevron(FAINT))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_branch_menu(false, cx);
                 cx.notify();

@@ -92,9 +92,8 @@ impl Shell {
         }
         self.switcher = false;
         self.cycler = None;
-        // The chat history opens in the same place, unless it's pinned:
-        // then the two sit side by side.
-        for v in self.views.iter().filter(|_| !sidebar_pinned(Sidebar::History)) {
+        // History and inbox are views of the same sidebar.
+        for v in &self.views {
             v.gx.update(cx, |g, cx| {
                 g.sidebar = false;
                 for (_, chat) in &g.split_chats {
@@ -115,6 +114,26 @@ impl Shell {
         cx.notify();
     }
 
+    /// Switch views without closing and reopening the shared sidebar.
+    fn show_history_from_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inbox = None;
+        if let Some(view) = self.view(self.focused) {
+            let g = view.gx.read(cx);
+            let target = g.split_chats.iter().find(|(id, _)| *id == g.chat_focus)
+                .map_or_else(|| view.gx.clone(), |(_, chat)| chat.clone());
+            target.update(cx, |g, cx| {
+                if !g.sidebar {
+                    g.toggle_sidebar();
+                }
+                let scroll = g.history_scroll();
+                g.take_over_history(scroll);
+                cx.notify();
+            });
+        }
+        self.focus_conversation(window, cx);
+        cx.notify();
+    }
+
     /// Put the keyboard back in the conversation that had it, split off or not.
     pub(super) fn focus_conversation(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(v) = self.view(self.focused) else { return };
@@ -126,7 +145,7 @@ impl Shell {
 
     /// Go to a conversation from the inbox.
     pub(super) fn inbox_open(&mut self, (view, chat): inbox::Id, window: &mut Window, cx: &mut Context<Self>) {
-        if !sidebar_pinned(Sidebar::Inbox) {
+        if !sidebar_pinned(Sidebar::History) {
             self.inbox = None;
         }
         if self.view(view).is_none() {
@@ -263,7 +282,7 @@ impl Shell {
         let Some(inbox) = self.inbox.as_mut() else { return div().into_any_element() };
         let picked = inbox.settle(&ids);
         let (only, scroll) = (inbox.only, inbox.scroll.clone());
-        let docked = sidebar_pinned(Sidebar::Inbox);
+        let docked = sidebar_pinned(Sidebar::History);
 
         // The top bar's left buttons again, in the same spot, so they stay
         // put while this is open; the inbox button closes it.
@@ -278,6 +297,10 @@ impl Shell {
             .gap_2()
             .h(px(36.))
             .px_4()
+            .child(div().id("inbox-show-chats").text_size(px(13.)).text_color(rgb(MUTED)).cursor_pointer().child("Chats")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.show_history_from_inbox(window, cx);
+                })))
             .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).child("Inbox"))
             .when(self.attention > 0, |d| {
                 d.child(
@@ -304,9 +327,9 @@ impl Shell {
                 )
             })
             .child(crate::ui::pin_button("inbox-pin", docked).on_click(cx.listener(|this, _, window, cx| {
-                set_sidebar_pinned(Sidebar::Inbox, !sidebar_pinned(Sidebar::Inbox));
+                set_sidebar_pinned(Sidebar::History, !sidebar_pinned(Sidebar::History));
                 // Pinned, it leaves the keyboard to the conversation.
-                if sidebar_pinned(Sidebar::Inbox) {
+                if sidebar_pinned(Sidebar::History) {
                     this.focus_conversation(window, cx);
                 }
                 cx.notify();
@@ -417,7 +440,7 @@ impl Shell {
             .left_0()
             .top_0()
             .h(vp.height)
-            .w(px(sidebar_width(Sidebar::Inbox)).min(vp.width))
+            .w(px(sidebar_width(Sidebar::History)).min(vp.width))
             .flex()
             .flex_col()
             .bg(rgb(0xfcfcfd))
@@ -434,16 +457,15 @@ impl Shell {
             }))
             .on_action(cx.listener(|this, _: &crate::actions::ToggleInbox, window, cx| this.close_inbox(window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::ToggleHistory, window, cx| {
-                this.close_inbox(window, cx);
-                window.dispatch_action(Box::new(crate::actions::ToggleHistory), cx);
+                this.show_history_from_inbox(window, cx);
             }))
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                if !sidebar_pinned(Sidebar::Inbox) {
+                if !sidebar_pinned(Sidebar::History) {
                     this.inbox = None;
                 }
                 // Unless the click puts the keyboard somewhere itself.
                 cx.defer_in(window, |this, window, cx| {
-                    if (this.inbox.is_none() || sidebar_pinned(Sidebar::Inbox)) && this.focus.is_focused(window) {
+                    if (this.inbox.is_none() || sidebar_pinned(Sidebar::History)) && this.focus.is_focused(window) {
                         this.focus_conversation(window, cx);
                     }
                 });
@@ -453,10 +475,7 @@ impl Shell {
             .child(title)
             .child(tabs)
             .child(list)
-            .child(footer)
-            .with_animation("inbox-in", gpui::Animation::new(std::time::Duration::from_millis(crate::ui::SWING_MS)), |el, t| {
-                el.opacity((t * 2.2).min(1.)).ml(px(-28. * (1. - crate::theme::swing(t))))
-            });
+            .child(footer);
         // Over anything a pane draws above itself.
         gpui::deferred(panel).with_priority(2).into_any_element()
     }

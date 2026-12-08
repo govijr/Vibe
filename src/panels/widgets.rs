@@ -24,7 +24,9 @@ impl Gx {
             .child(card);
         // A split pane is clipped to its own area; deferred, the card
         // escapes that and sits over the whole window.
-        if self.pane_multi || self.chat_only {
+        if self.settings {
+            gpui::deferred(scrim).with_priority(4).into_any_element()
+        } else if self.pane_multi || self.chat_only {
             gpui::deferred(scrim).with_priority(1).into_any_element()
         } else {
             scrim.into_any_element()

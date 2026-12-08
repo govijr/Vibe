@@ -234,10 +234,11 @@ impl Gx {
         div().relative().flex().flex_none().h_full().items_center().px_1()
             .child(div().id("workspace-view-switcher").flex().items_center().gap_2()
                 .max_w(px(260.)).px_2().h(px(27.)).rounded_md().cursor_pointer()
-                .hover(|d| d.bg(rgb(HOVER_BG)))
+                .text_color(rgb(if self.pane_multi && self.pane_focused { BODY } else { 0xb0b0b5 }))
+                .hover(|d| d.bg(rgb(HOVER_BG)).text_color(rgb(BODY)))
                 .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
-                    .text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(rgb(INK)).child(title))
-                .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("⌄"))
+                    .text_size(px(12.)).child(title))
+                .child(crate::ui::dropdown_chevron(FAINT))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.bench.view_switcher_open = !this.bench.view_switcher_open;
                     cx.notify();
@@ -641,7 +642,7 @@ impl Gx {
             .items_center()
             .gap_1()
             .child(
-                small("find-toggle-replace", if b.replace_open { "⌄" } else { "›" }).on_click(cx.listener(|this, _, _, cx| {
+                small("find-toggle-replace", "").child(crate::ui::disclosure_chevron(MUTED, if b.replace_open { std::f32::consts::FRAC_PI_2 } else { 0. })).on_click(cx.listener(|this, _, _, cx| {
                     this.bench.replace_open = !this.bench.replace_open;
                     cx.notify();
                 })),

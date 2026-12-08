@@ -145,6 +145,19 @@ pub(crate) fn line_icon(path: &'static str, color: u32) -> gpui::Svg {
     svg().path(path).size(px(14.)).flex_none().text_color(rgb(color))
 }
 
+/// A centered disclosure icon; unlike a text glyph it shares the same
+/// vertical alignment in every font and at every interface scale.
+pub(crate) fn disclosure_chevron(color: u32, angle: f32) -> gpui::Div {
+    div().size(px(10.)).flex_none().flex().items_center().justify_center().child(
+        line_icon("icons/chevron.svg", color).size(px(10.))
+            .with_transformation(gpui::Transformation::rotate(gpui::radians(angle))),
+    )
+}
+
+pub(crate) fn dropdown_chevron(color: u32) -> gpui::Div {
+    disclosure_chevron(color, std::f32::consts::FRAC_PI_2)
+}
+
 pub(crate) fn button(
     id: ElementId,
     label: String,

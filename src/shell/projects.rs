@@ -349,8 +349,10 @@ impl Shell {
             .child(menu_row("machine-picker".into(), false).flex().items_center().justify_between()
                 .gap_3()
                 .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).child("Workspace"))
-                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
-                    .text_size(px(11.5)).text_color(rgb(MUTED)).child(format!("{choice}  ⌄")))
+                .child(div().flex().items_center().gap_1().min_w_0()
+                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .text_size(px(11.5)).text_color(rgb(MUTED)).child(choice))
+                    .child(crate::ui::dropdown_chevron(MUTED)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.machine_menu = !this.machine_menu;
                     cx.notify();

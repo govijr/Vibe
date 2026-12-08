@@ -127,7 +127,7 @@ impl Gx {
             .when(b.linked_worktree == Some(true), |d| {
                 d.child(div().flex_none().px_1().rounded_sm().border_1().border_color(rgba(0x00000014)).text_size(px(10.5)).text_color(rgb(MUTED)).child("worktree"))
             })
-            .child(div().flex_none().text_size(px(9.)).text_color(rgb(FAINT)).child("⌄"))
+            .child(crate::ui::dropdown_chevron(FAINT))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_branch_menu(true, cx);
                 cx.notify();

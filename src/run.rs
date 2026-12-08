@@ -712,7 +712,7 @@ impl Gx {
                 } else {
                     p.when(!compact, |d| d.child(play_icon(INK))).child("Run")
                 };
-                p.when(!compact, |d| d.child(div().text_size(px(9.)).text_color(rgb(MUTED)).child("⌄"))).on_click(cx.listener(|this, _, _, cx| {
+                p.when(!compact, |d| d.child(crate::ui::dropdown_chevron(MUTED))).on_click(cx.listener(|this, _, _, cx| {
                     this.run.menu = !this.run.menu;
                     cx.notify();
                 }))
@@ -725,7 +725,7 @@ impl Gx {
                 pill("run-more", MUTED)
                     .px_1()
                     .when(self.run.menu, |d| d.bg(rgb(HOVER_BG)))
-                    .child(div().text_size(px(9.)).child("⌄"))
+                    .child(crate::ui::dropdown_chevron(MUTED))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.run.menu = !this.run.menu;
                         cx.notify();

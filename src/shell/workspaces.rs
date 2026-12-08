@@ -160,8 +160,7 @@ impl Shell {
                         this.toggle_switcher(window, cx);
                     }
                     ShellEvent::ToggleInbox => this.toggle_inbox(window, cx),
-                    // A pinned inbox stays open beside whatever else opens.
-                    ShellEvent::CloseInbox if this.inbox.is_some() && !sidebar_pinned(Sidebar::Inbox) => this.close_inbox(window, cx),
+                    ShellEvent::CloseInbox if this.inbox.is_some() => this.close_inbox(window, cx),
                     ShellEvent::CloseInbox => {}
                     ShellEvent::ChatFocusChanged => {}
                     ShellEvent::OpenHistoryChat { agent, session, cwd, split } => {

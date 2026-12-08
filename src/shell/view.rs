@@ -80,8 +80,9 @@ impl Render for Shell {
         // Pinned sidebars take room on the left, and the panes the rest: the
         // inbox at the edge, then the focused conversation's history.
         let zoom = crate::theme::zoom();
-        let (inbox_w, history_w) = (sidebar_width(Sidebar::Inbox) * zoom, sidebar_width(Sidebar::History) * zoom);
-        let inbox_dock = if inbox_shown && sidebar_pinned(Sidebar::Inbox) { inbox_w } else { 0. };
+        let history_w = sidebar_width(Sidebar::History) * zoom;
+        let inbox_w = history_w;
+        let inbox_dock = if inbox_shown && sidebar_pinned(Sidebar::History) { inbox_w } else { 0. };
         let history_dock = if self.dock_history(cx) { history_w } else { 0. };
         let left = (inbox_dock + history_dock).min(f32::from(vp.width) * 0.6);
         let area = Rect { x: left, y: 0., w: f32::from(vp.width) - left, h: f32::from(vp.height) };
@@ -256,7 +257,7 @@ impl Render for Shell {
         let history_open = self.chats(cx).iter().any(|c| c.read(cx).sidebar);
         let mut edges = Vec::new();
         if inbox_shown {
-            edges.push((Sidebar::Inbox, 0., inbox_w));
+            edges.push((Sidebar::History, 0., inbox_w));
         }
         if history_open && (!inbox_shown || inbox_dock > 0.) {
             edges.push((Sidebar::History, inbox_dock, history_w));

@@ -414,6 +414,7 @@ impl Gx {
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &ToggleHistory, _, cx| {
+            cx.emit(shell::ShellEvent::CloseInbox);
             this.toggle_sidebar();
             cx.notify();
         }))

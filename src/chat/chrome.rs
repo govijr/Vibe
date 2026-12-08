@@ -156,7 +156,7 @@ impl Gx {
                 .flex_none()
                 .child(svg().path("icons/brain.svg").size(px(15.)).flex_none().text_color(rgb(if self.model_menu { BODY } else { MUTED })))
                 .child("Agent"))
-            .when(!compact, |d| d.child(self.model_label()).child(div().text_size(px(9.)).child("⌃")))
+            .when(!compact, |d| d.child(self.model_label()).child(crate::ui::disclosure_chevron(MUTED, -std::f32::consts::FRAC_PI_2)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.model_menu = !this.model_menu;
                 this.dismiss_sidebar();
@@ -400,7 +400,7 @@ impl Gx {
                         d.when(!self.place.is_empty(), |d| d.child(div().flex_none().text_color(rgb(FAINT)).child("·")))
                             .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
                     })
-                    .child(div().flex_none().text_size(px(9.)).text_color(rgb(FAINT)).child("⌄"))
+                    .child(crate::ui::dropdown_chevron(FAINT))
                     .child(gpui::canvas(move |bounds: Bounds<Pixels>, _, _| measured_bounds.set(Some(bounds)), |_, _, _, _| {})
                         .absolute().inset_0())
                     .on_click(cx.listener(move |_, _, _, cx| {

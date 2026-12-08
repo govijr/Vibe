@@ -770,7 +770,7 @@ impl Gx {
             })
             .child(button("term-hosts", "Hosts").w(px(44.)).flex_none().text_size(px(11.))
                 .on_click(cx.listener(|this, _, _, cx| this.open_remote_hosts(cx))))
-            .child(button("term-hide", "⌄").on_click(cx.listener(|this, _, _, cx| {
+            .child(button("term-hide", "").child(crate::ui::dropdown_chevron(MUTED)).on_click(cx.listener(|this, _, _, cx| {
                 this.term.open = false;
                 this.term.focused = false;
                 cx.notify();
