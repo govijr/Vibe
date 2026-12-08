@@ -206,8 +206,8 @@ def write_notices(output):
     rule = "\n\n" + "=" * 78 + "\n\n"
     intro = (
         f"Third-party software in gx ({host})\n\n"
-        "gx is licensed under the MIT License. It includes the software below, whose licenses\n"
-        "apply to those components only. Where a component offers a choice that\n"
+        "gx is licensed under the GNU General Public License v3.0 or later. It includes the\n"
+        "software below, whose licenses apply to those components only. Where a component offers a choice that\n"
         "includes MIT or Apache-2.0, gx uses it under that license. \"[text N]\" refers\n"
         "to the numbered license texts at the end."
     )

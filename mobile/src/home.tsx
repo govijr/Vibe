@@ -13,7 +13,7 @@ type Session = { api: Host; store: Store; preview?: boolean }
 
 const busy = (chat?: Chat) => !!chat && ['starting', 'opening', 'loading', 'working'].includes(chat.status)
 
-/** "yakshits-macbook-pro.tail1234.ts.net" → "Yakshits Macbook Pro". */
+/** "adas-macbook-pro.tail1234.ts.net" → "Adas Macbook Pro". */
 export function hostName(session: Session) {
   if (session.preview) return 'Sample computer'
   const label = session.api.origin.replace(/^https?:\/\//, '').split(/[.:]/)[0] ?? 'Computer'

@@ -2,7 +2,9 @@
 name = "gx"
 version = "0.2.5"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-or-later"
+description = "One quiet window for building software: editor, terminals, git, agents, browser and simulators."
+repository = "https://github.com/govijr/agent-phone-v2"
 publish = false
 
 [dependencies]

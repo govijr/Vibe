@@ -1,6 +1,6 @@
 # Releasing gx
 
-gx is open source under the MIT License. Installers and update feeds are published
+gx is open source under the GNU General Public License v3.0 or later. Installers and update feeds are published
 in this repository’s GitHub Releases.
 
 ## Updates

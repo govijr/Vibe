@@ -11,3 +11,7 @@ fonts/
 /site/invites*.csv
 __pycache__/
 .DS_Store
+
+# Build output
+site/tsconfig.tsbuildinfo
+packaging/__pycache__/
