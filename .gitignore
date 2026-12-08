@@ -2,6 +2,9 @@
 launch-video
 generated_images
 
+font-projects
+
+fonts/
 
 .env
 /site/waitlist*.csv

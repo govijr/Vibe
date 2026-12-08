@@ -174,7 +174,7 @@ export async function handlePublicDownload(req: Request): Promise<Response> {
     return redirect(`${RELEASES}/download/v${version}/${FILES[platform](version)}`)
   } catch (error) {
     console.error('[download] version check failed', error)
-    return redirect('/?error=download#downloads')
+    return redirect('/download?error=download')
   }
 }
 
