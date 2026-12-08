@@ -8,6 +8,7 @@ impl Gx {
         theme::set_zoom(z);
         self.zoom = theme::zoom();
         save_state("zoom", &self.zoom.to_string());
+        cx.emit(crate::shell::ShellEvent::TextSizeChanged(self.zoom));
         self.show_flash(format!("Text size {}%", (self.zoom * 100.).round()));
         cx.notify();
     }
@@ -16,6 +17,7 @@ impl Gx {
         self.appearance = a;
         save_state("theme", &a.id());
         crate::app_state::publish_theme_change();
+        self.broadcast_theme(cx);
         cx.notify();
     }
 

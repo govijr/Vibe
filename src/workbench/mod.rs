@@ -134,7 +134,7 @@ pub enum Tab {
     Files,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Change {
     pub path: String,
     /// M modified, A added, D deleted, R renamed, ? untracked.

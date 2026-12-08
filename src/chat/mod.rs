@@ -78,8 +78,32 @@ pub(crate) struct LinkMenu {
 pub(crate) struct ChatPaneDrag {
     pub(crate) id: u64,
     pub(crate) start: gpui::Point<gpui::Pixels>,
-    pub(crate) target: Option<u64>,
+    pub(crate) position: gpui::Point<gpui::Pixels>,
+    pub(crate) target: Option<(u64, PaneDrop)>,
     pub(crate) active: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaneDrop { Left, Right, Top, Bottom, Swap }
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PaneKind {
+    Agent,
+    Editor,
+    File(String),
+    Files,
+    Changes,
+    Diff(crate::workbench::Change),
+    Terminal,
+    Browser,
+    Extensions,
+    Extension(String),
+}
+
+impl PaneKind {
+    pub(crate) fn is_editor(&self) -> bool {
+        matches!(self, Self::Editor | Self::File(_) | Self::Files | Self::Changes | Self::Diff(_))
+    }
 }
 
 #[derive(Clone)]
@@ -87,6 +111,7 @@ pub(crate) struct FloatingChat {
     pub(crate) id: u64,
     pub(crate) rect: shell::Rect,
     pub(crate) minimized: bool,
+    pub(crate) restore_rect: Option<shell::Rect>,
 }
 
 pub(crate) use floating_resize::{FloatingPaneKind, FloatingResize};
@@ -118,6 +143,9 @@ pub(crate) struct Gx {
     pub(crate) window_size: (f32, f32),
     /// A conversation from the last launch to reopen once the agent starts.
     pub(crate) restore_session: Option<String>,
+    /// A closed pane may release its idle agent and reopen it on demand.
+    pub(crate) agent_parked: bool,
+    pub(crate) agent_dormant: bool,
     agent_connection: Option<std::sync::mpsc::Receiver<Result<Acp, String>>>,
     /// The model and effort the conversation being opened was using, until
     /// the agent is back on them.
@@ -153,6 +181,10 @@ pub(crate) struct Gx {
     pub(crate) appearance: Appearance,
     pub(crate) remote_theme_revision: Option<String>,
     pub(crate) remote_theme_checked: Instant,
+    /// The look this view last shared with the other panes.
+    pub(crate) theme_sent: (theme::Appearance, theme::Palette),
+    /// The workspace's conversation is filling an empty editor's page.
+    pub(crate) agent_standing_in: bool,
     /// The colours of the Custom theme, and its editor in Settings.
     pub(crate) custom_theme: theme::Palette,
     pub(crate) picker: themes::Picker,
@@ -225,6 +257,7 @@ pub(crate) struct Gx {
     /// A chat pane from Split: only a conversation, inside its workspace's
     /// window. Its workspace (`host`) has the tools.
     pub(crate) chat_only: bool,
+    pub(crate) pane_kind: PaneKind,
     /// Whether a split-off chat's pane runs up under its host's top bar.
     pub(crate) under_bar: bool,
     pub(crate) host: Option<gpui::WeakEntity<Gx>>,
@@ -232,6 +265,8 @@ pub(crate) struct Gx {
     pub(crate) split_chats: Vec<(u64, gpui::Entity<Gx>)>,
     /// Visible panes in the Agent tab, including the workspace conversation (0).
     pub(crate) chat_tree: shell::Node,
+    /// Temporarily expand one conversation without changing the split tree.
+    pub(crate) expanded_chat: Option<u64>,
     pub(crate) chat_layout_motion: shell::LayoutMotion,
     pub(crate) floating_chats: Vec<FloatingChat>,
     pub(crate) floating_drag: Option<(u64, gpui::Point<Pixels>, shell::Rect)>,

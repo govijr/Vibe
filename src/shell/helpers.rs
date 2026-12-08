@@ -71,6 +71,23 @@ pub(super) fn small_button(id: ElementId, label: &str, color: u32) -> gpui::Stat
         .child(label.to_string())
 }
 
+/// A switcher footer button: quiet, or `primary` with a soft fill.
+pub(super) fn footer_button(id: ElementId, primary: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(26.))
+        .px_2()
+        .rounded_md()
+        .text_size(px(12.))
+        .text_color(rgb(if primary { INK } else { BODY }))
+        .when(primary, |d| d.bg(rgb(HOVER_BG)).font_weight(FontWeight::MEDIUM))
+        .hover(move |d| d.text_color(rgb(INK)).bg(rgb(if primary { 0xe8e8eb } else { HOVER_BG })))
+        .cursor_pointer()
+}
+
 /// Size of a workspace card's picture.
 pub(super) const CARD_W: f32 = 232.;
 pub(super) const CARD_H: f32 = 146.;

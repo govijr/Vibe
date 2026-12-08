@@ -351,8 +351,15 @@ impl Gx {
     }
 
     pub(crate) fn render_tool_tab(&mut self, t: Tool, w: f32, h: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let body = self.render_tool(t, Side::Bottom, w, (h - 38.).max(1.), window, cx);
-        div().size_full().flex().flex_col().pt(px(38.)).bg(rgb(0xffffff))
+        let top = if self.chat_only && self.under_bar { 76. } else { 38. };
+        // A terminal pane's one header line shares the row with the pane's
+        // own controls instead of sitting under an empty band for them.
+        let terminal_pane = t == Tool::Terminal && self.pane_kind == crate::chat::PaneKind::Terminal;
+        let top = if terminal_pane {
+            crate::chat::terminal_controls_top(self.under_bar) + 12. - crate::terminal::PANE_HEADER_H / 2.
+        } else { top };
+        let body = self.render_tool(t, Side::Bottom, w, (h - top).max(1.), window, cx);
+        div().size_full().flex().flex_col().pt(px(top)).bg(rgb(if terminal_pane { 0xfcfcfd } else { 0xffffff }))
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))
             .into_any_element()
     }

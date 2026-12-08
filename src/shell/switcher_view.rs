@@ -150,7 +150,6 @@ impl Shell {
             }
         }
 
-        let mut footer = div().flex().items_center().justify_between().gap_2().px_2().pt_2().mt_1().border_t_1().border_color(rgba(0x0000000d));
         let status = self
             .working
             .clone()
@@ -158,31 +157,61 @@ impl Shell {
             .or_else(|| self.error.clone().map(|e| (e, DANGER)))
             .or_else(|| self.notice.clone().map(|n| (n, BODY)));
         let open_machine = self.machine.clone();
-        let open_label = if open_machine.is_some() { "Open remote folder…" } else { "Open folder…" };
-        footer = footer
+        let local = open_machine.is_none();
+        let open_label = if local { "Open folder…" } else { "Open remote folder…" };
+        // Free space on this Mac, at a glance; amber, then red, as it runs out.
+        let disk = local
+            .then(|| crate::platform::home_dir().and_then(|h| crate::storage::disk_space(&h)))
+            .flatten()
+            .filter(|d| d.0 > 0);
+        let footer = div()
+            .flex()
+            .flex_col()
+            .mt_1()
+            .pt_1p5()
+            .border_t_1()
+            .border_color(rgba(0x0000000d))
+            .children(status.map(|(text, color)| {
+                div().px_2().pb_1p5().text_size(px(11.5)).line_height(gpui::relative(1.4)).text_color(rgb(color)).child(text)
+            }))
             .child(
                 div()
-                    .min_w_0()
-                    .text_size(px(11.5))
-                    .text_color(rgb(status.as_ref().map(|s| s.1).unwrap_or(FAINT)))
-                    .child(status.map(|s| s.0).unwrap_or_default()),
-            )
-            .when(open_machine.is_none(), |footer| footer.child(
-                small_button("open-storage".into(), "Storage…", BODY).flex_none()
-                    .on_click(cx.listener(|this, _, window, cx| this.open_storage(window, cx))),
-            ))
-            .when(open_machine.is_none(), |footer| footer.child(
-                small_button("new-blank-workspace".into(), "No folder", BODY).flex_none()
-                    .on_click(cx.listener(|this, _, window, cx| this.new_blank_workspace(this.focused, window, cx))),
-            ))
-            .child(small_button("open-project".into(), open_label, BODY).flex_none().on_click(cx.listener(move |this, _, window, cx| {
-                if let Some(machine) = open_machine.clone() {
-                    this.choose_remote_folder(machine, window, cx);
-                } else {
-                    this.close_switcher(window, cx);
-                    this.choose_project(window, cx);
-                }
-            })));
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(local, |row| {
+                        let (free_text, free_color) = match disk {
+                            Some((total, free)) => {
+                                let frac = free as f32 / total as f32;
+                                (format!("{} free", crate::storage::format_bytes(free)), if frac < 0.1 { DANGER } else if frac < 0.2 { AMBER } else { MUTED })
+                            }
+                            None => ("Storage".into(), MUTED),
+                        };
+                        row.child(
+                            footer_button("open-storage".into(), false)
+                                .gap_1p5()
+                                .child(line_icon("icons/disk.svg", free_color))
+                                .child(div().text_color(rgb(free_color)).child(free_text))
+                                .on_click(cx.listener(|this, _, window, cx| this.open_storage(window, cx))),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .when(local, |row| {
+                        row.child(
+                            footer_button("new-blank-workspace".into(), false)
+                                .child("No folder")
+                                .on_click(cx.listener(|this, _, window, cx| this.new_blank_workspace(this.focused, window, cx))),
+                        )
+                    })
+                    .child(footer_button("open-project".into(), true).child(open_label).on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(machine) = open_machine.clone() {
+                            this.choose_remote_folder(machine, window, cx);
+                        } else {
+                            this.close_switcher(window, cx);
+                            this.choose_project(window, cx);
+                        }
+                    }))),
+            );
 
         let panel = div()
             .id("switcher")
@@ -245,7 +274,9 @@ impl Shell {
         let actions_path = folder.clone();
         let machine = self.machine.clone();
         let icon = crate::ui::line_icon("icons/files.svg", if current { INK } else { MUTED });
+        let group: SharedString = format!("folder-{index}").into();
         let row = menu_row(ElementId::NamedInteger("folder".into(), index as u64), current)
+            .group(group.clone())
             .flex()
             .items_center()
             .gap_2()
@@ -262,6 +293,7 @@ impl Shell {
                     .text_size(px(16.))
                     .line_height(px(16.))
                     .when(expanded, |button| button.bg(rgb(HOVER_BG)).text_color(rgb(INK)))
+                    .when(!expanded, |button| button.opacity(0.).group_hover(group, |s| s.opacity(1.)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.folder_actions = (!expanded).then(|| actions_path.clone());

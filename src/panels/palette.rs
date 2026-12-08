@@ -180,8 +180,8 @@ impl Gx {
                 cmd(&format!("Theme: {}", a.label()), "", Act::Appearance(a));
             }
         }
-        cmd("Bigger text", &crate::keymap::hint("ZoomIn"), Act::Zoom(theme::step_zoom(true)));
-        cmd("Smaller text", &crate::keymap::hint("ZoomOut"), Act::Zoom(theme::step_zoom(false)));
+        cmd("Bigger text", &crate::keymap::hint("ZoomIn"), Act::Zoom(theme::step_zoom(self.zoom, true)));
+        cmd("Smaller text", &crate::keymap::hint("ZoomOut"), Act::Zoom(theme::step_zoom(self.zoom, false)));
         cmd("Actual size text", &crate::keymap::hint("ZoomReset"), Act::Zoom(1.0));
         cmd(
             if self.notify { "Turn off notifications" } else { "Turn on notifications" },
@@ -355,7 +355,7 @@ impl Gx {
             Act::Export => self.export(cx),
             Act::History => self.toggle_sidebar(),
             Act::Settings => self.open_settings(),
-            Act::Extensions => self.open_extensions(cx),
+            Act::Extensions => cx.emit(crate::shell::ShellEvent::OpenPane(crate::chat::PaneKind::Extensions)),
             Act::Agents => self.open_agent_registry(cx),
             Act::RemoteHosts => self.open_remote_hosts(cx),
             Act::ConnectHost(index) => {
@@ -376,7 +376,7 @@ impl Gx {
             }
             Act::ForwardedPort(port) => self.open_browser(Some(&format!("http://127.0.0.1:{port}"))),
             Act::EditMcp => self.edit_mcp(cx),
-            Act::Browser => self.toggle_browser(),
+            Act::Browser => cx.emit(crate::shell::ShellEvent::OpenPane(crate::chat::PaneKind::Browser)),
             Act::BrowserSignIn => {
                 self.open_browser(None);
                 self.set_agent_browser_paused(true);
@@ -392,8 +392,8 @@ impl Gx {
             Act::SearchWorkspace => self.open_code_search(window, cx),
             Act::SaveFile => self.save_file(),
             Act::FindInFile { replace } => self.open_find(replace),
-            Act::Changes => self.open_workbench(crate::workbench::Tab::Changes, cx),
-            Act::Files => self.open_workbench(crate::workbench::Tab::Files, cx),
+            Act::Changes => cx.emit(crate::shell::ShellEvent::OpenPane(crate::chat::PaneKind::Changes)),
+            Act::Files => cx.emit(crate::shell::ShellEvent::OpenPane(crate::chat::PaneKind::Files)),
             Act::Appearance(a) => self.set_appearance(a, cx),
             Act::Zoom(z) => self.set_zoom(z, cx),
             Act::Notify(on) => self.set_notify(on),

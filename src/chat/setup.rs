@@ -11,6 +11,18 @@ impl Gx {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_restored_pane(workspace, remote_host, saved, PaneKind::Agent, false, window, cx)
+    }
+
+    pub(crate) fn new_restored_pane(
+        workspace: PathBuf,
+        remote_host: Option<remote::Host>,
+        saved: Option<session::SavedChat>,
+        pane_kind: PaneKind,
+        defer_agent: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let saved = saved.unwrap_or_default();
         let focus = cx.focus_handle();
         window.focus(&focus);
@@ -27,7 +39,7 @@ impl Gx {
                 }
             }
         });
-        let browser_mcp = remote_host.is_none().then(|| browser_mcp::Server::start().ok()).flatten();
+        let browser_mcp = (remote_host.is_none() && pane_kind == PaneKind::Agent).then(|| browser_mcp::Server::start().ok()).flatten();
         let mut gx = Self {
             place: shell::workspace_label(&workspace, remote_host.as_ref()),
             remote_host,
@@ -52,6 +64,8 @@ impl Gx {
                 saved.title.clone(),
             ),
             restore_session: saved.session_id.clone(),
+            agent_parked: false,
+            agent_dormant: defer_agent && pane_kind == PaneKind::Agent,
             agent_connection: None,
             wanted: None,
             restoring: false,
@@ -74,9 +88,11 @@ impl Gx {
             appearance: Appearance::from_id(&load_state("theme").unwrap_or_default()),
             remote_theme_revision: load_state("theme_remote_revision"),
             remote_theme_checked: Instant::now(),
+            theme_sent: (theme::Appearance::System, theme::DEFAULT_CUSTOM),
+            agent_standing_in: false,
             custom_theme: load_state("theme_custom").and_then(|s| theme::Palette::decode(&s)).unwrap_or(theme::DEFAULT_CUSTOM),
             picker: Default::default(),
-            zoom: load_state("zoom").and_then(|z| z.parse().ok()).unwrap_or(1.0),
+            zoom: theme::clamp_zoom(load_state("zoom").and_then(|z| z.parse().ok()).unwrap_or(1.0)),
             notify: load_state("notify").as_deref() != Some("off"),
             topbar_hovered: false,
             pane_controls_hovered: false,
@@ -120,10 +136,12 @@ impl Gx {
             bench: workbench::Workbench::default(),
             docks: docks::Docks::load(),
             chat_only: false,
+            pane_kind,
             under_bar: true,
             host: None,
             split_chats: Vec::new(),
             chat_tree: shell::Node::Leaf(0),
+            expanded_chat: None,
             chat_layout_motion: Default::default(),
             floating_chats: Vec::new(),
             floating_drag: None,
@@ -168,6 +186,7 @@ impl Gx {
             checkpoints: Default::default(),
             side_task: None,
         };
+        gx.theme_sent = (gx.appearance, gx.custom_theme);
         gx._subscriptions = vec![
             cx.on_app_quit(|this, _| {
                 this.end_previews();
@@ -215,7 +234,7 @@ impl Gx {
             }
         }));
         gx.apply_desktop_setting();
-        gx.connect();
+        if gx.pane_kind == PaneKind::Agent && !defer_agent { gx.connect(); }
         gx
     }
 }

@@ -135,6 +135,13 @@ impl Gx {
             .and_then(|s| s.remote.as_ref()).into_iter().flat_map(crate::remote::Host::local_ports)
     }
 
+    /// End every shell, as when the pane holding them closes.
+    pub(crate) fn close_all_terminals(&mut self) {
+        while !self.term.tabs.is_empty() {
+            self.close_terminal_tab(self.term.tabs.len() - 1);
+        }
+    }
+
     pub(super) fn close_terminal_tab(&mut self, i: usize) {
         self.term.remove_at(i);
         if self.term.tabs.is_empty() {

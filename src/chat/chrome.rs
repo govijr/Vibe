@@ -410,24 +410,6 @@ impl Gx {
                             cx.emit(shell::ShellEvent::ToggleSwitcher);
                         }
                     }));
-        let context = match self.active_tool_tab() {
-            Some(docks::Tool::Terminal) => self.render_terminal_header(cx),
-            Some(docks::Tool::Browser) => {
-                let selector = self.render_view_switcher(cx);
-                let tabs = self.render_browser_tabs(cx);
-                div().flex().flex_shrink().min_w_0().items_center().h_full()
-                    .child(selector).children(tabs).into_any_element()
-            }
-            Some(docks::Tool::Extension) => self.render_ext_toolbar(cx),
-            Some(_) => self.render_file_tabs(false, cx),
-            None => {
-                let editing = matches!(self.bench.doc, Some(workbench::Doc::File));
-                let tabs = self.render_file_tabs(editing, cx);
-                let actions = editing.then(|| self.render_editor_actions(cx));
-                div().flex().flex_shrink().min_w_0().items_center().h_full()
-                    .child(tabs).children(actions).into_any_element()
-            }
-        };
         // Three columns: the two sides share what's left equally, so the
         // title stays centred, but the controls never get less than they
         // need and the title gives way instead.
@@ -459,7 +441,7 @@ impl Gx {
             .when(tools, |d| d.child(self.render_chat_tools(self.focused_chat_sidebar(cx), lights, hide_icons, cx)))
             // The workspace picker.
             .child(div().flex().flex_shrink().min_w_0().max_w_full().h_full().items_center()
-                .child(switcher).child(context))
+                .child(switcher))
             .child(
                 div()
                     .flex_1()
@@ -471,9 +453,9 @@ impl Gx {
                     .pl_2()
                     .pr(px(12.))
                     .when(hide_icons, |d| d.opacity(0.))
-                    .child(self.topbar_icon("top-files", "icons/files.svg", self.bench.open && self.bench.tab == Some(workbench::Tab::Files), false).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_workbench(workbench::Tab::Files, cx);
+                    .child(self.topbar_icon("top-files", "icons/files.svg", self.workspace_pane_shown(&PaneKind::Files, cx), false).on_click(
+                        cx.listener(|_, _, _, cx| {
+                            cx.emit(shell::ShellEvent::TogglePane(PaneKind::Files));
                             cx.notify();
                         }),
                     ))
@@ -481,36 +463,28 @@ impl Gx {
                         self.topbar_icon(
                             "top-changes",
                             "icons/branch.svg",
-                            self.bench.open && self.bench.tab != Some(workbench::Tab::Files),
+                            self.workspace_pane_shown(&PaneKind::Changes, cx),
                             self.bench.change_count() > 0,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_workbench(workbench::Tab::Changes, cx);
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(shell::ShellEvent::TogglePane(PaneKind::Changes));
                             cx.notify();
                         })),
                     )
-                    .child(self.topbar_icon("top-terminal", "icons/terminal.svg", self.term.open, false).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            if this.tool_visible(docks::Tool::Terminal) {
-                                this.close_tool(docks::Tool::Terminal);
-                            } else {
-                                this.open_terminal();
-                            }
+                    .child(self.topbar_icon("top-terminal", "icons/terminal.svg", self.workspace_pane_shown(&PaneKind::Terminal, cx), false).on_click(cx.listener(
+                        |_, _, _, cx| {
+                            cx.emit(shell::ShellEvent::TogglePane(PaneKind::Terminal));
                             cx.notify();
                         },
                     )))
-                    .child(self.topbar_icon("top-browser", "icons/globe.svg", self.browser.open, false).on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_browser();
+                    .child(self.topbar_icon("top-browser", "icons/globe.svg", self.workspace_pane_shown(&PaneKind::Browser, cx), false).on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(shell::ShellEvent::TogglePane(PaneKind::Browser));
                         cx.notify();
                     })))
                     .children(self.render_pinned_extensions(cx))
-                    .child(self.topbar_icon("top-extensions", "icons/extensions.svg", self.extensions_shown(), false).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            if this.extensions_shown() {
-                                this.settings = false;
-                            } else {
-                                this.open_extensions(cx);
-                            }
+                    .child(self.topbar_icon("top-extensions", "icons/extensions.svg", self.workspace_pane_shown(&PaneKind::Extensions, cx), false).on_click(cx.listener(
+                        |_, _, _, cx| {
+                            cx.emit(shell::ShellEvent::TogglePane(PaneKind::Extensions));
                             cx.notify();
                         },
                     )))

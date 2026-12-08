@@ -15,6 +15,7 @@ impl Gx {
     }
 
     pub fn reset_browser_session(&mut self) {
+        if self.pane_kind != crate::chat::PaneKind::Agent { return; }
         self.browser.cancel_calls("The conversation has changed");
         self.browser.hide();
         self.browser = Browser::default();
@@ -117,7 +118,7 @@ impl Gx {
         if self.browser.tabs.is_empty() { return None; }
         let b = &self.browser;
         let title = |tab: &Tab| if !tab.title.is_empty() { tab.title.clone() } else if !tab.url.is_empty() { tab.url.clone() } else { "New tab".into() };
-        let in_toolbar = self.active_tool_tab() == Some(crate::docks::Tool::Browser);
+        let in_toolbar = self.active_tool_tab() == Some(crate::docks::Tool::Browser) && self.pane_kind != crate::chat::PaneKind::Browser;
         let mut row = div().id("browser-toolbar-tabs").flex().min_w_0().gap_1().px_3().text_size(px(11.)).overflow_x_scroll()
             .when(in_toolbar, |d| d.flex_shrink().items_center())
             .when(!in_toolbar, |d| d.pb_2());
@@ -342,7 +343,9 @@ impl Gx {
             .bg(rgb(0xffffff))
             .when(inset, |d| d.pt(px(38.)))
             .child(toolbar)
-            .children((self.active_tool_tab() != Some(crate::docks::Tool::Browser)).then(|| self.render_browser_tabs(cx)).flatten())
+            // A browser pane has no top bar to carry its tabs, so it shows them itself.
+            .children((self.active_tool_tab() != Some(crate::docks::Tool::Browser) || self.pane_kind == crate::chat::PaneKind::Browser)
+                .then(|| self.render_browser_tabs(cx)).flatten())
             .children(b.notice.clone().map(|n| {
                 div()
                     .id("browser-notice")

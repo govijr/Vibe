@@ -137,6 +137,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         "serve" => {
             IN_HOST.store(true, std::sync::atomic::Ordering::Release);
             build_id();
+            raise_file_limit();
         }
         _ => return Err("Usage: gx host serve [--local | --port PORT] [--terminal] [--tailscale HELPER] [PROJECT ...] | pair DEVICE | revoke DEVICE | call METHOD [JSON] | mcp".into()),
     }
@@ -254,6 +255,23 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     });
     loop {
         std::thread::park();
+    }
+}
+
+/// The host owns pipes and sockets for many simultaneous conversations.
+/// Finder-launched processes commonly inherit a soft limit of only 256.
+fn raise_file_limit() {
+    unsafe {
+        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) != 0 { return; }
+        let mut limit = limit.assume_init();
+        let target = limit.rlim_max.min(4096);
+        if limit.rlim_cur < target {
+            limit.rlim_cur = target;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                eprintln!("vibe host: could not raise the open file limit: {}", std::io::Error::last_os_error());
+            }
+        }
     }
 }
 

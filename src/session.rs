@@ -49,17 +49,23 @@ impl SavedView {
     fn restore_chat_layout(&self, ids: &[u64]) -> (Node, u64) {
         let id = |i: usize| if i == 0 { Some(0) } else { ids.get(i - 1).copied() };
         let tree = self.chat_layout.as_ref().and_then(|layout| layout.to_node(&id));
-        let tree = tree.filter(|tree| tree.contains(0)).unwrap_or_else(|| {
+        let tree = tree.unwrap_or_else(|| {
             // Older saved views without a layout showed all their chats.
             let mut tree = Node::Leaf(0);
             let mut last = 0;
             for chat in ids {
-                tree.split(last, Axis::Column, *chat);
-                last = *chat;
+                if !tree.contains(*chat) {
+                    tree.split(last, Axis::Column, *chat);
+                    last = *chat;
+                }
             }
             tree
         });
-        let focus = id(self.chat_focus).filter(|id| tree.contains(*id)).unwrap_or(0);
+        let focus = id(self.chat_focus).filter(|id| tree.contains(*id)).unwrap_or_else(|| {
+            let mut leaves = Vec::new();
+            tree.leaves(&mut leaves);
+            leaves.first().copied().unwrap_or(0)
+        });
         (tree, focus)
     }
 }
@@ -74,6 +80,10 @@ pub struct SavedChat {
     /// (a worktree on another branch) than the workspace's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane_kind: Option<crate::chat::PaneKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane_tools: Option<SavedTools>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -83,6 +93,10 @@ pub struct SavedTools {
     pub workbench: Option<String>,
     /// The file open in the editor, relative to the workspace.
     pub file: Option<String>,
+    /// Other files kept in the editor, without a visible tab strip.
+    pub open_files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<crate::workbench::Change>,
     pub browser_open: bool,
     pub browser_url: Option<String>,
     pub terminal_open: bool,
@@ -229,6 +243,8 @@ impl crate::chat::Gx {
             session_id: self.conv.session_id.clone().or_else(|| self.restore_session.clone()),
             title: self.conv.title.clone(),
             folder: self.host.is_some().then(|| self.workspace.clone()),
+            pane_kind: (self.pane_kind != crate::chat::PaneKind::Agent).then(|| self.pane_kind.clone()),
+            pane_tools: (self.pane_kind != crate::chat::PaneKind::Agent).then(|| self.saved_tools()),
         }
     }
 
@@ -245,6 +261,8 @@ impl crate::chat::Gx {
             terminal_layouts,
             workbench,
             file: self.bench.viewing_path().map(str::to_string),
+            open_files: self.editor_open_files(),
+            diff: self.editor_current_diff(),
             browser_open: self.browser.open,
             browser_url: (!url.is_empty() && url != "about:blank").then(|| url.clone()),
             terminal_open: self.term.open,
@@ -281,39 +299,71 @@ impl crate::chat::Gx {
     /// Open the tools and chats `view` had. The keyboard stays with the chat.
     pub(crate) fn restore_view(&mut self, view: &SavedView, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         let tools = &view.tools;
-        if let Some(url) = &tools.browser_url {
-            self.browser.go(url);
-        }
-        if tools.browser_open {
-            self.open_browser(None);
-        }
-        if !tools.terminal_ids.is_empty() {
-            // The shells kept running while gx was closed: reconnect, drawer open or not.
-            self.reopen_terminals(&tools.terminal_ids, tools.terminal_front, &tools.terminal_layouts);
-            if tools.terminal_open {
-                self.make_room(crate::docks::Tool::Terminal);
+        if !view.chats.is_empty() {
+            let mut editor_id = None;
+            let mut ids = Vec::new();
+            for saved in &view.chats {
+                let editor = saved.pane_kind.as_ref().is_some_and(|kind| kind.is_editor());
+                if editor && let Some(id) = editor_id {
+                    if let Some((_, pane)) = self.split_chats.iter().find(|(pane_id, _)| *pane_id == id) {
+                        pane.update(cx, |pane, cx| pane.merge_restored_editor(saved, cx));
+                    }
+                    ids.push(id);
+                } else {
+                    let id = self.add_chat(Some(saved.clone()), window, cx);
+                    if editor { editor_id = Some(id); }
+                    ids.push(id);
+                }
             }
-            self.term.open = tools.terminal_open;
-            self.term.focused = false;
-        } else if tools.terminal_open {
-            self.open_terminal();
-            for _ in 1..tools.terminal_tabs {
-                self.new_terminal_tab();
+            (self.chat_tree, self.chat_focus) = view.restore_chat_layout(&ids);
+            // Extensions once opened as a pane of its own; it's a dialog now.
+            let stale: Vec<u64> = self.split_chats.iter()
+                .filter(|(_, pane)| pane.read(cx).pane_kind == crate::chat::PaneKind::Extensions)
+                .map(|(id, _)| *id).collect();
+            for id in stale {
+                self.split_chats.retain(|(pane_id, _)| *pane_id != id);
+                self.chat_tree = self.chat_tree.clone().remove(id).unwrap_or(crate::shell::Node::Leaf(0));
+                if self.chat_focus == id { self.chat_focus = 0; }
             }
-            self.term.focused = false;
+            if let Some(saved) = view.chat_focus.checked_sub(1).and_then(|index| view.chats.get(index)) {
+                if saved.pane_kind.as_ref().is_some_and(|kind| kind.is_editor()) {
+                    if let Some((_, pane)) = self.split_chats.iter().find(|(id, _)| Some(*id) == editor_id) {
+                        pane.update(cx, |pane, cx| pane.merge_restored_editor(saved, cx));
+                    }
+                }
+            }
         }
+        // Older sessions stored tools on the workspace itself. Move those
+        // surfaces into peer panes, reconnecting any saved terminal sessions.
         if let Some(tab) = &tools.workbench {
-            let tab = if tab == "files" { crate::workbench::Tab::Files } else { crate::workbench::Tab::Changes };
-            self.open_workbench(tab, cx);
+            let kind = if tab == "files" { crate::chat::PaneKind::Files } else { crate::chat::PaneKind::Changes };
+            self.open_workspace_pane(kind, window, cx);
+        }
+        for file in &tools.open_files {
+            if self.remote_host.is_some() || self.workspace.join(file).is_file() {
+                self.open_workspace_pane(crate::chat::PaneKind::File(file.clone()), window, cx);
+            }
         }
         if let Some(file) = &tools.file {
             if self.remote_host.is_some() || self.workspace.join(file).is_file() {
-                self.view_file(file, cx);
+                self.open_workspace_pane(crate::chat::PaneKind::File(file.clone()), window, cx);
             }
         }
-        if !view.chats.is_empty() {
-            let ids: Vec<u64> = view.chats.iter().map(|c| self.add_chat(Some(c.clone()), window, cx)).collect();
-            (self.chat_tree, self.chat_focus) = view.restore_chat_layout(&ids);
+        if !tools.terminal_ids.is_empty() {
+            for id in &tools.terminal_ids {
+                let mut saved = tools.clone();
+                saved.terminal_ids = vec![*id];
+                saved.terminal_front = 0;
+                saved.terminal_layouts.clear();
+                self.open_workspace_pane_saved(crate::chat::PaneKind::Terminal, Some(saved), window, cx);
+            }
+        } else if tools.terminal_open {
+            for _ in 0..tools.terminal_tabs.max(1) {
+                self.open_workspace_pane_saved(crate::chat::PaneKind::Terminal, None, window, cx);
+            }
+        }
+        if tools.browser_open {
+            self.open_workspace_pane_saved(crate::chat::PaneKind::Browser, Some(tools.clone()), window, cx);
         }
         cx.notify();
     }
@@ -322,6 +372,61 @@ impl crate::chat::Gx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_layout_does_not_reopen_closed_primary_agent() {
+        let view = SavedView { chat_layout: Some(SavedNode::Leaf(1)), chat_focus: 0, ..Default::default() };
+        let (tree, focus) = view.restore_chat_layout(&[37]);
+        assert_eq!(tree, Node::Leaf(37));
+        assert_eq!(focus, 37);
+    }
+
+    #[test]
+    fn utility_panes_round_trip_without_losing_terminal_ids() {
+        let saved = Saved { views: vec![SavedView {
+            chats: vec![
+                SavedChat { pane_kind: Some(crate::chat::PaneKind::File("src/main.rs".into())), ..Default::default() },
+                SavedChat { pane_kind: Some(crate::chat::PaneKind::Terminal),
+                    pane_tools: Some(SavedTools { terminal_ids: vec![42], ..Default::default() }), ..Default::default() },
+            ],
+            chat_layout: Some(SavedNode::Split { row: true, ratio: 0.5,
+                a: Box::new(SavedNode::Leaf(0)), b: Box::new(SavedNode::Split { row: false, ratio: 0.5,
+                    a: Box::new(SavedNode::Leaf(1)), b: Box::new(SavedNode::Leaf(2)) }) }),
+            ..Default::default()
+        }], ..Default::default() };
+        let restored: Saved = serde_json::from_str(&saved.to_json()).unwrap();
+        assert_eq!(restored, saved);
+        let (layout, _) = restored.views[0].restore_chat_layout(&[10, 11]);
+        assert!(layout.contains(0) && layout.contains(10) && layout.contains(11));
+    }
+
+    #[test]
+    fn legacy_editor_panes_can_share_one_restored_leaf() {
+        let view = SavedView { chat_layout: Some(SavedNode::Split {
+            row: true, ratio: 0.5,
+            a: Box::new(SavedNode::Leaf(0)),
+            b: Box::new(SavedNode::Split { row: false, ratio: 0.5,
+                a: Box::new(SavedNode::Leaf(1)), b: Box::new(SavedNode::Leaf(2)) }),
+        }), chat_focus: 2, ..Default::default() };
+        let (tree, focus) = view.restore_chat_layout(&[7, 7]);
+        let mut leaves = Vec::new();
+        tree.leaves(&mut leaves);
+        assert_eq!(leaves, [0, 7]);
+        assert_eq!(focus, 7);
+        let (fallback, _) = SavedView::default().restore_chat_layout(&[7, 7]);
+        let mut leaves = Vec::new();
+        fallback.leaves(&mut leaves);
+        assert_eq!(leaves, [0, 7]);
+    }
+
+    #[test]
+    fn editor_paths_round_trip_with_the_selected_file() {
+        let saved = SavedTools { file: Some("src/main.rs".into()),
+            open_files: vec!["src/main.rs".into(), "README.md".into()], ..Default::default() };
+        let json = serde_json::to_string(&saved).unwrap();
+        let restored: SavedTools = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, saved);
+    }
 
     #[test]
     fn restoring_chat_layout_keeps_closed_panes_hidden() {

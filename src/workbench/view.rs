@@ -38,7 +38,7 @@ impl Gx {
             .h(px(44.))
             .px_2()
             .flex_none()
-            .child(self.tool_grip(crate::docks::Tool::Workbench))
+            .when(!self.chat_only, |d| d.child(self.tool_grip(crate::docks::Tool::Workbench)))
             .child(tab_btn("bench-changes", "Changes", Some(b.change_count()), Tab::Changes))
             .child(tab_btn("bench-files", "Files", None, Tab::Files))
             .child(div().flex_1())
@@ -48,10 +48,10 @@ impl Gx {
                     cx.notify();
                 })),
             ))
-            .child(icon_button("bench-close", "✕").on_click(cx.listener(|this, _, _, cx| {
+            .when(!self.chat_only, |d| d.child(icon_button("bench-close", "✕").on_click(cx.listener(|this, _, _, cx| {
                 this.close_workbench();
                 cx.notify();
-            })));
+            }))));
 
         let body = match tab {
             Tab::Changes => self.render_changes(width, cx),

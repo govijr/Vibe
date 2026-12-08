@@ -26,11 +26,11 @@ impl Gx {
             .items_center()
             .gap_1()
             .child(segment("zoom-out".into(), "A−", false).on_click(cx.listener(|this, _, _, cx| {
-                this.set_zoom(theme::step_zoom(false), cx)
+                this.set_zoom(theme::step_zoom(this.zoom, false), cx)
             })))
             .child(div().w(px(52.)).text_center().text_color(rgb(BODY)).child(format!("{}%", (self.zoom * 100.).round())))
             .child(segment("zoom-in".into(), "A+", false).on_click(cx.listener(|this, _, _, cx| {
-                this.set_zoom(theme::step_zoom(true), cx)
+                this.set_zoom(theme::step_zoom(this.zoom, true), cx)
             })));
         let notify = div()
             .flex()
@@ -399,7 +399,7 @@ impl Gx {
                 segment(ElementId::NamedInteger("mcp-open".into(), i as u64), "Open", false)
                     .text_color(rgb(ACCENT))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_ext_from_card(&id);
+                        this.open_ext_from_card(&id, cx);
                         cx.notify();
                     }))
             });

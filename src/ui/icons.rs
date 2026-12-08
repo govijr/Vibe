@@ -9,6 +9,7 @@ pub(crate) const NEW_CHAT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg"
 pub(crate) const CLOCK_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>"#;
 
 pub(crate) const BRANCH_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2.2"/><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="7" r="2.2"/><path d="M6 7.2v9.6"/><path d="M18 9.2c0 4.3-6 3.6-11 7.6"/></svg>"#;
+pub(crate) const DISK_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="13" width="17" height="6.5" rx="2"/><path d="M5 13l2.2-6.6a2 2 0 0 1 1.9-1.4h5.8a2 2 0 0 1 1.9 1.4L19 13"/><path d="M16.5 16.25h.01"/></svg>"#;
 pub(crate) const FILES_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>"#;
 pub(crate) const CHAT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5.5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8l-4.5 3v-3H5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z"/></svg>"#;
 pub(crate) const SLASH_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="M14 8l-4 8"/></svg>"#;
@@ -61,6 +62,7 @@ impl AssetSource for Assets {
             "icons/new-chat.svg" => Some(Cow::Borrowed(NEW_CHAT_SVG.as_bytes())),
             "icons/branch.svg" => Some(Cow::Borrowed(BRANCH_SVG.as_bytes())),
             "icons/files.svg" => Some(Cow::Borrowed(FILES_SVG.as_bytes())),
+            "icons/disk.svg" => Some(Cow::Borrowed(DISK_SVG.as_bytes())),
             "icons/chat.svg" => Some(Cow::Borrowed(CHAT_SVG.as_bytes())),
             "icons/slash.svg" => Some(Cow::Borrowed(SLASH_SVG.as_bytes())),
             "icons/inbox.svg" => Some(Cow::Borrowed(INBOX_SVG.as_bytes())),

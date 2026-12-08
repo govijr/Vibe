@@ -15,6 +15,7 @@ pub(crate) struct LayoutMotion {
     from: Vec<(u64, Rect)>,
     from_dividers: Vec<Divider>,
     started: Option<Instant>,
+    rearranged: bool,
 }
 
 fn between(a: Rect, b: Rect, t: f32) -> Rect {
@@ -23,6 +24,8 @@ fn between(a: Rect, b: Rect, t: f32) -> Rect {
 }
 
 impl LayoutMotion {
+    pub(crate) fn animate_rearrangement(&mut self) { self.rearranged = true; }
+
     /// Returns true while another frame is needed. Divider drags and window
     /// resizes update immediately; only changes to pane membership animate.
     pub(crate) fn update(&mut self, area: Rect, panes: &mut Vec<(u64, Rect)>, dividers: &mut Vec<Divider>, immediate: bool, now: Instant) -> bool {
@@ -33,13 +36,14 @@ impl LayoutMotion {
         let shares_pane = ids.iter().any(|id| self.ids.binary_search(id).is_ok());
         if immediate || !same_area || (changed && !shares_pane) {
             self.started = None;
-        } else if changed {
+        } else if changed || self.rearranged {
             self.from = self.last.clone();
             self.from_dividers = self.last_dividers.clone();
             self.started = Some(now);
         }
         self.ids = ids;
         self.area = Some(area);
+        self.rearranged = false;
 
         let mut animating = false;
         if let Some(start) = self.started {
@@ -106,5 +110,19 @@ mod tests {
         assert!(!motion.update(area, &mut vec![(2, area)], &mut vec![], false, now));
         let larger = Rect { w: 900., ..area };
         assert!(!motion.update(larger, &mut vec![(2, larger), (3, larger)], &mut vec![], false, now));
+    }
+
+    #[test]
+    fn rearrangement_animates_even_when_pane_membership_is_unchanged() {
+        let now = Instant::now();
+        let area = Rect { x: 0., y: 0., w: 800., h: 600. };
+        let left = Rect { w: 400., ..area };
+        let right = Rect { x: 400., ..left };
+        let mut motion = LayoutMotion::default();
+        motion.update(area, &mut vec![(0, left), (1, right)], &mut vec![], false, now);
+        motion.animate_rearrangement();
+        let mut target = vec![(0, right), (1, left)];
+        assert!(motion.update(area, &mut target, &mut vec![], false, now));
+        assert_eq!(target[0].1, left);
     }
 }

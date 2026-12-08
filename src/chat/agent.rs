@@ -16,6 +16,9 @@ impl Gx {
     }
 
     pub(crate) fn connect(&mut self) {
+        // Utility panes have their own browser and terminal state, but do not
+        // own an agent session. Connecting one would reset its browser.
+        if self.pane_kind != PaneKind::Agent { return; }
         // Try again during a pending reconnect still reopens the conversation;
         // switching agents (which clears the session) doesn't.
         if let Some((_, id)) = self.reconnect.take() {
@@ -135,6 +138,22 @@ impl Gx {
     /// Open a conversation from history, switching to its agent first.
     pub(crate) fn open_chat(&mut self, agent: &str, id: String, cwd: String, title: Option<String>) {
         if agent == self.conv.agent.id() {
+            // An empty pane can still be starting its agent. Queue the history
+            // selection until initialization reports whether loading is supported.
+            if matches!(self.conv.status, Status::Starting) && !self.conv.can_load_sessions && !self.busy() {
+                let workspace_changed = !cwd.is_empty() && self.remote_host.is_none() && self.workspace != std::path::Path::new(&cwd);
+                if workspace_changed && !self.save_before_workspace_change() { return; }
+                if workspace_changed {
+                    self.workspace = PathBuf::from(&cwd);
+                    self.reset_workbench();
+                }
+                self.restore_session = Some(id);
+                self.conv.title = title;
+                self.opening_chat = true;
+                self.dismiss_sidebar();
+                if workspace_changed { self.connect(); }
+                return;
+            }
             self.load_session(id, cwd);
             return;
         }

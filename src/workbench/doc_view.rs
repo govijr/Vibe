@@ -37,8 +37,6 @@ impl Gx {
                     .child(div().min_w_0().text_ellipsis().text_size(px(11.5)).text_color(rgb(FAINT)).child(path.clone()))
                     .child(div().flex_none().text_size(px(11.)).text_color(rgb(MUTED)).child(if staged { "Staged" } else { "Working tree" })),
             );
-        } else {
-            header = header.h(px(36.)).pr_2();
         }
         let body = match b.doc.as_ref()? {
             Doc::Diff { change, lines } => {
@@ -85,12 +83,17 @@ impl Gx {
         if staged_note.is_some() {
             header = header.child(close);
         }
-        let mut col = div().id("editor-drop-target").size_full().flex().flex_col().pt(px(38.)).bg(rgb(0xffffff))
+        let top = if self.pane_kind == crate::chat::PaneKind::Editor {
+            crate::chat::editor_header_top(self.under_bar)
+        } else if self.chat_only && self.under_bar { 76. } else { 38. };
+        let mut col = div().id("editor-drop-target").size_full().flex().flex_col().pt(px(top)).bg(rgb(0xffffff))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.import_dropped_paths(paths.paths(), String::new(), cx);
                 cx.stop_propagation();
             }))
-            .when(staged_note.is_some(), |d| d.child(header)).child(body);
+            .child(self.render_editor_tab_bar(cx))
+            .when(staged_note.is_some(), |d| d.child(header))
+            .child(body);
         if let Some((n, _)) = &b.notice {
             col = col.child(
                 div()
@@ -260,7 +263,7 @@ impl Gx {
                 let Some(path) = file.path() else { continue };
                 let id = file.id;
                 let name = file_name(path);
-                let active = id == self.bench.file.id;
+                let active = id == self.bench.file.id && matches!(self.bench.doc, Some(Doc::File));
                 strip = strip.child(div().id(ElementId::NamedInteger("editor-file-tab".into(), id))
                     .flex().flex_none().items_center().gap_1p5().max_w(px(230.)).h(px(27.))
                     .pl_2().pr_1().rounded_md().cursor_pointer()
@@ -289,8 +292,16 @@ impl Gx {
             }
         }
         div().flex().flex_shrink().min_w_0().h_full().items_center()
-            .child(self.render_view_switcher(cx)).child(strip)
+            .child(strip)
             .child(crate::swipe::keep_for(self.bench.file_tab_scroll.clone())).into_any_element()
+    }
+
+    pub(crate) fn render_editor_tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        div().flex().flex_none().items_center().h(px(44.)).pl_2().pr(px(88.))
+            .border_b_1().border_color(rgba(0x0000000d))
+            .child(div().flex_1().min_w_0().h_full().child(self.render_file_tabs(true, cx)))
+            .when(matches!(self.bench.doc, Some(Doc::File)), |d| d.child(self.render_editor_actions(cx)))
+            .into_any_element()
     }
 
     pub(super) fn render_diff_view(&self, lines: &[DiffLine], lang: &str, width: f32, revert: Option<(usize, String, String)>, cx: &mut Context<Self>) -> AnyElement {

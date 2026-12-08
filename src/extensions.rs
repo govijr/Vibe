@@ -409,14 +409,10 @@ impl Gx {
     }
 
     /// Open an extension's panel from the Extensions card.
-    pub fn open_ext_from_card(&mut self, id: &str) {
-        match self.open_ext_panel(id) {
-            Ok(()) => {
-                self.settings = false;
-                self.exts.open = false;
-            }
-            Err(e) => self.exts.message = Some((e, true)),
-        }
+    pub fn open_ext_from_card(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.settings = false;
+        self.exts.open = false;
+        cx.emit(crate::shell::ShellEvent::OpenPane(crate::chat::PaneKind::Extension(id.to_string())));
     }
 
     fn build_with_agent(&mut self) {
@@ -589,7 +585,7 @@ impl Gx {
                 pill(ElementId::NamedInteger("ext-open".into(), i as u64), "Open", false)
                     .text_color(rgb(ACCENT))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_ext_from_card(&id);
+                        this.open_ext_from_card(&id, cx);
                         cx.notify();
                     }))
                     .into_any_element()

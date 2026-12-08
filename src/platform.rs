@@ -335,10 +335,11 @@ impl ProcessTree {
     pub fn terminate(&self, child: &mut Child) {
         #[cfg(unix)]
         {
-            let _ = background_command("/bin/kill")
-                .args(["-TERM", &format!("-{}", child.id())])
-                .stderr(std::process::Stdio::null())
-                .status();
+            // Do not spawn /bin/kill: cleanup must still work when the host
+            // has run out of descriptors needed to start another process.
+            if let Ok(pid) = i32::try_from(child.id()) {
+                unsafe { libc::kill(-pid, libc::SIGTERM); }
+            }
         }
         #[cfg(windows)]
         {

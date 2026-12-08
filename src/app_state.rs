@@ -24,7 +24,18 @@ pub(crate) fn publish_theme_change() {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default().as_nanos();
-    save_state("theme_remote_revision", &format!("{}-{time}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let revision = format!("{}-{time}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    save_state("theme_remote_revision", &revision);
+    *OWN_THEME_REVISION.lock().unwrap_or_else(|e| e.into_inner()) = Some(revision);
+}
+
+/// The last theme revision this process wrote. Views in this process already
+/// share theme changes directly, so they mustn't reload it from disk: a
+/// reload can land between a drag's moves and put an older colour back.
+static OWN_THEME_REVISION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub(crate) fn is_own_theme_revision(revision: Option<&str>) -> bool {
+    revision.is_some() && OWN_THEME_REVISION.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == revision
 }
 
 pub(crate) fn load_state(name: &str) -> Option<String> {

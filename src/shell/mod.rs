@@ -80,6 +80,10 @@ pub enum ShellEvent {
     CloseInbox,
     /// A workspace's focused conversation changed; pinned history follows it.
     ChatFocusChanged,
+    OpenPane(crate::chat::PaneKind),
+    /// A toolbar button or its shortcut: show the pane, or put it away.
+    TogglePane(crate::chat::PaneKind),
+    OpenSearchHit(crate::code_search::Hit),
     OpenHistoryChat { agent: String, session: String, cwd: String, split: Option<u64> },
     /// ⌃Tab / ⌃⇧Tab: step through the open workspaces.
     CycleWorkspace { back: bool },
@@ -104,6 +108,10 @@ pub enum ShellEvent {
     PinsChanged,
     /// The top bar icon preference changed: every pane must redraw.
     TopbarIconsChanged,
+    TextSizeChanged(f32),
+    /// The look or the custom colours changed, maybe mid-drag in the colour
+    /// picker: every pane takes it at once.
+    ThemeChanged(crate::theme::Appearance, crate::theme::Palette),
     /// The storage manager: worktrees, build output and caches.
     OpenStorage,
 }
@@ -356,7 +364,7 @@ const GAP: f32 = 1.;
 /// Drawing order for window-wide overlays (the switcher, the workspace
 /// cards). Deferred draws paint after the normal tree, so the overlays are
 /// deferred too; above the sidebars and drag handles, so they cover them.
-const OVERLAY_PRIORITY: usize = 5;
+const OVERLAY_PRIORITY: usize = 8;
 
 pub struct Shell {
     navigation: navigation::History,

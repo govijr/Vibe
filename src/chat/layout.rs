@@ -29,6 +29,17 @@ pub(crate) fn controls_top(under_bar: bool) -> f32 {
     if under_bar { 44. } else { 8. }
 }
 
+/// A terminal pane's controls share its one header line, which sits close
+/// under the window bar, as in a terminal app.
+pub(crate) fn terminal_controls_top(under_bar: bool) -> f32 {
+    if under_bar { 44. } else { 8. }
+}
+
+/// The editor header sits just beneath the window bar when it reaches it.
+pub(crate) fn editor_header_top(under_bar: bool) -> f32 {
+    if under_bar { 38. } else { 2. }
+}
+
 /// Content column plus a margin column, so notes sit beside their paragraph.
 /// Only the content column takes layout width; the notes hang off its right
 /// edge, so the reading column stays centred in the window.

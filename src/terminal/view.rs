@@ -118,6 +118,9 @@ impl Gx {
             elements.push(div().id(ElementId::NamedInteger("floating-terminal".into(), id))
                 .absolute().left(gpui::px(r.x)).top(gpui::px(r.y)).w(gpui::px(r.w)).h(gpui::px(r.h))
                 .rounded_lg().overflow_hidden().bg(rgb(0xfcfcfd)).border_1().border_color(rgba(0x00000038)).shadow(crate::ui::floating_shadow())
+                .occlude()
+                .on_mouse_move(cx.listener(Self::on_mouse_move))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                 .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
                     this.term.focus_session(id);
@@ -143,7 +146,8 @@ impl Gx {
         let window_h = self.pane_rect(window).3;
         let height = fill_h.unwrap_or_else(|| self.term.height.unwrap_or(260.).clamp(MIN_H, (window_h / zoom - 140.).max(MIN_H)));
         let in_toolbar = self.active_tool_tab() == Some(crate::docks::Tool::Terminal);
-        let grid_h = height * zoom - if in_toolbar { 0. } else { HEADER_H * zoom } - 8. * zoom;
+        let pane_tabs = self.pane_kind == crate::chat::PaneKind::Terminal;
+        let grid_h = height * zoom - if in_toolbar && !pane_tabs { 0. } else { HEADER_H * zoom } - 8. * zoom;
         let grid_w = main_w - 2. * PAD_X * zoom;
         self.term.avail_w = grid_w;
         let scale = window.scale_factor();
@@ -176,7 +180,10 @@ impl Gx {
         // Keep the grid dimensions in sync with the inset and the pane header.
         // Mouse coordinates are captured by the grid itself, below the header.
         let inset = 4. * zoom;
-        let header_h = 28. * zoom;
+        // A pane opened on its own already names its shell in the header
+        // line; only split panes need a title each to tell them apart.
+        let card_titles = !pane_tabs || leaves.len() > 1;
+        let header_h = if card_titles { 28. } else { 2. } * zoom;
         let padding = 8. * zoom;
         let mut cards = Vec::new();
         for (id, r) in &mut leaves {
@@ -197,7 +204,7 @@ impl Gx {
             }
         }
 
-        let header = (!in_toolbar).then(|| self.render_terminal_header(cx));
+        let header = (!in_toolbar || pane_tabs).then(|| self.render_terminal_header(cx));
         let active = self.term.active_id();
         let mut panes: Vec<gpui::AnyElement> = Vec::new();
         for (id, r) in cards {
@@ -208,17 +215,17 @@ impl Gx {
                     .w(gpui::px(r.w)).h(gpui::px(r.h))
                     .bg(rgb(0xfcfcfd))
                     .overflow_hidden()
-                    .child(div().h(px(28.)).px(px(9.)).flex().items_center().gap(px(6.))
+                    .when(card_titles, |d| d.child(div().h(px(28.)).px(px(9.)).flex().items_center().gap(px(6.))
                         .text_size(px(11.)).text_color(rgb(MUTED))
                         .child(crate::ui::line_icon(icon, MUTED))
                         .child(div().flex_shrink().min_w_0().max_w(px(220.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(INK)).child(name))
                         .children(dir.map(|d| div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(FAINT)).child(d)))
                         .child(div().flex_1())
-                        .child(self.topbar_icon("term-detach", "icons/float-pane.svg", false, false)
+                        .when(self.pane_kind != crate::chat::PaneKind::Terminal, |d| d.child(self.topbar_icon("term-detach", "icons/float-pane.svg", false, false)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.float_terminal(id, window, cx);
                                 cx.stop_propagation();
-                            }))))
+                            }))))))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         this.term.focus_session(id);
                         this.term.focused = true;
@@ -260,6 +267,11 @@ impl Gx {
                     .flex()
                     .justify_center()
                     .items_center()
+                    // A hairline between panes, as in a terminal app.
+                    .child(match axis {
+                        crate::shell::Axis::Row => div().w(px(1.)).h_full(),
+                        crate::shell::Axis::Column => div().h(px(1.)).w_full(),
+                    }.bg(rgba(0x00000014)))
                     .cursor(match axis {
                         crate::shell::Axis::Row => gpui::CursorStyle::ResizeLeftRight,
                         crate::shell::Axis::Column => gpui::CursorStyle::ResizeUpDown,
@@ -427,9 +439,10 @@ impl Gx {
             .children(pill)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             this.term.focused = true;
                             this.term.focus_session(id);
+                            window.focus(&this.focus);
                             if this.report_mouse(id, ev.position, Some(MouseButton::Left), true, ev.modifiers, cell_w, line_h) {
                                 cx.notify();
                                 return;
@@ -452,18 +465,20 @@ impl Gx {
                     )
                     .on_mouse_down(
                         MouseButton::Middle,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             this.term.focused = true;
                             this.term.focus_session(id);
+                            window.focus(&this.focus);
                             this.report_mouse(id, ev.position, Some(MouseButton::Middle), true, ev.modifiers, cell_w, line_h);
                             cx.notify();
                         }),
                     )
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             this.term.focused = true;
                             this.term.focus_session(id);
+                            window.focus(&this.focus);
                             this.report_mouse(id, ev.position, Some(MouseButton::Right), true, ev.modifiers, cell_w, line_h);
                             cx.notify();
                         }),
@@ -629,6 +644,9 @@ impl Gx {
     }
 
     pub(crate) fn render_terminal_header(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.pane_kind == crate::chat::PaneKind::Terminal {
+            return self.render_terminal_pane_header(cx);
+        }
         let mut tabs = div().id("terminal-session-tabs").flex().items_center().gap_0p5().min_w_0().overflow_x_scroll();
         let front = self.term.front_group_index();
         for (gi, g) in self.term.groups.iter().enumerate() {
@@ -671,9 +689,11 @@ impl Gx {
                         div().text_size(px(10.)).text_color(rgb(FAINT)).child("Closed"),
                     ))
                     .child(div().max_w(px(160.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(identity(s).name))
+                    .children(identity(s).dir.map(|dir| div().max_w(px(180.)).overflow_hidden().whitespace_nowrap()
+                        .text_ellipsis().text_color(rgb(FAINT)).child(dir)))
                     // How many panes the tab is split into.
                     .when(panes > 1, |d| d.child(div().text_size(px(10.)).text_color(rgb(FAINT)).child(format!("{panes}"))))
-                    .child(
+                    .when(self.term.groups.len() > 1, |d| d.child(
                         div()
                             .id(ElementId::NamedInteger("term-tab-close".into(), gid))
                             .size(px(14.))
@@ -697,7 +717,7 @@ impl Gx {
                                 cx.stop_propagation();
                                 cx.notify();
                             })),
-                    )
+                    ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.term.focus_session(focus);
                         this.term.focused = true;
@@ -777,6 +797,136 @@ impl Gx {
             })))
             .into_any_element()
     }
+
+    /// The one header line of a terminal opened as a workspace pane, on the
+    /// same row as the pane's own controls (which float at its right end).
+    /// One shell: its icon, name and folder, quietly. Several tabs: pills in
+    /// a soft track. A tab split into panes leaves the names to the panes.
+    fn render_terminal_pane_header(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let front = self.term.front_group_index();
+        let mut tabs: Vec<(usize, u64, Vec<u64>)> = Vec::new();
+        for (gi, g) in self.term.groups.iter().enumerate() {
+            let mut leaves = Vec::new();
+            g.tree.leaves(&mut leaves);
+            leaves.retain(|id| !self.term.floating.iter().any(|pane| pane.id == *id));
+            if leaves.is_empty() { continue; }
+            let focus = if leaves.contains(&g.focus) { g.focus } else { leaves[0] };
+            tabs.push((gi, focus, leaves));
+        }
+        let split = tabs.iter().find(|(gi, _, _)| Some(*gi) == front).is_some_and(|(_, _, leaves)| leaves.len() > 1);
+        let status = |s: &Session| s.command.as_ref().map(|_| {
+            let color = match (s.exited, s.exit_code) {
+                (false, _) => ACCENT,
+                (true, Some(0)) => 0x2f7d32,
+                _ => 0xc0392b,
+            };
+            div().size(px(6.)).flex_none().rounded_full().bg(rgb(color))
+        });
+        let new_tab = div().id("terminal-new-tab").size(px(24.)).flex_none().flex().items_center().justify_center()
+            .rounded_md().cursor_pointer().hover(|d| d.bg(rgb(HOVER_BG)))
+            .child(gpui::svg().path("icons/new-chat.svg").size(px(13.)).text_color(rgb(MUTED)))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.new_terminal_tab();
+                this.term.focused = true;
+                window.focus(&this.focus);
+                cx.notify();
+            }));
+        // Room on the right for the pane's grip, float, expand, split and close.
+        let row = div().id("terminal-pane-header").flex().flex_none().items_center().gap(px(6.))
+            .h(px(HEADER_H)).pr(px(176.)).min_w_0().text_size(px(12.))
+            .border_b_1().border_color(rgba(0x0000000f));
+
+        if tabs.len() <= 1 {
+            let lone = tabs.first().filter(|_| !split).and_then(|(_, focus, _)| self.term.by_id(*focus));
+            return row.pl(px(PAD_X + 12.))
+                .children(lone.map(|s| {
+                    let Identity { icon, name, dir } = identity(s);
+                    div().flex().items_center().gap(px(6.)).min_w_0()
+                        .child(crate::ui::line_icon(icon, MUTED))
+                        .children(status(s))
+                        .child(div().flex_shrink().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(INK)).child(name))
+                        .children(dir.map(|d| div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(FAINT)).child(d)))
+                        .when(s.remote.is_some() && s.exited, |d| d.child(div().text_size(px(10.5)).text_color(rgb(FAINT)).child("Closed")))
+                }))
+                .child(new_tab)
+                .into_any_element();
+        }
+
+        let mut track = div().id("terminal-session-tabs").flex().items_center().gap(px(2.)).p(px(2.))
+            .min_w_0().overflow_x_scroll().rounded_lg().bg(rgba(0x00000008))
+            .border_1().border_color(rgba(0x0000000d));
+        for (gi, focus, leaves) in tabs {
+            let Some(s) = self.term.by_id(focus) else { continue };
+            let on = front == Some(gi);
+            let Identity { icon, name, dir } = identity(s);
+            let group: SharedString = format!("term-pill-{focus}").into();
+            let panes = leaves.len();
+            track = track.child(
+                div()
+                    .id(ElementId::NamedInteger("term-pill".into(), focus))
+                    .group(group.clone())
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(24.))
+                    .pl(px(9.))
+                    .pr(px(22.))
+                    .min_w(px(96.))
+                    .max_w(px(260.))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_color(rgb(if on { INK } else { MUTED }))
+                    .border_1()
+                    .border_color(if on { rgba(0x00000014) } else { rgba(0x00000000) })
+                    .when(on, |d| d.bg(rgb(0xffffff)).shadow(vec![gpui::BoxShadow {
+                        color: gpui::hsla(0., 0., 0., 0.08),
+                        offset: gpui::point(px(0.), px(1.)),
+                        blur_radius: px(2.),
+                        spread_radius: px(0.),
+                    }]))
+                    .when(!on, |d| d.hover(|d| d.bg(rgba(0x0000000a)).text_color(rgb(INK))))
+                    .child(crate::ui::line_icon(icon, if on { INK } else { MUTED }))
+                    .children(status(s))
+                    .child(div().flex_shrink().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
+                    .children(dir.map(|d| div().flex_shrink().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(rgb(FAINT)).child(d)))
+                    .when(panes > 1, |d| d.child(div().flex_none().text_size(px(10.5)).text_color(rgb(FAINT)).child(format!("{panes}"))))
+                    .child(
+                        div()
+                            .id(ElementId::NamedInteger("term-pill-close".into(), focus))
+                            .absolute()
+                            .right(px(4.))
+                            .size(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .opacity(0.)
+                            .group_hover(group, |d| d.opacity(1.))
+                            .hover(|d| d.bg(rgba(0x0000000f)))
+                            .child(gpui::svg().path("icons/close.svg").size(px(10.)).text_color(rgb(MUTED)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                // The whole tab: every pane in it.
+                                for id in &leaves {
+                                    if let Some(i) = this.term.index_of(*id) {
+                                        this.close_terminal_tab(i);
+                                    }
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.term.focus_session(focus);
+                        this.term.focused = true;
+                        window.focus(&this.focus);
+                        cx.notify();
+                    })),
+            );
+        }
+        row.pl(px(PAD_X + 2.)).child(track).child(new_tab).into_any_element()
+    }
 }
 
 /// What a pane shows it's running: an icon, a name, and the folder it's in.
@@ -802,6 +952,18 @@ fn identity(s: &Session) -> Identity {
     let Some(f) = s.front().filter(|f| !CARRIERS.contains(&f.name.as_str())) else { return titled() };
     let (icon, label) = program_identity(&f.name);
     let dir = f.cwd.as_deref().map(tilde);
+    // A program the system can't name well (Claude Code's process is called
+    // by its version, "2.1.339") still names itself in the title it sets.
+    if s.command.is_none() && icon == GENERIC_ICON {
+        let (title_icon, title_label) = terminal_identity(&s.title);
+        if title_icon != GENERIC_ICON {
+            let name = if title_label.is_empty() { f.name.clone() } else { title_label.to_string() };
+            return Identity { icon: title_icon, name, dir };
+        }
+        if f.name.starts_with(|c: char| c.is_ascii_digit()) && !s.title.trim().is_empty() {
+            return Identity { icon, name: s.title.trim().to_string(), dir };
+        }
+    }
     // An agent's command tab keeps the command as its name.
     let name = match (&s.command, label) {
         (Some(_), _) => s.title.clone(),

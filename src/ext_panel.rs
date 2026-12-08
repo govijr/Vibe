@@ -694,7 +694,7 @@ impl Gx {
             .into_iter()
             .filter_map(|id| {
                 let icon = self.ext_panels.installed.get(&id)?.icon.clone()?;
-                let on = self.ext_panels.showing() && self.ext_panels.current().is_some_and(|r| r.id == id);
+                let on = self.workspace_pane_shown(&crate::chat::PaneKind::Extension(id.clone()), cx);
                 let color = rgb(if on { INK } else { MUTED });
                 let glyph = if icon.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
                     // Drawn in the top bar's colour, like gx's own icons.
@@ -715,17 +715,8 @@ impl Gx {
                         .hover(|s| s.bg(rgb(HOVER_BG)))
                         .cursor_pointer()
                         .child(glyph)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let showing = this.ext_panels.showing() && this.ext_panels.current().is_some_and(|r| r.id == id);
-                            if showing {
-                                this.close_ext_panels();
-                            } else {
-                                this.settings = false;
-                                this.exts.open = false;
-                                if let Err(e) = this.open_ext_panel(&id) {
-                                    this.show_flash(e);
-                                }
-                            }
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(crate::shell::ShellEvent::TogglePane(crate::chat::PaneKind::Extension(id.clone())));
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -811,7 +802,8 @@ impl Gx {
 
     pub(crate) fn render_ext_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.ext_panels;
-        let in_toolbar = self.active_tool_tab() == Some(Tool::Extension);
+        let in_toolbar = self.active_tool_tab() == Some(Tool::Extension)
+            && !matches!(self.pane_kind, crate::chat::PaneKind::Extension(_) | crate::chat::PaneKind::Extensions);
         let selector = in_toolbar.then(|| self.render_view_switcher(cx));
         let icon = |id: &'static str, path: &'static str| {
             div()
@@ -911,9 +903,16 @@ impl Gx {
         let css = theme_css();
         if let Some(r) = self.ext_panels.current_mut() {
             r.ensure(window, &css, cx);
-            r.apply_theme(&css);
+            // The native webview is covered by Settings while the picker is
+            // dragged. Update it once the drag ends instead of injecting CSS
+            // for every mouse movement.
+            if self.picker.drag.is_none() {
+                r.apply_theme(&css);
+            }
         }
-        let toolbar = (self.active_tool_tab() != Some(Tool::Extension)).then(|| self.render_ext_toolbar(cx));
+        // An extension pane has no top bar to carry the toolbar, so it shows it itself.
+        let own_pane = matches!(self.pane_kind, crate::chat::PaneKind::Extension(_) | crate::chat::PaneKind::Extensions);
+        let toolbar = (self.active_tool_tab() != Some(Tool::Extension) || own_pane).then(|| self.render_ext_toolbar(cx));
         let p = &self.ext_panels;
         let Some(r) = p.current() else {
             return div().into_any_element();

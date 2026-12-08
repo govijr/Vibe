@@ -2,6 +2,34 @@
 
 use super::*;
 
+/// History only ever lands in an agent pane nobody has started a chat in:
+/// no turns, nothing loading or queued, and no draft typed into it.
+fn history_reuses_pane(kind: &crate::chat::PaneKind, busy: bool, started: bool, draft: bool) -> bool {
+    *kind == crate::chat::PaneKind::Agent && !busy && !started && !draft
+}
+
+fn blank_agent_pane(chat: &crate::chat::Gx) -> bool {
+    let started = !chat.conv.turns.is_empty() || chat.restore_session.is_some() || chat.opening_chat;
+    history_reuses_pane(&chat.pane_kind, chat.busy(), started, !chat.editor.text.trim().is_empty())
+}
+
+#[cfg(test)]
+mod history_pane_tests {
+    use super::*;
+
+    #[test]
+    fn history_only_reuses_an_empty_agent_pane() {
+        use crate::chat::PaneKind;
+        assert!(history_reuses_pane(&PaneKind::Agent, false, false, false));
+        assert!(!history_reuses_pane(&PaneKind::Agent, true, false, false));
+        assert!(!history_reuses_pane(&PaneKind::Agent, false, true, false));
+        assert!(!history_reuses_pane(&PaneKind::Agent, false, false, true));
+        assert!(!history_reuses_pane(&PaneKind::Terminal, false, false, false));
+        assert!(!history_reuses_pane(&PaneKind::Browser, false, false, false));
+        assert!(!history_reuses_pane(&PaneKind::File("src/main.rs".into()), false, false, false));
+    }
+}
+
 impl Shell {
     /// Announce state changes once, never replaying restored inbox entries.
     pub(super) fn check_agent_alerts(&mut self, cx: &mut Context<Self>) {
@@ -80,7 +108,7 @@ impl Shell {
             .iter()
             .map(|v| {
                 let g = v.gx.read(cx);
-                one(g) + g.split_chats.iter().map(|(_, c)| one(c.read(cx))).sum::<usize>()
+                one(g) + g.split_chats.iter().filter(|(_, c)| c.read(cx).pane_kind == crate::chat::PaneKind::Agent).map(|(_, c)| one(c.read(cx))).sum::<usize>()
             })
             .sum()
     }
@@ -160,15 +188,15 @@ impl Shell {
         cx.notify();
     }
 
-    /// Focus a conversation already in this window, including a hidden pane.
-    /// Older conversations still load into the pane that opened history.
+    /// Focus an open conversation, or load history in the focused agent pane.
     pub(super) fn open_history_chat(&mut self, view: u64, split: Option<u64>, (agent, session, cwd): (&str, &str, &str), window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.view(view) else { return };
         let source = split.and_then(|id| view.gx.read(cx).split_chats.iter().find(|(c, _)| *c == id))
             .map_or_else(|| view.gx.clone(), |(_, chat)| chat.clone());
         let origin = source.read(cx);
         let matches = |chat: &Gx| {
-            chat.conv.session_id.as_deref() == Some(session)
+            chat.pane_kind == crate::chat::PaneKind::Agent
+                && (chat.conv.session_id.as_deref() == Some(session) || chat.restore_session.as_deref() == Some(session))
                 && chat.conv.agent.id() == agent
                 && same_machine(chat.remote_host.as_ref(), origin.remote_host.as_ref())
         };
@@ -182,12 +210,32 @@ impl Shell {
         if let Some(target) = live {
             self.inbox_open(target, window, cx);
         } else {
-            source.update(cx, |chat, cx| {
-                let title = chat.titles.get(session).cloned()
-                    .or_else(|| chat.history_rows(cx).into_iter().find(|row| row.id == session).map(|row| row.title));
-                chat.open_chat(agent, session.into(), cwd.into(), title);
-                cx.notify();
-            });
+            let title = origin.titles.get(session).cloned()
+                .or_else(|| origin.history_rows(cx).into_iter().find(|row| row.id == session).map(|row| row.title));
+            // An empty agent pane on screen takes it, the one picked from first;
+            // a pane with a chat in it is never touched.
+            let host = view.gx.read(cx);
+            let mut leaves = Vec::new();
+            host.chat_tree.leaves(&mut leaves);
+            let pane = |id: u64| if id == 0 { Some(view.gx.clone()) } else { host.split_chats.iter().find(|(c, _)| *c == id).map(|(_, chat)| chat.clone()) };
+            let from = split.unwrap_or(0);
+            let empty = leaves.iter().copied()
+                .filter(|id| *id != crate::chat::EMPTY_CHAT)
+                .filter_map(|id| pane(id).map(|chat| (id, chat)))
+                .filter(|(_, chat)| blank_agent_pane(chat.read(cx)) && same_machine(chat.read(cx).remote_host.as_ref(), origin.remote_host.as_ref()))
+                .min_by_key(|(id, _)| *id != from);
+            if let Some((id, target)) = empty {
+                view.gx.update(cx, |host, cx| host.show_chat(id, window, cx));
+                target.update(cx, |chat, cx| {
+                    chat.open_chat(agent, session.into(), cwd.into(), title);
+                    cx.notify();
+                });
+            } else {
+                view.gx.update(cx, |host, cx| {
+                    if let Some(id) = split { host.chat_focus = id; }
+                    host.open_history_in_new_pane(agent, session, cwd, title, window, cx);
+                });
+            }
         }
     }
 

@@ -450,6 +450,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terminal_inside_workspace_does_not_inherit_agent_editing_keys() {
+        for macos in [true, false] {
+            let map = gpui::Keymap::new(bindings_for(&Overrides::default(), macos));
+            let contexts = [gpui::KeyContext::parse("GxHost").unwrap(), gpui::KeyContext::parse("GxTerm").unwrap()];
+            for key in ["enter", "backspace", "up", "tab", "ctrl-c"] {
+                let keys = [Keystroke::parse(key).unwrap()];
+                assert!(map.bindings_for_input(&keys, &contexts).0.is_empty(), "{key} must reach the terminal");
+            }
+            let contexts = [gpui::KeyContext::parse("GxHost").unwrap(), gpui::KeyContext::parse("Gx").unwrap()];
+            let keys = [Keystroke::parse("enter").unwrap()];
+            assert_eq!(map.bindings_for_input(&keys, &contexts).0.first().unwrap().action().name(), "gx::Submit");
+        }
+    }
+
+    #[test]
     fn pc_shortcuts_preserve_terminal_control_keys() {
         let map = gpui::Keymap::new(bindings_for(&Overrides::default(), false));
         let action = |keys: &str, context: &str| {

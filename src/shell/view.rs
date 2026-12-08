@@ -5,7 +5,7 @@ use super::*;
 impl Shell {
     /// Every conversation in the window: each workspace's own and the ones
     /// split off beside it.
-    fn chats(&self, cx: &gpui::App) -> Vec<Entity<Gx>> {
+    pub(super) fn chats(&self, cx: &gpui::App) -> Vec<Entity<Gx>> {
         let mut out = Vec::new();
         for v in &self.views {
             out.push(v.gx.clone());
@@ -97,13 +97,21 @@ impl Render for Shell {
         let navigation_back = !self.navigation.entries.is_empty() && self.navigation.current > 0;
         let navigation_forward = self.navigation.current + 1 < self.navigation.entries.len();
         // Native web views would show through these, so they step aside.
-        let covered = self.switcher || self.cycler.is_some() || self.storage.open;
+        let settings_open = panes.iter().filter_map(|(id, _)| self.view(*id)).any(|view| {
+            let gx = view.gx.read(cx);
+            gx.settings || gx.split_chats.iter().any(|(id, child)| {
+                let child = child.read(cx);
+                child.settings && (gx.chat_tree.contains(*id) || gx.floating_chats.iter().any(|f| f.id == *id && !f.minimized))
+            })
+        });
+        let covered = self.switcher || self.cycler.is_some() || self.storage.open || settings_open;
         let mut root = div().size_full().relative().bg(rgba(0x00000012)).child(self.swipe_watcher(cx));
         for (id, r) in &panes {
             let Some(v) = self.view(*id) else { continue };
             let focused = *id == self.focused;
             let (zoomed, multi) = (self.zoomed, self.shown_ids().len() > 1);
-            v.gx.update(cx, |gx, _| {
+            v.gx.update(cx, |gx, child_cx| {
+                let coverage_changed = gx.covered != covered;
                 gx.shown = true;
                 crate::wake::poke();
                 gx.pane = gpui::Bounds::new(gpui::point(gpx(r.x), gpx(r.y)), gpui::size(gpx(r.w), gpx(r.h)));
@@ -117,6 +125,7 @@ impl Render for Shell {
                 gx.dock_left = inbox_dock;
                 gx.docked_w = left;
                 gx.covered = covered;
+                if coverage_changed { child_cx.notify(); }
             });
             let id = *id;
             root = root.child(
@@ -250,7 +259,7 @@ impl Render for Shell {
             root = root.child(gpui::deferred(self.render_storage(window, cx)).with_priority(OVERLAY_PRIORITY));
         }
         if let Some(alert) = self.render_agent_alert(cx) {
-            root = root.child(gpui::deferred(alert).with_priority(OVERLAY_PRIORITY + 1));
+            root = root.child(gpui::deferred(alert).with_priority(6));
         }
         // Each open sidebar's right edge widens or narrows it. The history's
         // starts past a pinned inbox, and hides under an inbox over it.

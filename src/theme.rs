@@ -5,13 +5,14 @@
 //! its dark counterpart and scale sizes by the zoom level, so every view
 //! follows the theme without carrying it around.
 
-use std::cell::Cell;
+use std::{cell::{Cell, RefCell}, collections::HashMap};
 
 use gpui::{Pixels, Rgba};
 
 thread_local! {
     static DARK: Cell<bool> = const { Cell::new(false) };
     static PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
+    static THEMED_COLORS: RefCell<HashMap<u32, u32>> = RefCell::new(HashMap::new());
     static ZOOM: Cell<f32> = const { Cell::new(1.0) };
     static COLUMNS: Cell<(f32, f32)> = const { Cell::new((580., 220.)) };
 }
@@ -158,7 +159,12 @@ pub fn is_dark() -> bool {
 
 /// Use a three-colour theme, or `None` for the built-in light and dark.
 pub fn set_palette(p: Option<Palette>) {
-    PALETTE.with(|c| c.set(p));
+    PALETTE.with(|c| {
+        if c.get() != p {
+            c.set(p);
+            THEMED_COLORS.with(|colors| colors.borrow_mut().clear());
+        }
+    });
     if let Some(p) = p {
         set_dark(p.is_dark());
     }
@@ -168,10 +174,14 @@ pub fn palette() -> Option<Palette> {
     PALETTE.with(Cell::get)
 }
 
-pub const ZOOM_STEPS: [f32; 7] = [0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5];
+pub const ZOOM_STEPS: [f32; 16] = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0];
+
+pub fn clamp_zoom(z: f32) -> f32 {
+    if z.is_finite() { z.clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]) } else { 1.0 }
+}
 
 pub fn set_zoom(z: f32) {
-    ZOOM.with(|c| c.set(z.clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1])));
+    ZOOM.with(|c| c.set(clamp_zoom(z)));
 }
 
 pub fn zoom() -> f32 {
@@ -179,8 +189,7 @@ pub fn zoom() -> f32 {
 }
 
 /// The next zoom step up or down from the current one.
-pub fn step_zoom(up: bool) -> f32 {
-    let z = zoom();
+pub fn step_zoom(z: f32, up: bool) -> f32 {
     if up {
         ZOOM_STEPS.iter().copied().find(|s| *s > z + 0.001).unwrap_or(z)
     } else {
@@ -195,7 +204,7 @@ pub fn px(v: f32) -> Pixels {
 
 pub fn rgb(c: u32) -> Rgba {
     if let Some(p) = palette() {
-        return gpui::rgb(themed(p, c));
+        return gpui::rgb(cached_themed(p, c));
     }
     gpui::rgb(if is_dark() { dark(c) } else { c })
 }
@@ -206,7 +215,7 @@ pub fn rgba(c: u32) -> Rgba {
         let mapped = match c >> 8 {
             0x000000 => p.fg,
             0xffffff => p.bg,
-            color => themed(p, color),
+            color => cached_themed(p, color),
         };
         return gpui::rgba(mapped << 8 | (c & 0xff));
     }
@@ -222,6 +231,13 @@ pub fn rgba(c: u32) -> Rgba {
         _ => dark(color),
     };
     gpui::rgba(mapped << 8 | alpha)
+}
+
+fn cached_themed(p: Palette, color: u32) -> u32 {
+    THEMED_COLORS.with(|colors| {
+        let mut colors = colors.borrow_mut();
+        *colors.entry(color).or_insert_with(|| themed(p, color))
+    })
 }
 
 /// The dark-mode colour for a light-mode one: hand-picked for the palette,
@@ -271,9 +287,9 @@ pub fn dark(c: u32) -> u32 {
 
 /// A light-mode colour in a three-colour theme.
 pub fn themed(p: Palette, c: u32) -> u32 {
-    if let Some(colors) = preset_syntax(p) {
-        let index = match c { 0x8e3ab8 => Some(0), 0x2f7d32 => Some(1), 0xb5541c => Some(2), 0x2b6cb0 => Some(3), _ => None };
-        if let Some(i) = index { return colors[i]; }
+    let index = match c { 0x8e3ab8 => Some(0), 0x2f7d32 => Some(1), 0xb5541c => Some(2), 0x2b6cb0 => Some(3), _ => None };
+    if let Some(i) = index {
+        if let Some(colors) = preset_syntax(p) { return colors[i]; }
     }
     if c == 0x4a6cf7 {
         return p.accent;
@@ -464,12 +480,26 @@ mod tests {
     }
 
     #[test]
+    fn color_cache_tracks_palette_changes() {
+        let first = DEFAULT_CUSTOM;
+        let second = Palette { bg: 0xffffff, ..first };
+        set_palette(Some(first));
+        assert_eq!(cached_themed(first, 0xffffff), first.bg);
+        set_palette(Some(second));
+        assert_eq!(cached_themed(second, 0xffffff), second.bg);
+        set_palette(None);
+    }
+
+    #[test]
     fn zoom_steps() {
         set_zoom(1.0);
-        assert_eq!(step_zoom(true), 1.1);
-        assert_eq!(step_zoom(false), 0.9);
-        set_zoom(1.5);
-        assert_eq!(step_zoom(true), 1.5);
+        assert_eq!(step_zoom(1.0, true), 1.1);
+        assert_eq!(step_zoom(1.0, false), 0.9);
+        assert_eq!(step_zoom(0.5, false), 0.5);
+        assert_eq!(step_zoom(2.0, true), 2.0);
+        assert_eq!(clamp_zoom(0.1), 0.5);
+        assert_eq!(clamp_zoom(3.0), 2.0);
+        assert_eq!(clamp_zoom(f32::NAN), 1.0);
         set_zoom(1.0);
     }
 }

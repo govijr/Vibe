@@ -10,6 +10,14 @@ pub(crate) enum NavigationTab {
 }
 
 impl Gx {
+    pub(crate) fn editor_open_files(&self) -> Vec<String> {
+        self.bench.files().filter_map(|file| file.path().map(str::to_string)).collect()
+    }
+
+    pub(crate) fn editor_current_diff(&self) -> Option<Change> {
+        match &self.bench.doc { Some(Doc::Diff { change, .. }) => Some(change.clone()), _ => None }
+    }
+
     pub(crate) fn navigation_tab(&self) -> Option<NavigationTab> {
         match &self.bench.doc {
             None => Some(NavigationTab::Agent),
@@ -272,10 +280,18 @@ impl Gx {
     }
 
     pub fn view_file(&mut self, rel: &str, cx: &mut Context<Self>) -> bool {
+        if !self.pane_kind.is_editor() {
+            cx.emit(crate::shell::ShellEvent::OpenPane(crate::chat::PaneKind::File(rel.to_string())));
+            return true;
+        }
         self.view_file_at(rel, None, cx)
     }
 
     pub fn view_search_hit(&mut self, hit: crate::code_search::Hit, cx: &mut Context<Self>) -> bool {
+        if !self.pane_kind.is_editor() {
+            cx.emit(crate::shell::ShellEvent::OpenSearchHit(hit));
+            return true;
+        }
         let path = hit.path.clone();
         self.view_file_at(&path, Some(hit), cx)
     }

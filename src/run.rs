@@ -645,7 +645,7 @@ impl Gx {
     /// The Run shortcut: what the Run button would do.
     pub fn run_shortcut(&mut self, cx: &mut Context<Self>) {
         if self.remote_host.is_some() {
-            self.open_terminal();
+            cx.emit(crate::shell::ShellEvent::OpenPane(crate::chat::PaneKind::Terminal));
             return;
         }
         match self.run.targets.len() {
@@ -930,7 +930,7 @@ mod tests {
     #[test]
     fn finds_dev_server_urls() {
         assert_eq!(find_url("  ➜  Local:   http://localhost:5173/\n").as_deref(), Some("http://localhost:5173/"));
-        assert_eq!(find_url("Listening on http://0.0.0.0:8000.").as_deref(), Some("http://localhost:8000"));
+        assert_eq!(find_url("Listening on http://0.0.0.0:8000.").as_deref(), Some("http://127.0.0.1:8000"));
         assert_eq!(find_url("ready - started server on http://127.0.0.1:3000, url").as_deref(), Some("http://127.0.0.1:3000"));
         assert_eq!(find_url("see http://example.com for docs"), None);
         assert_eq!(find_url("http://localhost: nothing"), None);

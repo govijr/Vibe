@@ -730,7 +730,11 @@ impl Gx {
     }
 
     /// Show a change's diff in the main pane.
-    pub(super) fn open_diff(&mut self, c: &Change, cx: &mut Context<Self>) {
+    pub(crate) fn open_diff(&mut self, c: &Change, cx: &mut Context<Self>) {
+        if !self.pane_kind.is_editor() {
+            cx.emit(crate::shell::ShellEvent::OpenPane(crate::chat::PaneKind::Diff(c.clone())));
+            return;
+        }
         if self.bench.file_busy {
             return;
         }

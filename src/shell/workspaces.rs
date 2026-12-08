@@ -145,6 +145,7 @@ impl Shell {
         if let Some(saved) = saved {
             gx.update(cx, |gx, cx| gx.restore_view(saved, window, cx));
         }
+        let mut last_dialog_open = false;
         let subs = vec![
             cx.subscribe_in(&gx, window, move |this, _, ev: &ShellEvent, window, cx| {
                 match ev {
@@ -163,6 +164,21 @@ impl Shell {
                     ShellEvent::CloseInbox if this.inbox.is_some() => this.close_inbox(window, cx),
                     ShellEvent::CloseInbox => {}
                     ShellEvent::ChatFocusChanged => {}
+                    ShellEvent::OpenPane(kind) => {
+                        if let Some(view) = this.view(id) {
+                            view.gx.update(cx, |gx, cx| gx.open_workspace_pane(kind.clone(), window, cx));
+                        }
+                    }
+                    ShellEvent::TogglePane(kind) => {
+                        if let Some(view) = this.view(id) {
+                            view.gx.update(cx, |gx, cx| gx.toggle_workspace_pane(kind.clone(), window, cx));
+                        }
+                    }
+                    ShellEvent::OpenSearchHit(hit) => {
+                        if let Some(view) = this.view(id) {
+                            view.gx.update(cx, |gx, cx| gx.open_search_hit_pane(hit.clone(), window, cx));
+                        }
+                    }
                     ShellEvent::OpenHistoryChat { agent, session, cwd, split } => {
                         this.open_history_chat(id, *split, (agent, session, cwd), window, cx);
                     }
@@ -200,6 +216,27 @@ impl Shell {
                     ShellEvent::LeftFolder => this.sweep_worktrees(cx),
                     ShellEvent::PinsChanged => {}
                     ShellEvent::TopbarIconsChanged => this.redraw_chats(cx),
+                    ShellEvent::TextSizeChanged(zoom) => {
+                        crate::theme::set_zoom(*zoom);
+                        for chat in this.chats(cx) {
+                            chat.update(cx, |chat, cx| {
+                                chat.zoom = *zoom;
+                                cx.notify();
+                            });
+                        }
+                    }
+                    ShellEvent::ThemeChanged(appearance, palette) => {
+                        for chat in this.chats(cx) {
+                            chat.update(cx, |chat, cx| {
+                                if chat.appearance != *appearance || chat.custom_theme != *palette {
+                                    chat.appearance = *appearance;
+                                    chat.custom_theme = *palette;
+                                    cx.notify();
+                                }
+                                chat.theme_sent = (*appearance, *palette);
+                            });
+                        }
+                    }
                     ShellEvent::OpenStorage => {
                         this.set_focus(id, window, cx);
                         this.open_storage(window, cx);
@@ -213,7 +250,15 @@ impl Shell {
                 if this.focused == id { this.record_navigation(cx); }
                 this.check_agent_alerts(cx);
                 let attention = this.attention_count(cx);
-                if this.switcher || this.inbox.is_some() || attention != this.attention {
+                let dialog_open = this.view(id).is_some_and(|view| {
+                    let gx = view.gx.read(cx);
+                    gx.settings || gx.split_chats.iter().any(|(id, pane)| pane.read(cx).settings
+                        && (gx.chat_tree.contains(*id) || gx.floating_chats.iter().any(|f| f.id == *id && !f.minimized)))
+                });
+                let dialog_changed = dialog_open != last_dialog_open;
+                last_dialog_open = dialog_open;
+                if this.switcher || this.inbox.is_some() || attention != this.attention
+                    || dialog_changed {
                     this.attention = attention;
                     cx.notify();
                 }
@@ -356,7 +401,8 @@ impl Shell {
         let (path, machine, busy) = match self.view(id) {
             Some(v) => {
                 let view = v.gx.read(cx);
-                (v.path.clone(), v.machine.clone(), view.has_busy_chat(cx) || view.has_unsettled_file_edits())
+                (v.path.clone(), v.machine.clone(), view.has_busy_chat(cx) || view.has_unsettled_file_edits()
+                    || view.split_chats.iter().any(|(_, pane)| pane.read(cx).has_unsettled_file_edits()))
             }
             None => return,
         };
@@ -384,7 +430,7 @@ impl Shell {
         }
         if let Some(view) = self.view(id).map(|view| view.gx.clone())
             && !view.update(cx, |view, cx| {
-                let ready = view.save_before_workspace_change();
+                let ready = view.save_workspace_panes(cx);
                 cx.notify();
                 ready
             })

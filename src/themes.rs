@@ -2,7 +2,7 @@
 //! Custom theme whose background, text and accent the user picks with a
 //! colour square, a hue strip or a hex code.
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
 
 use gpui::{
     canvas, div, linear_color_stop, linear_gradient, prelude::*, relative, AnyElement, Bounds, Context, ElementId,
@@ -32,6 +32,9 @@ pub struct Picker {
     pub editing_hex: bool,
     /// 0 while dragging in the square, 1 on the hue strip.
     pub drag: Option<usize>,
+    /// When a drag last wrote the colours to disk; the write is spaced out,
+    /// and the release writes the final one.
+    pub saved_at: Option<Instant>,
     bounds: Rc<Cell<[Bounds<Pixels>; 2]>>,
 }
 
@@ -51,6 +54,26 @@ impl Gx {
         save_state("theme_custom", &self.custom_theme.encode());
         save_state("theme", "custom");
         crate::app_state::publish_theme_change();
+    }
+
+    /// Hand the current look to every other pane in the window right away,
+    /// rather than leaving them to notice the saved file a second later.
+    pub fn broadcast_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme_sent = (self.appearance, self.custom_theme);
+        cx.emit(crate::shell::ShellEvent::ThemeChanged(self.appearance, self.custom_theme));
+    }
+
+    /// A complete hex code being typed counts at once, so closing Settings
+    /// without pressing Enter keeps it.
+    pub(crate) fn commit_typed_hex(&mut self) {
+        let Some(slot) = self.picker.slot else { return };
+        if let Some(c) = theme::parse_hex(&self.picker.hex.text) {
+            if c != self.custom_theme.get(slot) || self.appearance != Appearance::Custom {
+                self.set_custom(slot, c);
+                self.picker.hsv = to_hsv(c);
+                self.save_custom_theme();
+            }
+        }
     }
 
     fn set_custom(&mut self, slot: usize, c: u32) {
@@ -86,7 +109,7 @@ impl Gx {
         self.picker.editing_hex = false;
     }
 
-    pub fn picker_drag_to(&mut self, pos: Point<Pixels>) {
+    pub fn picker_drag_to(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let (Some(drag), Some(slot)) = (self.picker.drag, self.picker.slot) else { return };
         let b = self.picker.bounds.get()[drag];
         let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
@@ -106,6 +129,13 @@ impl Gx {
         self.set_custom(slot, c);
         self.picker.hex.set_text(&format!("#{}", theme::hex(c)));
         self.picker.editing_hex = false;
+        self.broadcast_theme(cx);
+        // Saved now and then while dragging too, so nothing is lost if the
+        // release goes unseen; other windows follow from the file.
+        if self.picker.saved_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(150)) {
+            self.picker.saved_at = Some(Instant::now());
+            self.save_custom_theme();
+        }
     }
 
     fn choose_look(&mut self, a: Appearance, cx: &mut Context<Self>) {
@@ -359,7 +389,7 @@ impl Gx {
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                     this.picker.drag = Some(0);
-                    this.picker_drag_to(ev.position);
+                    this.picker_drag_to(ev.position, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -402,7 +432,7 @@ impl Gx {
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                     this.picker.drag = Some(1);
-                    this.picker_drag_to(ev.position);
+                    this.picker_drag_to(ev.position, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -432,6 +462,7 @@ impl Gx {
                         this.picker.hex.set_text(&format!("#{}", theme::hex(c)));
                         this.picker.editing_hex = false;
                         this.save_custom_theme();
+                        this.broadcast_theme(cx);
                         cx.notify();
                     })),
             );

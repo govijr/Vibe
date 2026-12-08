@@ -226,16 +226,27 @@ impl Gx {
         .on_action(cx.listener(|_, _: &ToggleInbox, _, cx| cx.emit(shell::ShellEvent::ToggleInbox)))
         .on_action(cx.listener(|_, _: &NextWorkspace, _, cx| cx.emit(shell::ShellEvent::CycleWorkspace { back: false })))
         .on_action(cx.listener(|_, _: &PreviousWorkspace, _, cx| cx.emit(shell::ShellEvent::CycleWorkspace { back: true })))
-        .on_action(cx.listener(|_, _: &SplitRight, _, cx| cx.emit(shell::ShellEvent::Split(shell::Axis::Row))))
-        .on_action(cx.listener(|_, _: &SplitDown, _, cx| cx.emit(shell::ShellEvent::Split(shell::Axis::Column))))
+        .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
+            if this.chat_only { cx.emit(shell::ShellEvent::Split(shell::Axis::Row)); }
+            else { this.split_workspace_pane(this.chat_focus, shell::Axis::Row, window, cx); }
+        }))
+        .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
+            if this.chat_only { cx.emit(shell::ShellEvent::Split(shell::Axis::Column)); }
+            else { this.split_workspace_pane(this.chat_focus, shell::Axis::Column, window, cx); }
+        }))
         .on_action(cx.listener(|this, _: &TogglePaneZoom, _, cx| {
-            if this.pane_multi {
+            if this.chat_only {
                 cx.emit(shell::ShellEvent::ToggleZoom)
+            } else if this.chat_tree.contains(this.chat_focus) {
+                this.expanded_chat = if this.expanded_chat == Some(this.chat_focus) { None } else { Some(this.chat_focus) };
+                cx.notify();
             }
         }))
-        .on_action(cx.listener(|this, _: &ClosePane, _, cx| {
-            if this.chat_only || this.pane_multi {
+        .on_action(cx.listener(|this, _: &ClosePane, window, cx| {
+            if this.chat_only {
                 cx.emit(shell::ShellEvent::ClosePane)
+            } else {
+                this.close_chat(this.chat_focus, window, cx);
             }
         }))
         .on_action(cx.listener(|this, _: &RunApp, _, cx| {
@@ -356,8 +367,8 @@ impl Gx {
             cx.notify();
         }))
         .on_action(cx.listener(|_, _: &Minimize, window, _| window.minimize_window()))
-        .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.set_zoom(theme::step_zoom(true), cx)))
-        .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.set_zoom(theme::step_zoom(false), cx)))
+        .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.set_zoom(theme::step_zoom(this.zoom, true), cx)))
+        .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.set_zoom(theme::step_zoom(this.zoom, false), cx)))
         .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.set_zoom(1.0, cx)))
         .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
             if this.palette.is_some() {
@@ -389,28 +400,20 @@ impl Gx {
         .on_action(cx.listener(|this, _: &ToggleTopbarIcons, _, cx| {
             this.set_topbar_icons_auto_hide(!crate::app_state::topbar_icons_auto_hide(), cx)
         }))
-        .on_action(cx.listener(|this, _: &ToggleBrowser, _, cx| {
-            if !this.on_host(cx, |h, _| h.toggle_browser()) {
-                this.toggle_browser();
-            }
+        .on_action(cx.listener(|_, _: &ToggleBrowser, _, cx| {
+            cx.emit(shell::ShellEvent::TogglePane(PaneKind::Browser));
             cx.notify();
         }))
-        .on_action(cx.listener(|this, _: &ToggleChanges, _, cx| {
-            if !this.on_host(cx, |h, cx| h.toggle_workbench(workbench::Tab::Changes, cx)) {
-                this.toggle_workbench(workbench::Tab::Changes, cx);
-            }
+        .on_action(cx.listener(|_, _: &ToggleChanges, _, cx| {
+            cx.emit(shell::ShellEvent::TogglePane(PaneKind::Changes));
             cx.notify();
         }))
-        .on_action(cx.listener(|this, _: &ToggleTerminal, _, cx| {
-            if !this.on_host(cx, |h, _| h.toggle_terminal()) {
-                this.toggle_terminal();
-            }
+        .on_action(cx.listener(|_, _: &ToggleTerminal, _, cx| {
+            cx.emit(shell::ShellEvent::TogglePane(PaneKind::Terminal));
             cx.notify();
         }))
-        .on_action(cx.listener(|this, _: &ToggleFiles, _, cx| {
-            if !this.on_host(cx, |h, cx| h.toggle_workbench(workbench::Tab::Files, cx)) {
-                this.toggle_workbench(workbench::Tab::Files, cx);
-            }
+        .on_action(cx.listener(|_, _: &ToggleFiles, _, cx| {
+            cx.emit(shell::ShellEvent::TogglePane(PaneKind::Files));
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &ToggleHistory, _, cx| {

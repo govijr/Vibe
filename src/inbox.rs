@@ -170,6 +170,7 @@ impl Gx {
     pub(crate) fn agent_state(&self) -> AgentState {
         match &self.conv.status {
             Status::NeedsFolder => return AgentState::Idle,
+            Status::Starting if self.agent_dormant => return AgentState::Idle,
             Status::Starting => return AgentState::Starting,
             Status::NeedsAuth(_) => return AgentState::NeedsAuth,
             Status::Failed(e) => return AgentState::Failed(e.clone()),
@@ -256,7 +257,9 @@ impl Gx {
     pub(crate) fn inbox_entries(&self, me: &Entity<Gx>, view: u64, cx: &App) -> Vec<Entry> {
         let mut out = vec![self.inbox_entry(me.clone(), None)];
         for (id, chat) in &self.split_chats {
-            out.push(chat.read(cx).inbox_entry(chat.clone(), Some(*id)));
+            if chat.read(cx).pane_kind == crate::chat::PaneKind::Agent {
+                out.push(chat.read(cx).inbox_entry(chat.clone(), Some(*id)));
+            }
         }
         for e in &mut out {
             e.view = view;

@@ -63,6 +63,8 @@ const FONT_SIZE: f32 = 12.;
 const LINE_HEIGHT: f32 = 1.35;
 const PAD_X: f32 = 14.;
 const HEADER_H: f32 = 34.;
+/// The one header line of a terminal opened as a workspace pane.
+pub(crate) const PANE_HEADER_H: f32 = HEADER_H;
 const MIN_H: f32 = 120.;
 
 /// Forwards terminal events to the UI thread.

@@ -9,19 +9,27 @@ impl Gx {
     /// changed. Returns how long the ticker may sleep before the next tick
     /// (`wake::poke` cuts it short).
     pub(crate) fn tick(&mut self, cx: &mut Context<Self>) -> Duration {
+        if self.agent_dormant && self.shown && !self.agent_parked {
+            self.agent_dormant = false;
+            self.connect();
+        }
         // WebKitGTK runs on GTK's main loop, which gpui doesn't turn.
         #[cfg(target_os = "linux")]
         while gtk::events_pending() {
             gtk::main_iteration_do(false);
         }
-        if self.remote_theme_checked.elapsed() >= Duration::from_secs(1) {
+        if self.picker.drag.is_none() && !self.picker.editing_hex && self.remote_theme_checked.elapsed() >= Duration::from_secs(1) {
             self.remote_theme_checked = Instant::now();
             let revision = load_state("theme_remote_revision");
             if revision != self.remote_theme_revision {
+                let own = crate::app_state::is_own_theme_revision(revision.as_deref());
                 self.remote_theme_revision = revision;
-                self.appearance = Appearance::from_id(&load_state("theme").unwrap_or_default());
-                self.custom_theme = load_state("theme_custom").and_then(|s| theme::Palette::decode(&s)).unwrap_or(theme::DEFAULT_CUSTOM);
-                cx.notify();
+                // Another process (or a paired phone) changed it.
+                if !own {
+                    self.appearance = Appearance::from_id(&load_state("theme").unwrap_or_default());
+                    self.custom_theme = load_state("theme_custom").and_then(|s| theme::Palette::decode(&s)).unwrap_or(theme::DEFAULT_CUSTOM);
+                    cx.notify();
+                }
             }
         }
         if self.shown {
@@ -76,6 +84,17 @@ impl Gx {
                     self.unread = true;
                 }
             }
+        }
+        // Closed panes keep working until their current turn finishes. Once
+        // idle, release the connection if the conversation can be resumed.
+        if self.agent_parked && !self.agent_dormant && !self.busy()
+            && matches!(self.conv.status, Status::Ready)
+            && self.conv.pending.is_empty()
+            && (self.conv.turns.is_empty() || (self.conv.can_load_sessions && self.conv.session_id.is_some()))
+        {
+            self.restore_session = self.conv.session_id.clone().filter(|_| self.conv.can_load_sessions);
+            self.conv.acp = None;
+            self.agent_dormant = true;
         }
         // Reveal streamed text smoothly instead of in network-sized bursts.
         let mut revealing = false;

@@ -29,6 +29,9 @@ impl Gx {
         }
         self.history_pos = None;
         self.touch_caret();
+        if self.settings && self.picker.editing_hex {
+            self.commit_typed_hex();
+        }
         if self.bench.editing_code && self.bench.field_ref().is_none() {
             self.schedule_editor_save();
         }
@@ -184,14 +187,10 @@ impl Gx {
                 }
             }
             "history" => self.toggle_sidebar(),
-            "changes" => self.open_workbench(workbench::Tab::Changes, cx),
-            "files" => self.open_workbench(workbench::Tab::Files, cx),
-            "terminal" => self.open_terminal(),
-            "browser" => {
-                if !self.browser.open {
-                    self.toggle_browser();
-                }
-            }
+            "changes" => cx.emit(shell::ShellEvent::OpenPane(PaneKind::Changes)),
+            "files" => cx.emit(shell::ShellEvent::OpenPane(PaneKind::Files)),
+            "terminal" => cx.emit(shell::ShellEvent::OpenPane(PaneKind::Terminal)),
+            "browser" => cx.emit(shell::ShellEvent::OpenPane(PaneKind::Browser)),
             "export" => self.export(cx),
             "settings" => self.open_settings(),
             _ => {}
@@ -592,9 +591,11 @@ impl Gx {
         if let Some(side) = self.docks.resizing {
             let (x, y, pane_w, pane_h) = self.pane_rect(window);
             let (mx, my, z) = (f32::from(ev.position.x), f32::from(ev.position.y), self.zoom);
-            let side_max = (pane_w / z - 380.).max(240.);
+            let side_min = if self.pane_kind == PaneKind::Editor { 120. } else { 240. };
+            let side_max = if self.pane_kind == PaneKind::Editor { (pane_w / z * 0.45).max(side_min) }
+                else { (pane_w / z - 380.).max(side_min) };
             match side {
-                docks::Side::Left => self.docks.left_w = Some(((mx - x) / z).clamp(240., side_max)),
+                docks::Side::Left => self.docks.left_w = Some(((mx - x) / z).clamp(side_min, side_max)),
                 docks::Side::Right => self.docks.right_w = Some(((x + pane_w - mx) / z).clamp(240., side_max)),
                 docks::Side::Bottom => self.docks.bottom_h = Some(((y + pane_h - my) / z).clamp(120., (pane_h / z - 160.).max(120.))),
             }
@@ -606,10 +607,11 @@ impl Gx {
                 let dx = f32::from(ev.position.x) - f32::from(drag.start.x);
                 let dy = f32::from(ev.position.y) - f32::from(drag.start.y);
                 let active = drag.active || dx * dx + dy * dy >= 16.;
-                let target = if active { self.chat_pane_at(ev.position) } else { None };
+                let target = if active { self.chat_pane_at(ev.position, drag.id) } else { None };
                 if let Some(drag) = self.chat_pane_drag.as_mut() {
                     drag.active = active;
                     drag.target = target;
+                    drag.position = ev.position;
                 }
                 cx.notify();
                 return;
@@ -629,7 +631,7 @@ impl Gx {
             self.chat_drag = None;
         }
         if self.picker.drag.is_some() && ev.dragging() {
-            self.picker_drag_to(ev.position);
+            self.picker_drag_to(ev.position, cx);
             cx.notify();
             return;
         }
@@ -657,12 +659,13 @@ impl Gx {
         self.floating_drag = None;
         if let Some(drag) = self.chat_pane_drag.take() {
             if drag.active {
-                let target = drag.target.or_else(|| self.chat_pane_at(ev.position));
-                if let Some(target) = target.filter(|target| *target != drag.id) {
-                    self.chat_tree.swap(drag.id, target);
+                if let Some((target, placement)) = self.chat_pane_at(ev.position, drag.id) {
+                    self.chat_tree = super::panes::pane_drop_tree(&self.chat_tree, drag.id, target, placement);
+                    self.chat_layout_motion.animate_rearrangement();
                     cx.notify();
                 }
             }
+            cx.notify();
         }
         self.editor.selecting = false;
         if std::mem::take(&mut self.selection.dragging) {
@@ -672,6 +675,8 @@ impl Gx {
         self.bench.file.code.selecting = false;
         if self.picker.drag.take().is_some() {
             self.save_custom_theme();
+            self.picker.saved_at = None;
+            cx.notify();
         }
         if self.docks.resizing.take().is_some() {
             self.docks.save_sizes();
