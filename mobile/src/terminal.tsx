@@ -11,20 +11,19 @@ import { VibeStore } from 'app-vibestore'
 import type { Host, Project, Run, Screen, Shell } from './host'
 import type { Store } from './store'
 import { useQuery } from './store'
-import { Icon, IconButton, plain, Press, T, useScreenSize, type IconName, type MenuSection } from './ui'
+import { Icon, plain, Press, T, useScreenSize, type IconName, type MenuSection } from './ui'
 import mono from './assets/fonts/JetBrainsMono-Regular.ttf'
 import monoBold from './assets/fonts/JetBrainsMono-Bold.ttf'
 
 const FONT = 12.5
 /** JetBrains Mono advances 600/1000 em. */
-const CELL = FONT * 0.6
-const LINE = 16
+const lineFor = (size: number) => Math.round(size * 1.28)
 const PAD = 12
-const BG = 0x0a0a0aff
+const BG = 0x0a0a0bff
 const FG = 0xe6e6e6ff
 const MUTED = 0x8e8e93ff
-const KEY_BG = 0x232326ff
-const ACTIVE = 0x4a6cf7ff
+const KEY_BG = 0x1f1f22ff
+const GREEN = 0x5fd38dff
 /**
  * What the hidden field holds between keys, with the caret kept between the
  * two marks: backspace always has something to delete, and the keyboard never
@@ -71,10 +70,18 @@ export function Terminal({ session, project, initialShell, onBack, onError, onMe
     () => api.call<Screen>('pty.screen', { project: project.id, id, offset }))
   const current = screen?.id === id ? screen : undefined
 
-  // The grid fills what the header, key bar and keyboard leave.
-  const cols = Math.max(20, Math.floor((width - PAD * 2) / CELL))
-  const chrome = 64 + 52 + 66
-  const rows = Math.max(6, Math.floor((height - top - bottom - keyboard - chrome) / LINE))
+  // The grid fills what the header, key strip, input and keyboard leave.
+  const [fontSize, setFontSize] = useState(() => { try { return Number(VibeStore.read('terminal-font') ?? FONT) || FONT } catch { return FONT } })
+  const setFont = (next: number) => {
+    const value = Math.max(9, Math.min(18, next))
+    setFontSize(value)
+    try { VibeStore.write('terminal-font', String(value)) } catch { /* memory only */ }
+  }
+  const cell = fontSize * 0.6
+  const lineHeight = lineFor(fontSize)
+  const cols = Math.max(20, Math.floor((width - PAD * 2) / cell))
+  const chrome = 58 + 46 + 64 + 4
+  const rows = Math.max(6, Math.floor((height - top - bottom - keyboard - chrome) / lineHeight))
 
   const opening = useRef(false)
   const open = useCallback(async () => {
@@ -212,11 +219,10 @@ export function Terminal({ session, project, initialShell, onBack, onError, onMe
   // full-screen programs, to send up and down).
   const scrollBase = useRef(0)
   const steps = useRef(0)
-  const latest = useRef({ screen: current, arrow, offset })
-  latest.current = { screen: current, arrow, offset }
+  const latest = useRef({ screen: current, arrow, offset, lineHeight, mode: 'line' as 'line' | 'keys', focusLine: () => {} })
   const gestures = useMemo(() => {
     const tap = new TapGestureRecognizer()
-    tap.onTap = () => focusKeyboard()
+    tap.onTap = () => latest.current.mode === 'keys' ? focusKeyboard() : latest.current.focusLine()
     const pan = new PanGestureRecognizer()
     pan.onPan = (recognizer, view) => {
       const { screen, arrow, offset } = latest.current
@@ -226,7 +232,7 @@ export function Terminal({ session, project, initialShell, onBack, onError, onMe
         return
       }
       if (recognizer.state !== GestureRecognizerState.Changed) return
-      const lines = Math.round(recognizer.translation(view).y / LINE)
+      const lines = Math.round(recognizer.translation(view).y / latest.current.lineHeight)
       if (screen?.alt) {
         while (steps.current < lines) { arrow('A'); steps.current++ }
         while (steps.current > lines) { arrow('B'); steps.current-- }
@@ -242,7 +248,7 @@ export function Terminal({ session, project, initialShell, onBack, onError, onMe
     {
       title: project.name, items: (shells ?? []).map((item, index) => ({
         label: item.title || `Terminal ${index + 1}`, icon: 'terminal' as IconName, checked: item.id === id,
-        detail: item.running ? undefined : `Exited${item.exit_code === null ? '' : ` ${item.exit_code}`}`,
+        detail: item.running ? 'Running' : `Exited${item.exit_code === null ? '' : ` ${item.exit_code}`}`,
         onPick: () => setSelected(item.id),
       })),
     },
@@ -258,151 +264,184 @@ export function Terminal({ session, project, initialShell, onBack, onError, onMe
     } catch (error) { onError(message(error)) }
   }
 
-  const more = () => onMenu([
-    {
-      items: [
-        { label: 'New terminal', icon: 'plus', onPick: () => void open() },
-        { label: 'Clear screen', detail: 'Ctrl-L', onPick: () => send('\x0c') },
-        { label: 'Interrupt', detail: 'Ctrl-C', onPick: () => send('\x03') },
-      ],
-    },
-    { items: [{ label: 'Close terminal', danger: true, onPick: () => void close() }] },
-  ])
-
-  const shortcuts = () => onMenu([{
-    title: 'Send', items: ([
-      ['Interrupt', '\x03', 'Ctrl-C'], ['End of input', '\x04', 'Ctrl-D'], ['Suspend', '\x1a', 'Ctrl-Z'],
-      ['Clear screen', '\x0c', 'Ctrl-L'], ['Search history', '\x12', 'Ctrl-R'], ['Start of line', '\x01', 'Ctrl-A'],
-      ['End of line', '\x05', 'Ctrl-E'], ['Delete word', '\x17', 'Ctrl-W'], ['Escape', '\x1b', 'Esc'],
-    ] as const).map(([label, data, detail]) => ({ label, detail, onPick: () => { track(data); send(data) } })),
-  }])
-
-  const recent = () => onMenu([{
-    title: 'Recent commands',
-    items: history.length
-      ? history.map(command => ({ label: command, onPick: () => { line.current += command; send(command) } }))
-      : [{ label: 'Commands you run appear here.', onPick: () => {} }],
-  }])
-
   const compose = () => onAsk('Send to terminal', 'A command, or several lines', 'Run', text => {
     const lines = plain(text).replace(/\r?\n/g, '\r')
     track(lines + '\r')
     send(lines + '\r')
   }, true)
 
+  // Line mode: a normal field that runs its line on Return, for shells.
+  // Keys mode: every key goes straight through, for vim, top, less and prompts.
+  // Full-screen programs switch to keys by themselves.
+  const [chosenMode, setChosenMode] = useState<'line' | 'keys'>()
+  const mode = chosenMode ?? (current?.alt ? 'keys' : 'line')
+  const field = useRef<TextInputRef>(null)
+  const [draft, setDraft] = useState('')
+  const run = (command: string) => {
+    const text = plain(command)
+    track(text + '\r')
+    send(text + '\r')
+    field.current?.setText('')
+    setDraft('')
+  }
+  const lineEdit = useCallback((edit: TextInputEdit) => {
+    const next = plain(edit.proposedText)
+    if (!next.includes('\n')) { setDraft(next); return next }
+    // Return runs the line, an empty one included (it answers prompts).
+    const line = next.replace(/\n[\s\S]*$/, '')
+    setTimeout(() => run(line), 0)
+    return ''
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [send, track])
+  const focusLine = () => {
+    field.current?.focus()
+    try { VibeStore.rawKeyboard() } catch { /* an older native build */ }
+  }
+
+  const more = () => onMenu([
+    {
+      items: [
+        { label: 'New terminal', icon: 'plus', onPick: () => void open() },
+        { label: 'Send several lines…', icon: 'paste', detail: 'Paste a script or a block of commands', onPick: compose },
+        { label: mode === 'line' ? 'Type keys directly' : 'Type whole lines', icon: mode === 'line' ? 'keyboard' : 'enter',
+          detail: mode === 'line' ? 'For vim, top and interactive prompts' : 'A field that runs on Return', onPick: () => setChosenMode(mode === 'line' ? 'keys' : 'line') },
+      ],
+    },
+    {
+      title: 'Send', items: ([
+        ['Interrupt', '\x03', 'Ctrl-C'], ['End of input', '\x04', 'Ctrl-D'], ['Suspend', '\x1a', 'Ctrl-Z'],
+        ['Clear screen', '\x0c', 'Ctrl-L'], ['Search history', '\x12', 'Ctrl-R'],
+      ] as const).map(([label, data, detail]) => ({ label, detail, onPick: () => { track(data); send(data) } })),
+    },
+    {
+      title: 'Text size', items: [
+        { label: 'Smaller', icon: 'chevronDown', detail: `${fontSize - 1} pt`, onPick: () => setFont(fontSize - 1) },
+        { label: 'Larger', icon: 'chevronUp', detail: `${fontSize + 1} pt`, onPick: () => setFont(fontSize + 1) },
+      ],
+    },
+    { items: [{ label: 'Close terminal', icon: 'close', danger: true, onPick: () => void close() }] },
+  ])
+
+  latest.current = { screen: current, arrow, offset, lineHeight, mode, focusLine }
   const title = current?.title || shell?.title || 'Terminal'
+  const status = !shell ? 'Starting…' : current && !current.running ? 'Exited' : project.label ?? project.name
   return <View layout={{ flex: 1 }} style={{ background: BG }}>
-    <View layout={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 8, height: 64 }}>
-      <IconButton name="chevronLeft" color={FG} onTap={onBack} />
-      <View layout={{ width: 36, height: 30, alignItems: 'center', justifyContent: 'center' }}
-        style={{ background: 0x2c2c30ff, cornerRadius: 8 }}>
-        <Icon name="terminal" size={17} color={0x5fd38dff} />
-      </View>
-      <View layout={{ flex: 1 }}>
-        <T size={16} weight="semibold" color={FG} lines={1}>{title}</T>
-        <Press onTap={switcher} layout={{ minHeight: 20, flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-          <T size={13} color={MUTED} lines={1}>{project.name}</T>
-          <Icon name="chevronDown" size={12} color={MUTED} />
-        </Press>
-      </View>
-      <IconButton name="more" color={FG} onTap={more} />
+    <View layout={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 10, height: 58 }}>
+      <RoundKey icon="chevronLeft" onTap={onBack} />
+      <Press onTap={switcher} radius={12} layout={{ flex: 1, alignItems: 'center', paddingHorizontal: 6 }}>
+        <View layout={{ flexDirection: 'row', alignItems: 'center', gap: 6, maxWidth: '100%' }}>
+          <View layout={{ width: 7, height: 7 }} style={{ background: current?.running === false ? MUTED : GREEN, cornerRadius: 3.5 }} />
+          <View layout={{ flexShrink: 1 }}><T size={15} weight="semibold" color={FG} lines={1}>{title}</T></View>
+          <Icon name="chevronDown" size={11} color={MUTED} />
+        </View>
+        <T size={12} color={MUTED} lines={1}>{`${status}${(shells?.length ?? 0) > 1 ? ` · ${shells!.length} terminals` : ''}`}</T>
+      </Press>
+      <RoundKey icon="plus" onTap={() => void open()} />
+      <RoundKey icon="more" onTap={more} />
     </View>
 
-    <View gestureRecognizers={gestures} layout={{ flex: 1, paddingHorizontal: PAD, overflow: 'hidden' }}>
-      {current?.lines.map((runs, row) => <Row key={row} runs={runs} />)}
+    <View gestureRecognizers={gestures} layout={{ flex: 1, paddingHorizontal: PAD, paddingTop: 4, overflow: 'hidden' }}>
+      {current?.lines.map((runs, row) => <Row key={row} runs={runs} size={fontSize} />)}
       {current?.cursor.visible && current.running && <View layout={{
-        position: 'absolute', left: PAD + current.cursor.col * CELL, top: current.cursor.row * LINE, width: CELL, height: LINE,
+        position: 'absolute', left: PAD + current.cursor.col * cell, top: 4 + current.cursor.row * lineHeight, width: cell, height: lineHeight,
         borderWidth: focused ? 0 : 1,
-      }} style={{ background: focused ? 0xe6e6e6b0 : undefined, borderColor: FG }} />}
-      {!shell && <View layout={{ paddingTop: 12 }}><T size={13} color={MUTED}>{shells ? 'Starting a shell…' : 'Loading…'}</T></View>}
-      {current && !current.running && <View layout={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingTop: 10 }}>
+      }} style={{ background: focused ? 0x5fd38dc0 : undefined, borderColor: 0x5fd38dff, cornerRadius: 1.5 }} />}
+      {!shell && <View layout={{ paddingTop: 12, flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+        <T size={13} color={MUTED}>{shells ? 'Starting a shell…' : 'Connecting…'}</T>
+      </View>}
+      {current && !current.running && <View layout={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingTop: 12 }}>
         <T size={13} color={MUTED}>{`Shell exited${current.exit_code === null ? '' : ` with ${current.exit_code}`}.`}</T>
-        <Press onTap={() => void open()} radius={14} background={KEY_BG} layout={{ minHeight: 30, paddingHorizontal: 12 }}>
-          <T size={13} color={FG}>New shell</T>
+        <Press onTap={() => void open()} radius={15} background={GREEN} layout={{ minHeight: 30, paddingHorizontal: 14 }}>
+          <T size={13} weight="semibold" color={BG}>New shell</T>
         </Press>
       </View>}
       {offset > 0 && <View layout={{ position: 'absolute', right: 12, bottom: 10 }}>
-        <Press onTap={() => setOffset(0)} radius={14} background={KEY_BG} layout={{ minHeight: 30, paddingHorizontal: 12 }}>
-          <T size={12} color={FG}>{`${offset} lines up · Back to bottom`}</T>
+        <Press onTap={() => setOffset(0)} radius={16} background={KEY_BG} layout={{ minHeight: 32, paddingHorizontal: 12, flexDirection: 'row', gap: 6, alignItems: 'center' }}>
+          <Icon name="arrowDown" size={14} color={FG} />
+          <T size={12} weight="medium" color={FG}>{`${offset} lines up`}</T>
         </Press>
       </View>}
     </View>
     <TextInput ref={input} multiline defaultValue={SENTINEL} onBeforeTextChange={before}
       layout={{ position: 'absolute', left: 0, bottom: 0, width: 4, height: 4 }} style={{ opacity: 0.01 }} />
 
-    <View layout={{ alignItems: 'center', height: 52, justifyContent: 'center' }}>
-      <IconButton name="plus" color={FG} onTap={() => void open()} />
-    </View>
-    <View layout={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 8, height: 66 }}>
-      <Group>
-        <Key icon="command" onTap={shortcuts} />
-        <Key icon="compose" onTap={compose} />
-      </Group>
-      <View layout={{ flex: 1, height: 50 }} style={{ background: KEY_BG, cornerRadius: 25 }}>
-        <ScrollView showsHorizontalScrollIndicator={false} showsVerticalScrollIndicator={false} layout={{ flex: 1 }}>
-          <ScrollViewContent layout={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 4, height: 50 }}>
-            <Key icon="history" onTap={recent} />
-            <Key icon="caret" active={mods.ctrl} onTap={() => toggle('ctrl')} />
-            <Key icon="option" active={mods.alt} onTap={() => toggle('alt')} />
-            <Key icon="shift" active={mods.shift} onTap={() => toggle('shift')} />
-            <Key icon="tab" onTap={() => type('\t')} />
-            <Key label="esc" onTap={() => send('\x1b')} />
-            {['~', '/', '|', '-', '_', '`', '$', '*', '&', '>', '<', '\\', '"', "'"].map(key =>
-              <Key key={key} label={key} onTap={() => type(key)} />)}
-          </ScrollViewContent>
-        </ScrollView>
-      </View>
-      <Group>
-        <Pad onArrow={arrow} />
-        <Key icon="keyboard" active={focused} onTap={focusKeyboard} />
-      </Group>
+    {/* One strip of help above the input: recent commands for lines, keys for programs. */}
+    <ScrollView showsHorizontalScrollIndicator={false} showsVerticalScrollIndicator={false} layout={{ flex: 0, height: 46 }}>
+      <ScrollViewContent layout={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, height: 46 }}>
+        {mode === 'line'
+          ? <>
+            <Chip label="↑" onTap={() => arrow('A')} />
+            <Chip label="tab" onTap={() => send('\t')} />
+            <Chip label="^C" onTap={() => { track('\x03'); send('\x03') }} />
+            {history.length
+              ? history.slice(0, 12).map(command => <Chip key={command} label={command} mono onTap={() => run(command)} />)
+              : <View layout={{ paddingHorizontal: 6 }}><T size={12} color={MUTED}>Commands you run show up here</T></View>}
+          </>
+          : <>
+            <Chip label="esc" onTap={() => send('\x1b')} />
+            <Chip label="tab" onTap={() => type('\t')} />
+            <Chip label="ctrl" active={mods.ctrl} onTap={() => toggle('ctrl')} />
+            <Chip label="alt" active={mods.alt} onTap={() => toggle('alt')} />
+            <Chip label="←" onTap={() => arrow('D')} />
+            <Chip label="↓" onTap={() => arrow('B')} />
+            <Chip label="↑" onTap={() => arrow('A')} />
+            <Chip label="→" onTap={() => arrow('C')} />
+            <Chip label="^C" onTap={() => send('\x03')} />
+            <Chip label="^D" onTap={() => send('\x04')} />
+            {['|', '~', '/', '-', '_', ':', '$', '>', '*'].map(key => <Chip key={key} label={key} mono onTap={() => type(key)} />)}
+          </>}
+      </ScrollViewContent>
+    </ScrollView>
+
+    <View layout={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 10, paddingBottom: 8, paddingTop: 2 }}>
+      <RoundKey icon={mode === 'line' ? 'keyboard' : 'enter'} onTap={() => setChosenMode(mode === 'line' ? 'keys' : 'line')} />
+      {mode === 'line'
+        ? <View layout={{ flex: 1, flexDirection: 'row', alignItems: 'center', minHeight: 46, paddingLeft: 14, paddingRight: 4, gap: 6 }}
+          style={{ background: KEY_BG, cornerRadius: 23 }}>
+          <T size={15} weight="semibold" color={GREEN}>›</T>
+          <TextInput ref={field} multiline placeholder="Run a command" onBeforeTextChange={lineEdit}
+            layout={{ flex: 1, minHeight: 40, maxHeight: 96, paddingVertical: 9 }} />
+          <Press onTap={() => draft.trim() ? run(draft) : focusLine()} radius={19} background={draft.trim() ? GREEN : undefined}
+            layout={{ width: 38, minHeight: 38, height: 38, alignItems: 'center' }}>
+            <Icon name="enter" size={18} color={draft.trim() ? BG : MUTED} />
+          </Press>
+        </View>
+        : <Press onTap={focusKeyboard} radius={23} background={focused ? GREEN : KEY_BG}
+          layout={{ flex: 1, minHeight: 46, height: 46, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+          <Icon name="keyboard" size={18} color={focused ? BG : FG} />
+          <T size={14} weight="semibold" color={focused ? BG : FG}>{focused ? 'Hide keyboard' : 'Type into the program'}</T>
+        </Press>}
+      <RoundKey icon="stop" onTap={() => { track('\x03'); send('\x03') }} />
     </View>
   </View>
 }
 
 /** One screen row as runs of styled text. */
-const Row = memo(function Row({ runs }: { runs: Run[] }) {
-  return <View layout={{ flexDirection: 'row', height: LINE }}>
-    {runs.map((run, index) => <View key={index} layout={{ height: LINE, justifyContent: 'center' }}
+const Row = memo(function Row({ runs, size }: { runs: Run[]; size: number }) {
+  const line = lineFor(size)
+  return <View layout={{ flexDirection: 'row', height: line }}>
+    {runs.map((run, index) => <View key={index} layout={{ height: line, justifyContent: 'center' }}
       style={{ background: run.bg === null ? undefined : color(run.bg, BG) }}>
-      <Text font={run.f & 1 ? monoBold : mono} fontSize={FONT} numberOfLines={1} ellipsizeMode="clip"
+      <Text font={run.f & 1 ? monoBold : mono} fontSize={size} numberOfLines={1} ellipsizeMode="clip"
         color={color(run.fg, (run.f & 2) ? 0xe6e6e699 : FG, (run.f & 2) !== 0)}>{run.t}</Text>
     </View>)}
   </View>
-}, (a, b) => JSON.stringify(a.runs) === JSON.stringify(b.runs))
+}, (a, b) => a.size === b.size && JSON.stringify(a.runs) === JSON.stringify(b.runs))
 
-function Group({ children }: { children: React.ReactNode }) {
-  return <View layout={{ flexDirection: 'row', alignItems: 'center', height: 50, paddingHorizontal: 4 }}
-    style={{ background: KEY_BG, cornerRadius: 25 }}>{children}</View>
-}
-
-function Key({ icon, label, onTap, active }: { icon?: IconName; label?: string; onTap: () => void; active?: boolean }) {
-  return <Press onTap={onTap} radius={18} background={active ? ACTIVE : undefined}
-    layout={{ minWidth: 40, minHeight: 40, paddingHorizontal: 6, alignItems: 'center' }}>
-    {icon ? <Icon name={icon} size={20} color={FG} /> : <T size={15} color={FG}>{label ?? ''}</T>}
+/** A round dark key, for the header and the input row. */
+function RoundKey({ icon, onTap, active }: { icon: IconName; onTap: () => void; active?: boolean }) {
+  return <Press onTap={onTap} radius={21} background={active ? GREEN : KEY_BG}
+    layout={{ width: 42, minHeight: 42, height: 42, alignItems: 'center' }}>
+    <Icon name={icon} size={19} color={active ? BG : FG} />
   </Press>
 }
 
-/** Drag on the pad for arrow keys, one per step. */
-function Pad({ onArrow }: { onArrow: (direction: 'A' | 'B' | 'C' | 'D') => void }) {
-  const latest = useRef(onArrow)
-  latest.current = onArrow
-  const sent = useRef({ x: 0, y: 0 })
-  const gestures = useMemo(() => {
-    const pan = new PanGestureRecognizer()
-    const STEP = 14
-    pan.onPan = (recognizer, view) => {
-      if (recognizer.state === GestureRecognizerState.Began) { sent.current = { x: 0, y: 0 }; return }
-      if (recognizer.state !== GestureRecognizerState.Changed) return
-      const { x, y } = recognizer.translation(view)
-      while (x - sent.current.x > STEP) { latest.current('C'); sent.current.x += STEP }
-      while (sent.current.x - x > STEP) { latest.current('D'); sent.current.x -= STEP }
-      while (y - sent.current.y > STEP) { latest.current('B'); sent.current.y += STEP }
-      while (sent.current.y - y > STEP) { latest.current('A'); sent.current.y -= STEP }
-    }
-    return [pan]
-  }, [])
-  return <View gestureRecognizers={gestures} layout={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}>
-    <Icon name="dpad" size={24} color={FG} />
-  </View>
+/** A key or recent command in the strip above the input. */
+function Chip({ label, onTap, active, mono: monospace }: { label: string; onTap: () => void; active?: boolean; mono?: boolean }) {
+  return <Press onTap={onTap} radius={10} background={active ? GREEN : KEY_BG}
+    layout={{ minWidth: 40, minHeight: 34, height: 34, paddingHorizontal: 11, alignItems: 'center', maxWidth: 220 }}>
+    {monospace
+      ? <Text font={mono} fontSize={13} color={active ? BG : FG} numberOfLines={1}>{label}</Text>
+      : <T size={14} weight="medium" color={active ? BG : FG} lines={1}>{label}</T>}
+  </Press>
 }

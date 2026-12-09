@@ -1,11 +1,12 @@
 // Settings: the paired computer, appearance, and the app itself.
 import { useState } from 'react'
 import { ScrollView, ScrollViewContent, View } from 'nitro-ui-renderer'
-import type { Hello, Host } from './host'
+import type { Agent, Hello, Host } from './host'
 import type { Store } from './store'
 import { useQuery } from './store'
 import { usePalette, type HostTheme } from './theme'
-import { Card, CardRow, Icon, Press, T } from './ui'
+import { AgentAvatar, Badge, Card, CardRow, Icon, Press, T } from './ui'
+import { useOnline } from './store'
 import { hostName } from './home'
 import { ColorPicker, type ColorKey } from './colorpicker'
 
@@ -48,10 +49,12 @@ function Group({ title, children, note }: { title?: string; children: React.Reac
   </View>
 }
 
-export function Settings({ session, onTheme, onDisconnect, onPreview, onProjects }: {
+export function Settings({ session, onTheme, onDisconnect, onPreview, onProjects, agents = [], agent, onAgent }: {
   session: Session; onTheme: () => void; onDisconnect: () => void; onPreview?: () => void; onProjects: () => void
+  agents?: Agent[]; agent?: Agent; onAgent?: (agent: Agent) => void
 }) {
   const palette = usePalette()
+  const { online } = useOnline(session.store)
   const { data: theme } = useTheme(session)
   const { data: hello } = useQuery(session.store, 'hello', ['hello'], () => session.api.call<Hello>('host.hello'))
   const appearance = themes.find(([id]) => id === theme?.appearance)?.[1] ?? (theme?.appearance === 'custom' ? 'Custom' : 'System')
@@ -61,11 +64,27 @@ export function Settings({ session, onTheme, onDisconnect, onPreview, onProjects
     <ScrollViewContent layout={{ paddingHorizontal: 16, paddingBottom: 40 }}>
       <Group title="Computer">
         <Card>
-          <CardRow icon="laptop" title={hostName(session)} detail={address} trailing={null} onTap={() => {}} />
+          <CardRow icon="laptop" iconColor={online ? palette.ok : palette.muted} title={hostName(session)} detail={address}
+            trailing={<Badge text={online ? 'Connected' : 'Offline'} tone={online ? 'ok' : 'muted'} />} onTap={() => {}} />
           <CardRow icon="folder" title="Workspaces and folders" onTap={onProjects} />
           <CardRow icon="refresh" title="Reconnect" onTap={() => session.store.invalidate('all')} />
         </Card>
       </Group>
+      {agents.length > 0 && <Group title="Agent for new conversations" note="Each agent remembers its own model, reasoning and mode.">
+        <Card>
+          {agents.map(item => <Press key={item.id} onTap={() => onAgent?.(item)} radius={0} shrink={1}
+            layout={{ flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 13, minHeight: 56 }}>
+            <AgentAvatar size={30} />
+            <View layout={{ flex: 1, gap: 1 }}>
+              <T size={15} lines={1}>{item.name}</T>
+              {item.config?.model ? <T size={12} lines={1} color={palette.muted}>
+                {item.config.models?.find(model => model.id === item.config?.model)?.name ?? item.config.model}
+              </T> : null}
+            </View>
+            {item.id === agent?.id ? <Icon name="check" size={18} color={palette.accent} /> : null}
+          </Press>)}
+        </Card>
+      </Group>}
       <Group title="Appearance" note="Themes are shared with Vibe on your computer.">
         <Card>
           <CardRow icon="pencil" title="Theme" detail={appearance}

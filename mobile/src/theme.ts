@@ -16,7 +16,16 @@ export interface Palette {
   accent: number
   danger: number
   ok: number
+  /** Amber, for warnings and modified files. */
+  warn: number
+  /** Purple, for agent activity and merged things. */
+  purple: number
+  /** Code blocks and terminal-ish surfaces. */
+  code: number
 }
+
+/** The same color at another opacity (0–255). */
+export const alpha = (color: number, a: number) => ((color - (color & 0xff)) + Math.max(0, Math.min(255, Math.round(a)))) >>> 0
 
 const light: Palette = {
   dark: false,
@@ -29,8 +38,11 @@ const light: Palette = {
   hover: 0xf2f2f4ff,
   line: 0xe8e8ebff,
   accent: 0x4a6cf7ff,
-  danger: 0xc0392bff,
-  ok: 0x34c759ff,
+  danger: 0xcf222eff,
+  ok: 0x1a7f37ff,
+  warn: 0x9a6700ff,
+  purple: 0x8250dfff,
+  code: 0xf6f8faff,
 }
 
 const dark: Palette = {
@@ -44,8 +56,11 @@ const dark: Palette = {
   hover: 0x252528ff,
   line: 0x2a2a2dff,
   accent: 0x7b93ffff,
-  danger: 0xff6b5eff,
-  ok: 0x30d158ff,
+  danger: 0xff7b72ff,
+  ok: 0x3fb950ff,
+  warn: 0xd29922ff,
+  purple: 0xbc8cffff,
+  code: 0x141416ff,
 }
 
 export interface HostTheme {
@@ -73,6 +88,8 @@ function customPalette(p: NonNullable<HostTheme['palette']>, isDark: boolean): P
     body: map(0x3a3a3c), muted: map(0x8a8a8e), faint: map(0xc7c7cc),
     hover: map(0xf2f2f4), line: map(0xe8e8eb), accent: (p.accent * 256 + 255) >>> 0,
     danger: isDark ? dark.danger : light.danger, ok: isDark ? dark.ok : light.ok,
+    warn: isDark ? dark.warn : light.warn, purple: isDark ? dark.purple : light.purple,
+    code: map(isDark ? 0xf0f0f2 : 0xf6f8fa),
   }
 }
 

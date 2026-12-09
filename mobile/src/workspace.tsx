@@ -5,8 +5,8 @@ import { VibeStore } from 'app-vibestore'
 import { HostError } from './host'
 import type { Agent, ConfigKind, Hello, HistoryItem, Project } from './host'
 import { useOnline } from './store'
-import { usePalette } from './theme'
-import { Appear, GlassButton, GlassPill, plain, Menu, Pill, PillIcon, Press, T, useSheet, type MenuSection } from './ui'
+import { alpha, usePalette } from './theme'
+import { Appear, EdgeSwipe, GlassButton, GlassPill, Header, Icon, plain, Menu, Pill, PillIcon, Press, T, useSheet, type MenuSection } from './ui'
 import { Terminal } from './terminal'
 import { Home } from './home'
 import { Settings, ThemeSettings } from './settings'
@@ -70,6 +70,7 @@ export function Workspace({ session, onDisconnect, onPreview, onTint }: {
   const [agentId, setAgentId] = useState(() => remembered('agent'))
   const agent = agents.find(item => item.id === agentId) ?? agents[0]
   const [error, setError] = useState('')
+  const [fileTarget, setFileTarget] = useState<string>()
   const report = useCallback((text: string) => setError(text), [])
   // A new conversation's first message waits here until its agent is ready,
   // so leaving the screen doesn't lose it.
@@ -141,7 +142,7 @@ export function Workspace({ session, onDisconnect, onPreview, onTint }: {
     switch (name) {
       case 'new': return newChat()
       case 'history': return go('history')
-      case 'files': return go('files')
+      case 'files': setFileTarget(undefined); return go('files')
       case 'changes': return go('changes')
       case 'terminal': return project ? openTerminal(project) : undefined
       case 'browser': return go('previews')
@@ -150,15 +151,38 @@ export function Workspace({ session, onDisconnect, onPreview, onTint }: {
     }
   }
 
-  const banner = error ? <Press onTap={() => setError('')} layout={{ paddingHorizontal: 20, minHeight: 32 }}>
-    <T size={13} color={palette.danger}>{error}</T>
-  </Press> : null
+  // Errors float in as a toast and leave on their own.
+  useEffect(() => {
+    if (!error) return
+    const timer = setTimeout(() => setError(''), 6000)
+    return () => clearTimeout(timer)
+  }, [error])
+  const toast = error ? <View key={error} layout={{ position: 'absolute', top: 6, left: 14, right: 14 }}>
+    <Appear from={{ x: 0, y: -14 }} duration={0.38}>
+      <Press onTap={() => setError('')} radius={18} shrink={0.98} background={palette.dark ? palette.card : palette.bg}
+        layout={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 14, paddingVertical: 12 }}>
+        <Icon name="xCircle" size={18} color={palette.danger} />
+        <View layout={{ flex: 1 }}><T size={14} color={palette.ink}>{error}</T></View>
+        <Icon name="close" size={14} color={palette.muted} />
+      </Press>
+    </Appear>
+  </View> : null
+  const notices = <>
+    {outdated && <View layout={{ marginHorizontal: 16, marginBottom: 6, padding: 10, flexDirection: 'row', gap: 8, alignItems: 'center' }}
+      style={{ background: alpha(palette.warn, 0x1c), cornerRadius: 12 }}>
+      <Icon name="refresh" size={14} color={palette.warn} />
+      <View layout={{ flex: 1 }}><T size={12} color={palette.warn}>Vibe on your computer is older than this app. Update and reopen it for branches, models and the terminal.</T></View>
+    </View>}
+    {!online && <View layout={{ marginHorizontal: 16, marginBottom: 6, paddingHorizontal: 12, paddingVertical: 8, flexDirection: 'row', gap: 8, alignItems: 'center' }}
+      style={{ background: palette.card, cornerRadius: 12 }}>
+      <View layout={{ width: 7, height: 7 }} style={{ background: palette.faint, cornerRadius: 3.5 }} />
+      <View layout={{ flex: 1 }}><T size={12} color={palette.muted} lines={2}>{`Offline · showing saved data${networkError ? `. ${networkError}` : ''}`}</T></View>
+    </View>}
+  </>
+  const overlayView = overlay && <OverlayView overlay={overlay} onClose={() => setOverlay(undefined)} />
 
   if (screen === 'home' || (projectList && !project && screen !== 'theme' && screen !== 'settings')) return <View layout={{ flex: 1 }}>
-    {outdated && <View layout={{ paddingHorizontal: 20, paddingVertical: 6 }}>
-      <T size={12} color={palette.danger}>Vibe on your computer is older than this app. Rebuild and reopen Vibe to get branches, models and the terminal.</T>
-    </View>}
-    {banner}
+    {notices}
     <Appear key="home" layout={{ flex: 1 }} from={{ x: -16, y: 0 }}>
       <Home session={session} projects={projects} live={live ?? []} terminal={!!projectList?.terminal} online={online}
         current={project}
@@ -167,68 +191,58 @@ export function Workspace({ session, onDisconnect, onPreview, onTint }: {
         onHistory={next => { selectProject(next.id); go('history') }}
         onSettings={() => go('settings')} onMenu={showMenu} />
     </Appear>
-    {overlay && <OverlayView overlay={overlay} onClose={() => setOverlay(undefined)} />}
+    {toast}
+    {overlayView}
   </View>
 
   if (screen === 'terminal' && project) return <View layout={{ flex: 1 }}>
-    {error ? <Press onTap={() => setError('')} layout={{ paddingHorizontal: 20, minHeight: 32 }}>
-      <T size={13} color={palette.danger}>{error}</T>
-    </Press> : null}
-    <Appear layout={{ flex: 1 }} from={{ x: 0, y: 24 }}>
-      <Terminal key={`${project.id}:${shellId ?? ''}`} session={session} project={project} initialShell={shellId}
-        onBack={back} onError={report} onMenu={showMenu} onAsk={ask} />
-    </Appear>
-    {overlay && <OverlayView overlay={overlay} onClose={() => setOverlay(undefined)} />}
+    <EdgeSwipe key="terminal" onBack={back}>
+      <Appear layout={{ flex: 1 }} from={{ x: 0, y: 24 }}>
+        <Terminal key={`${project.id}:${shellId ?? ''}`} session={session} project={project} initialShell={shellId}
+          onBack={back} onError={report} onMenu={showMenu} onAsk={ask} />
+      </Appear>
+    </EdgeSwipe>
+    {toast}
+    {overlayView}
   </View>
 
+  const subtitle = project ? [project.label ?? project.name, project.branch].filter(Boolean).join(' · ') : undefined
+  const pushed = screen !== 'chat'
   return <View layout={{ flex: 1 }}>
-    {screen === 'chat'
-      ? <View layout={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, height: 60, gap: 10 }}>
-        <GlassButton name="chevronLeft" onTap={home} />
-        <Press onTap={() => go('projects')} layout={{ flex: 1, alignItems: 'center' }}>
-          <T size={16} weight="semibold" color={palette.ink} lines={1}>{project?.label ?? project?.name ?? 'Loading…'}</T>
-          {project?.branch ? <T size={12} color={palette.muted} lines={1}>{project.branch}</T> : null}
-        </Press>
-        <GlassPill>
-          <PillIcon name="history" onTap={() => go('history')} color={waiting ? palette.accent : undefined} />
-          <PillIcon name="compose" onTap={newChat} />
-        </GlassPill>
-      </View>
-      : <View layout={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, height: 60, gap: 12 }}>
-        <GlassButton name="chevronLeft" onTap={back} />
-        <View layout={{ flex: 1 }}><T size={17} weight="semibold" lines={1}>{screen === 'transcript' ? transcript?.title ?? titles.transcript : titles[screen]}</T></View>
-      </View>}
-
-    {outdated && <View layout={{ paddingHorizontal: 20, paddingVertical: 6 }} style={{ background: palette.hover }}>
-      <T size={12} color={palette.danger}>Vibe on your computer is older than this app. Rebuild and reopen Vibe to get branches, models and the terminal.</T>
-    </View>}
-    {!online && <View layout={{ paddingHorizontal: 20, paddingVertical: 6 }} style={{ background: palette.hover }}>
-      <T size={12} color={palette.muted}>{`Offline, showing saved data. ${networkError}`}</T>
-    </View>}
-    {banner}
-
-    {/* Each screen eases in: pushed screens from the right, the chat in place. */}
-    <Appear key={screen === 'chat' ? `chat:${project?.id}:${chatId ?? 'new'}` : screen} layout={{ flex: 1 }}
-      from={screen === 'chat' ? { x: 0, y: 6 } : { x: 28, y: 0 }}>
-    {screen === 'theme' ? <ThemeSettings session={session} onAsk={ask} onError={report} />
-      : screen === 'settings' ? <Settings session={session} onTheme={() => go('theme')} onDisconnect={onDisconnect}
-        onPreview={session.preview ? undefined : onPreview} onProjects={() => go('projects')} />
-      : !project ? <Empty text="Loading…" />
-      : screen === 'projects' ? <Projects projects={projects} current={project} onPick={pickProject} onDisconnect={onDisconnect} onPreview={session.preview ? undefined : onPreview} onTheme={() => go('theme')} />
-        : screen === 'history' ? <History session={session} projects={projects} project={project} chatId={chatId} live={live ?? []}
-          onNew={newChat} onProjects={() => go('projects')} onOpen={openChat} onTranscript={(item, id) => { setProjectId(id); remember('project', id); setTranscript(item); go('transcript') }} />
-          : screen === 'transcript' && transcript ? <Transcript session={session} project={project} item={transcript}
-            agent={agent} onOpen={id => openChat({ id })} onError={report} />
-            : screen === 'changes' ? <GitChanges session={session} project={project} />
-              : screen === 'files' ? <Files session={session} project={project} onError={report} />
-              : screen === 'previews' ? <Previews session={session} project={project} onError={report} />
-                  : <Conversation key={`${project.id}:${chatId ?? 'new'}`} session={session} project={project}
-                    chatId={chatId} onChat={setChatId} agents={agents} agent={agent} onAgent={pickAgent}
-                    picks={picks} onPick={pick} projects={projects} onOpenProject={id => void openProject(id)}
-                    onMenu={showMenu} onAsk={ask}
-                    queued={queued.current} onAction={runAction} onError={report} />}
-    </Appear>
-    {overlay && <OverlayView overlay={overlay} onClose={() => setOverlay(undefined)} />}
+    <EdgeSwipe key={screen === 'chat' ? `chat:${project?.id}:${chatId ?? 'new'}` : screen} onBack={screen === 'chat' ? home : back}>
+      {pushed && <Header title={screen === 'transcript' ? 'Saved conversation' : titles[screen]}
+        subtitle={['files', 'changes', 'previews'].includes(screen) ? subtitle : undefined} onBack={back}
+        trailing={screen === 'files' || screen === 'changes'
+          ? <GlassPill>
+            <PillIcon name="folder" active={screen === 'files'} onTap={() => { setFileTarget(undefined); go('files') }} />
+            <PillIcon name="diff" active={screen === 'changes'} onTap={() => go('changes')} />
+          </GlassPill>
+          : screen === 'history' ? <GlassButton name="compose" size={42} onTap={newChat} /> : undefined} />}
+      {notices}
+      {/* Each screen eases in: pushed screens from the right, the chat in place. */}
+      <Appear key={screen === 'chat' ? `chat:${project?.id}:${chatId ?? 'new'}` : `${screen}:${fileTarget ?? ''}`} layout={{ flex: 1 }}
+        from={screen === 'chat' ? { x: 0, y: 8 } : { x: 28, y: 0 }}>
+      {screen === 'theme' ? <ThemeSettings session={session} onAsk={ask} onError={report} />
+        : screen === 'settings' ? <Settings session={session} onTheme={() => go('theme')} onDisconnect={onDisconnect}
+          onPreview={session.preview ? undefined : onPreview} onProjects={() => go('projects')} agents={agents} agent={agent} onAgent={pickAgent} />
+        : !project ? <Empty text="Loading…" />
+        : screen === 'projects' ? <Projects projects={projects} current={project} onPick={pickProject} onDisconnect={onDisconnect} onPreview={session.preview ? undefined : onPreview} onTheme={() => go('theme')} />
+          : screen === 'history' ? <History session={session} projects={projects} project={project} chatId={chatId} live={live ?? []}
+            onNew={newChat} onProjects={() => go('projects')} onOpen={openChat} onTranscript={(item, id) => { setProjectId(id); remember('project', id); setTranscript(item); go('transcript') }} />
+            : screen === 'transcript' && transcript ? <Transcript session={session} project={project} item={transcript}
+              agent={agent} onOpen={id => openChat({ id })} onError={report} />
+              : screen === 'changes' ? <GitChanges session={session} project={project} onOpenFile={path => { setFileTarget(path); go('files') }} />
+                : screen === 'files' ? <Files key={fileTarget ?? ''} session={session} project={project} onError={report} initialFile={fileTarget} />
+                : screen === 'previews' ? <Previews session={session} project={project} onError={report} />
+                    : <Conversation key={`${project.id}:${chatId ?? 'new'}`} session={session} project={project}
+                      chatId={chatId} onChat={setChatId} agents={agents} agent={agent} onAgent={pickAgent}
+                      picks={picks} onPick={pick} projects={projects} onOpenProject={id => void openProject(id)}
+                      onMenu={showMenu} onAsk={ask} onHome={home} onNew={newChat} waiting={waiting}
+                      queued={queued.current} onAction={runAction} onError={report} />}
+      </Appear>
+    </EdgeSwipe>
+    {toast}
+    {overlayView}
   </View>
 }
 
@@ -253,19 +267,20 @@ function Ask({ title, placeholder, action, multiline, onSubmit, onClose }: {
     dismiss(() => onSubmit(value))
   }
   return <View layout={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, justifyContent: 'flex-end' }}>
-    <View ref={shade.bind} layout={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }} style={{ background: 0x00000040 }}>
-      <Press onTap={() => dismiss()} radius={0} layout={{ flex: 1 }}><View /></Press>
+    <View ref={shade.bind} layout={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }} style={{ background: 0x00000059 }}>
+      <Press onTap={() => dismiss()} radius={0} shrink={1} layout={{ flex: 1 }}><View /></Press>
     </View>
-    <View ref={sheet.bind} layout={{ margin: 10, padding: 16, gap: 12, borderWidth: 1 }}
-      style={{ background: palette.bg, cornerRadius: 22, borderColor: palette.line }}>
-      <T size={15} weight="semibold">{title}</T>
+    <View ref={sheet.bind} layout={{ margin: 8, padding: 18, gap: 14 }}
+      style={{ background: palette.dark ? palette.card : palette.bg, cornerRadius: 30, cornerCurve: 'continuous',
+        boxShadow: [{ offsetX: 0, offsetY: 10, blurRadius: 40, color: 0x00000033 }] }}>
+      <T size={17} weight="semibold">{title}</T>
       <TextInput ref={input} placeholder={placeholder} multiline={multiline}
-        layout={{ minHeight: multiline ? 80 : 44, maxHeight: 160, paddingHorizontal: 12, paddingVertical: 10 }}
-        style={{ background: palette.hover, cornerRadius: 12 }}
+        layout={{ minHeight: multiline ? 96 : 46, maxHeight: 180, paddingHorizontal: 14, paddingVertical: 11 }}
+        style={{ background: palette.hover, cornerRadius: 14 }}
         onTextChanged={change => { text.current = change.text }} />
-      <View layout={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
-        <Pill title="Cancel" onTap={() => dismiss()} />
-        <Pill primary title={action} onTap={submit} />
+      <View layout={{ flexDirection: 'row', gap: 10 }}>
+        <Pill large grow title="Cancel" onTap={() => dismiss()} />
+        <Pill large grow primary title={action} onTap={submit} />
       </View>
     </View>
   </View>

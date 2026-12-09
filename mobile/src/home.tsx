@@ -8,7 +8,8 @@ import { useQuery } from './store'
 import type { Store } from './store'
 import type { Host } from './host'
 import { usePalette } from './theme'
-import { Appear, Card, CardRow, Glass, GlassButton, GlassGroup, Icon, IconButton, PillIcon, Press, Pulse, T, type MenuSection } from './ui'
+import { Appear, Badge, Card, CardRow, Glass, GlassButton, GlassGroup, Icon, IconButton, IconTile, PillIcon, Press, Pulse, SkeletonList, T, type MenuSection } from './ui'
+import { alpha } from './theme'
 type Session = { api: Host; store: Store; preview?: boolean }
 
 const busy = (chat?: Chat) => !!chat && ['starting', 'opening', 'loading', 'working'].includes(chat.status)
@@ -78,10 +79,14 @@ export function Home({
   return <View layout={{ flex: 1 }}>
     <ScrollView layout={{ flex: 1 }} showsVerticalScrollIndicator={false}>
       <ScrollViewContent layout={{ paddingHorizontal: 16, paddingTop: 6, paddingBottom: 120, gap: 6 }}>
-        <View layout={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingLeft: 6, height: 52 }}>
-          <T size={20} display>VIBE</T>
-          <View layout={{ width: 7, height: 7 }} style={{ background: online ? palette.ok : palette.faint, cornerRadius: 3.5 }} />
-          <View layout={{ flex: 1 }} />
+        <View layout={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingLeft: 6, height: 64 }}>
+          <View layout={{ flex: 1, gap: 3 }}>
+            <T size={22} display>VIBE</T>
+            <View layout={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              {online ? <Pulse color={palette.ok} size={7} /> : <View layout={{ width: 7, height: 7 }} style={{ background: palette.faint, cornerRadius: 3.5 }} />}
+              <T size={13} color={palette.muted} lines={1}>{`${hostName(session)} · ${online ? 'Connected' : 'Offline'}`}</T>
+            </View>
+          </View>
           <GlassGroup spacing={14}>
             <GlassButton name="search" onTap={startSearch} />
             <GlassButton name="gear" onTap={onSettings} />
@@ -91,14 +96,12 @@ export function Home({
         {!projects.length && <Empty />}
 
         {attention.length > 0 && !needle && <Section title="Running now">
-          <Card>{attention.map(chat => <CardRow key={chat.id} icon="chat" iconColor={palette.accent}
+          <Card>{attention.map(chat => <CardRow key={chat.id} icon="sparkle" iconColor={palette.accent}
             title={chat.title || 'Untitled conversation'}
             detail={[chat.project_name, chat.pending_approvals.length ? 'Needs approval' : 'Working'].filter(Boolean).join(' · ')}
             trailing={chat.pending_approvals.length
-              ? <View layout={{ paddingHorizontal: 9, paddingVertical: 4 }} style={{ background: palette.accent, cornerRadius: 10 }}>
-                <T size={11} weight="semibold" color={0xffffffff}>Approve</T>
-              </View>
-              : <Pulse color={palette.accent} size={7} />}
+              ? <Badge text="Approve" solid icon="shield" />
+              : <Badge text="Working" />}
             onTap={() => onOpenChat(chat)} />)}</Card>
         </Section>}
 
@@ -129,10 +132,13 @@ export function Home({
           </Glass>
         </Appear>
         : <>
-          {terminal && fallback && <GlassButton name="terminal" size={48} onTap={() => onTerminal(fallback)} />}
+          {terminal && fallback && <GlassButton name="terminal" size={52} onTap={() => onTerminal(fallback)} />}
           <View layout={{ flex: 1 }} />
-          {fallback && <GlassButton name="compose" size={48} color={0xffffffff} tint={palette.accent}
-            onTap={() => onNewChat(fallback)} />}
+          {fallback && <Glass radius={26} tint={palette.accent} onTap={() => onNewChat(fallback)}
+            layout={{ height: 52, flexDirection: 'row', paddingHorizontal: 20, gap: 8 }}>
+            <Icon name="compose" size={19} color={0xffffffff} />
+            <T size={16} weight="semibold" color={0xffffffff}>New chat</T>
+          </Glass>}
         </>}
     </View>
   </View>
@@ -200,7 +206,7 @@ function Workspace({
       const running = live.find(chat => chat.id === item.id)
       return <CardRow key={`c:${item.id}`} icon="chat" title={item.title || 'Untitled conversation'}
         detail={[ago(item.updated), item.agent].filter(Boolean).join(' · ') || undefined}
-        trailing={running && busy(running) ? <Pulse color={palette.accent} size={7} /> : undefined}
+        trailing={running?.pending_approvals.length ? <Badge text="Approve" solid /> : running && busy(running) ? <Pulse color={palette.accent} size={7} /> : undefined}
         onTap={() => item.kind === 'chat' ? onOpenChat({ id: item.id, project: project.id }) : onTranscript(item, project.id)} />
     }),
     ...(shells ?? []).map((shell, index) => <CardRow key={`t:${shell.id}`} icon="terminal" iconColor={0x5fd38dff}
@@ -215,7 +221,8 @@ function Workspace({
     <View layout={{ flexDirection: 'row', alignItems: 'center' }}>
       <Press onTap={() => setExpanded(!expanded)} radius={10}
         layout={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8, paddingLeft: 6, minHeight: 36 }}>
-        <View layout={{ flexShrink: 1 }}><T size={14} weight="semibold" color={palette.body} lines={1}>{title}</T></View>
+        <IconTile name={tree ? 'branch' : 'folder'} size={24} color={palette.accent} background={alpha(palette.accent, 0x1a)} />
+        <View layout={{ flexShrink: 1 }}><T size={15} weight="semibold" color={palette.ink} lines={1}>{title}</T></View>
         {detail ? <View layout={{ flexShrink: 1 }}><T size={12} color={palette.faint} lines={1}>{detail}</T></View> : null}
         <View layout={{ flex: 1 }} />
       </Press>
@@ -226,9 +233,7 @@ function Workspace({
     </View>
     {shown && <Appear from={{ x: 0, y: -6 }} duration={0.35}>
       {history === undefined && !shells
-        ? <View layout={{ height: 54, paddingHorizontal: 16, justifyContent: 'center' }} style={{ background: palette.card, cornerRadius: 18 }}>
-          <T size={13} color={palette.muted}>Loading…</T>
-        </View>
+        ? <SkeletonList rows={2} />
         : rows.length
           ? <Card>{rows}</Card>
           : <Card><CardRow icon="compose" title="Start a conversation" detail="Nothing here yet" onTap={() => onNewChat(project)} /></Card>}
