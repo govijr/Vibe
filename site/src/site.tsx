@@ -66,7 +66,8 @@ export function useReveal() {
 }
 
 export function PlatformIcon({ name, className = 'platform-icon' }: { name: 'mac' | 'windows' | 'linux'; className?: string }) {
-  if (name === 'linux') return <img className={className} src="/linux.svg" alt="" />
+  // Masked so the logo takes the text colour, whatever palette the page is in.
+  if (name === 'linux') return <span className={`inline-block bg-current [mask:url('/linux.svg')_center/contain_no-repeat] ${className}`} aria-hidden="true" />
   return (
     <svg className={className} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
       {name === 'windows' ? <path d="M3 3h8.5v8.5H3zM12.5 3H21v8.5h-8.5zM3 12.5h8.5V21H3zM12.5 12.5H21V21h-8.5z" /> : (

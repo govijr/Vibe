@@ -1,6 +1,5 @@
 // Cloudflare Worker for the gx site: serves the built site from dist/ and
-// handles the waitlist and invite APIs. wrangler.jsonc routes /api/* here first; every
-// other path goes straight to the static assets.
+// handles APIs and makes social image URLs absolute for the serving domain.
 import { handleInvite, handlePublicDownload } from '../api/invite'
 import { handleWaitlist } from '../api/waitlist'
 
@@ -25,6 +24,16 @@ export default {
       return handleInvite(req, { secret: env.INVITE_SECRET, blocked: env.INVITE_BLOCKED })
     }
     if (pathname.startsWith('/api/')) return new Response('Not found', { status: 404 })
-    return env.ASSETS.fetch(req)
+    const response = await env.ASSETS.fetch(req)
+    if (!response.headers.get('content-type')?.includes('text/html')) return response
+    const origin = new URL(req.url).origin
+    return new HTMLRewriter()
+      .on('meta[property="og:image"], meta[name="twitter:image"]', {
+        element(element) { element.setAttribute('content', `${origin}/og-image.png`) },
+      })
+      .on('meta[property="og:url"]', {
+        element(element) { element.setAttribute('content', `${origin}/`) },
+      })
+      .transform(response)
   },
 }
