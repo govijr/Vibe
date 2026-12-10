@@ -214,23 +214,23 @@ mod tests {
         use alacritty_terminal::{event::WindowSize, tty};
         let dir = std::env::temp_dir().canonicalize().unwrap();
         let opts = tty::Options {
-            shell: Some(tty::Shell::new("/bin/sh".into(), vec!["-c".into(), "sleep 5".into()])),
+            shell: Some(tty::Shell::new("/bin/sh".into(), vec!["-c".into(), "exec sleep 5".into()])),
             working_directory: Some(dir.clone()),
             ..Default::default()
         };
         let pty = tty::new(&opts, WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 }, 0).unwrap();
         let pid = pty.child().id() as i32;
-        // The shell may still be starting.
+        // Wait for the shell to replace itself with sleep.
         let mut front = None;
         for _ in 0..50 {
             front = super::front(pid);
-            if front.as_ref().is_some_and(|f| f.name == "sleep" || f.name == "sh") {
+            if front.as_ref().is_some_and(|f| f.name == "sleep") {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let front = front.expect("no foreground process");
-        assert!(front.name == "sleep" || front.name == "sh", "{front:?}");
+        assert_eq!(front.name, "sleep", "{front:?}");
         assert_eq!(front.cwd.as_deref(), Some(dir.as_path()));
         assert_eq!(super::sys::foreground_group(pid).map(|g| g > 0), Some(true));
     }

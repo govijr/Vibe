@@ -23,14 +23,22 @@ mod link_tests {
 
     #[test]
     fn resolves_local_targets_and_keeps_web_links_separate() {
-        let base = Path::new("/work/project");
-        for (target, expected) in [
+        #[cfg(unix)]
+        let (base, cases) = (Path::new("/work/project"), [
             ("assets/my%20font.ttf", "/work/project/assets/my font.ttf"),
             ("../image.png#preview", "/work/image.png"),
             ("sandbox:/tmp/result.mp4", "/tmp/result.mp4"),
             ("file:///tmp/my%20file.txt", "/tmp/my file.txt"),
-        ] {
-            assert_eq!(file_link_path(target, base).as_deref(), Some(Path::new(expected)));
+        ]);
+        #[cfg(windows)]
+        let (base, cases) = (Path::new(r"C:\work\project"), [
+            ("assets/my%20font.ttf", r"C:\work\project\assets\my font.ttf"),
+            ("../image.png#preview", r"C:\work\image.png"),
+            ("sandbox:file:///C:/tmp/result.mp4", r"C:\tmp\result.mp4"),
+            ("file:///C:/tmp/my%20file.txt", r"C:\tmp\my file.txt"),
+        ]);
+        for (target, expected) in cases {
+            assert_eq!(file_link_path(target, base).as_deref(), Some(Path::new(expected)), "{target}");
         }
         for target in ["https://example.com/a", "mailto:a@example.com", "#section", "//server/share"] {
             assert!(file_link_path(target, base).is_none(), "{target}");
@@ -41,9 +49,9 @@ mod link_tests {
 impl Gx {
     // ---------- rendering: turn ----------
 
-    pub(crate) fn render_turn(&self, t: usize, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_turn(&self, t: usize, prompt_width: f32, canvas_height: f32, fit_height: f32, cx: &mut Context<Self>) -> AnyElement {
         let turn = &self.conv.turns[t];
-        let mut col = div().flex().flex_col().gap_5();
+        let mut col = div().flex().flex_col().items_center().gap_5();
         let group: SharedString = format!("prompt-{t}").into();
         let edit = div()
             .id(ElementId::NamedInteger("edit-prompt".into(), t as u64))
@@ -162,7 +170,11 @@ impl Gx {
             col = col.child(self.render_turn_actions(t, cx));
         }
         if t + 1 == self.conv.turns.len() && !turn.running {
-            col = col.child(row(self.render_input(cx), None));
+            col = if canvas_height > 0. {
+                col.child(self.render_empty(prompt_width, canvas_height, fit_height, cx))
+            } else {
+                col.child(div().w(px(prompt_width)).max_w_full().child(self.render_input(prompt_width, 0., fit_height, cx)))
+            };
         }
         col.into_any_element()
     }
