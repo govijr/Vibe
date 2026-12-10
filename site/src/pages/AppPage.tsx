@@ -77,9 +77,12 @@ export default function AppPage() {
           [&_a]:text-ink [&_a]:no-underline [&_a:hover]:text-accent [&_a:focus-visible]:outline-2 
           [&_a:focus-visible]:outline-offset-4 [&_button:hover]:text-accent" aria-label="Main navigation">
             {/* <a href="#top">App</a> */}
-            <a href="#demos">Demos</a>
+            <a href="https://github.com/govijr/vibe">Star</a>
+            <a href="https://github.com/govijr/vibe">Fork</a>
             <a href="#downloads">Download</a>
-            <button className="mt-1 border-0 bg-transparent p-0 text-ink focus-visible:outline-2 focus-visible:outline-offset-4 min-[901px]:mt-3" type="button" aria-label="Change color palette" onClick={() => setPalette(randomPalette())}>↪↩</button>
+            <button className="mt-1 border-0 bg-transparent p-0 text-ink focus-visible:outline-2 focus-visible:outline-offset-4 min-[901px]:mt-3" type="button" aria-label="Change color palette" onClick={() => setPalette(randomPalette())}>
+            ⌘
+            </button>
           </nav>
           <div className="flex flex-col items-start px-6 pt-40 pb-12 min-[901px]:px-[clamp(32px,5vw,80px)] min-[901px]:pt-16 min-[901px]:pb-16">
           {/* <span className="vibe-hero-brand" aria-hidden="true">vibe</span> */}
@@ -117,12 +120,13 @@ export default function AppPage() {
           <figure className="min-w-0 px-6 min-[901px]:px-[clamp(32px,5vw,80px)]">
             <video
               className="block h-auto w-full rounded-xl border border-rule"
-              src="/plain-app-demo-without-bg.mp4"
-              poster="/shots/plain-app-demo-poster.jpg"
+              src="/hero.mp4"
+              poster="/shots/hero.png"
               autoPlay muted loop playsInline preload="metadata"
               width={3344} height={2160}
               aria-label="vibe with a code editor, terminals, git changes, a browser and an agent in one window"
             />
+            {/* <img src='/image.png'/> */}
           </figure>
         </header>
 
