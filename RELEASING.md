@@ -1,13 +1,13 @@
 # Releasing gx
 
-gx is open source under the GNU General Public License v3.0 or later. Installers and update feeds are published
+gx is open source under the MIT License. Installers and update feeds are published
 in this repository’s GitHub Releases.
 
 ## Updates
 
 gx updates itself on macOS, Windows and Linux (AppImage) through
 [Velopack](https://velopack.io). Installed builds check the GitHub Releases of
-`govijr/agent-phone-v2` when gx opens and every 6 hours. If a check fails, gx tries
+`govijr/Vibe` when gx opens and every 6 hours. If a check fails, gx tries
 again 5 minutes later. A newer version shows a notice in the window's bottom right
 corner: **Update** downloads it, then **Restart** installs it. A downloaded update
 is otherwise applied the next time gx starts. Closing the notice hides that version
@@ -39,7 +39,7 @@ privatizing the old repository before that prevents those copies from updating.
 
 ## One-time setup
 
-Make `govijr/agent-phone-v2` public before publishing a release. The workflow uses
+Make `govijr/Vibe` public before publishing a release. The workflow uses
 the built-in `GITHUB_TOKEN` with `contents: write` for the release job; no separate
 release repository token is needed. Configure the macOS signing secrets below.
 
@@ -61,7 +61,7 @@ The **Desktop builds** workflow then:
   staples the DMG and checks it with Gatekeeper (`spctl`);
 - downloads the previous release per channel so `vpk` can build delta updates;
 - runs `vpk upload github --merge --publish` for every channel into one
-  **published** release in `govijr/agent-phone-v2`, then attaches the DMGs, `.deb`,
+  **published** release in `govijr/Vibe`, then attaches the DMGs, `.deb`,
   tarballs and checksums.
 
 Every desktop job must pass for the release job to run.

@@ -11,7 +11,7 @@
 //
 // Like api/waitlist.ts: served by worker/index.ts, and by vite.config.ts in dev.
 
-const RELEASES = 'https://github.com/govijr/agent-phone-v2/releases'
+const RELEASES = 'https://github.com/govijr/Vibe/releases'
 const COOKIE = '__Host-gx-invite'
 const SESSION_SECONDS = 30 * 24 * 60 * 60
 const VERSION_CACHE_MS = 5 * 60 * 1000

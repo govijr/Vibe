@@ -5,7 +5,7 @@ get a pull request merged.
 
 ## Before you start
 
-- **Bugs:** search the [existing issues](https://github.com/govijr/agent-phone-v2/issues)
+- **Bugs:** search the [existing issues](https://github.com/govijr/Vibe/issues)
   first, then open one with the bug template. Include your OS, Vibe version
   (**About Vibe**), the agent you use, and steps to reproduce.
 - **Features and larger changes:** open an issue or discussion before you write code, so
@@ -16,8 +16,8 @@ get a pull request merged.
 ## Development setup
 
 ```sh
-git clone https://github.com/govijr/agent-phone-v2.git
-cd agent-phone-v2
+git clone https://github.com/govijr/Vibe.git
+cd Vibe
 cargo run
 ```
 
@@ -64,7 +64,7 @@ explain the *why* in the body when it isn't obvious.
 
 ## Licensing of contributions
 
-Vibe is licensed under the [GNU General Public License v3.0 or later](LICENSE). By
+Vibe is licensed under the [MIT License](LICENSE). By
 submitting a contribution, you agree that it is licensed under the same terms and that
 you have the right to submit it.
 

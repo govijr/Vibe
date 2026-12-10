@@ -6,7 +6,7 @@ your phone. We take security reports seriously.
 ## Reporting a vulnerability
 
 **Don't open a public issue.** Report the vulnerability privately through
-[GitHub's private vulnerability reporting](https://github.com/govijr/agent-phone-v2/security/advisories/new).
+[GitHub's private vulnerability reporting](https://github.com/govijr/Vibe/security/advisories/new).
 
 Please include:
 

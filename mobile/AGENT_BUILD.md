@@ -1,6 +1,6 @@
 Build the Vibe phone app from source and install it on my phone. It isn't published to the App Store or Play Store, so a build on this computer is the only way to get it. Work through these steps, tell me what you're doing as you go, and stop to ask me whenever a step needs my decision or my hands.
 
-1. Find the source. The app lives in the `mobile/` folder of the Vibe repository (https://github.com/govijr/agent-phone-v2). If the current workspace is that repository, use it. Otherwise ask me where my copy is, or offer to clone it into a folder I choose.
+1. Find the source. The app lives in the `mobile/` folder of the Vibe repository (https://github.com/govijr/Vibe). If the current workspace is that repository, use it. Otherwise ask me where my copy is, or offer to clone it into a folder I choose.
 
 2. Ask me which phone: iPhone or Android. iPhone builds need a Mac.
 
