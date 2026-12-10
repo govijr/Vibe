@@ -160,7 +160,8 @@ def macos(binary, output, version, arch, legal, *, strip_symbols, with_updater=T
     resources.mkdir(parents=True)
     for path in legal:
         copy(path, resources / path.name)
-    icon = resources / "Vibe.icns"
+    # Give each release a fresh resource path so macOS can refresh a cached icon.
+    icon = resources / f"Vibe-{version}.icns"
     with tempfile.TemporaryDirectory(suffix=".iconset", dir=output) as temp:
         iconset = Path(temp)
         for size in [16, 32, 128, 256, 512]:
@@ -171,7 +172,7 @@ def macos(binary, output, version, arch, legal, *, strip_symbols, with_updater=T
     info = {
         "CFBundleName": "Vibe", "CFBundleDisplayName": "Vibe",
         "CFBundleIdentifier": APP_ID, "CFBundleExecutable": "gx",
-        "CFBundleIconFile": "Vibe.icns", "CFBundlePackageType": "APPL",
+        "CFBundleIconFile": icon.name, "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": version, "CFBundleVersion": version,
         "LSMinimumSystemVersion": "13.0", "NSHighResolutionCapable": True,
         "NSPrincipalClass": "NSApplication",
