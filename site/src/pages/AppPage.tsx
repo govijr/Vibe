@@ -76,10 +76,9 @@ export default function AppPage() {
           min-[901px]:top-[clamp(32px,5vw,80px)] min-[901px]:right-[clamp(32px,5vw,80px)] min-[901px]:gap-2 min-[901px]:rounded-none min-[901px]:bg-transparent min-[901px]:p-0 min-[901px]:shadow-none
           [&_a]:text-ink [&_a]:no-underline [&_a:hover]:text-accent [&_a:focus-visible]:outline-2 
           [&_a:focus-visible]:outline-offset-4 [&_button:hover]:text-accent" aria-label="Main navigation">
-            <a href="#top">App</a>
+            {/* <a href="#top">App</a> */}
             <a href="#demos">Demos</a>
             <a href="#downloads">Download</a>
-            
             <button className="mt-1 border-0 bg-transparent p-0 text-ink focus-visible:outline-2 focus-visible:outline-offset-4 min-[901px]:mt-3" type="button" aria-label="Change color palette" onClick={() => setPalette(randomPalette())}>↪↩</button>
           </nav>
           <div className="flex flex-col items-start px-6 pt-40 pb-12 min-[901px]:px-[clamp(32px,5vw,80px)] min-[901px]:pt-16 min-[901px]:pb-16">
@@ -103,7 +102,7 @@ export default function AppPage() {
             <a className="inline-flex items-center gap-[14px] rounded-full bg-ink px-5 py-[13px] text-base leading-none font-medium text-paper no-underline hover:bg-accent hover:text-paper focus-visible:outline-2 focus-visible:outline-offset-5" href="#downloads">
             Download
           </a>
-            <a className="inline-flex items-center gap-2 rounded-full bg-well px-5 py-[13px] text-base leading-none font-medium text-ink no-underline hover:text-accent focus-visible:outline-2 focus-visible:outline-offset-5" href="https://github.com/govijr/agent-phone-v2">
+            <a className="inline-flex items-center gap-2 rounded-full bg-well px-5 py-[13px] text-base leading-none font-medium text-ink no-underline hover:text-accent focus-visible:outline-2 focus-visible:outline-offset-5" href="https://github.com/govijr/vibe">
               <svg className="size-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .75a11.25 11.25 0 0 0-3.56 21.92c.56.1.77-.24.77-.54v-2.1c-3.13.68-3.79-1.33-3.79-1.33-.51-1.3-1.25-1.65-1.25-1.65-1.02-.7.08-.69.08-.69 1.13.08 1.73 1.16 1.73 1.16 1 1.72 2.63 1.22 3.27.93.1-.73.39-1.22.71-1.5-2.5-.28-5.13-1.25-5.13-5.56 0-1.23.44-2.24 1.16-3.03-.12-.28-.5-1.43.11-2.98 0 0 .95-.3 3.1 1.16a10.8 10.8 0 0 1 5.64 0c2.15-1.46 3.09-1.16 3.09-1.16.62 1.55.23 2.7.11 2.98.72.79 1.16 1.8 1.16 3.03 0 4.32-2.64 5.27-5.15 5.55.4.35.76 1.02.76 2.08v3.1c0 .3.2.65.78.54A11.25 11.25 0 0 0 12 .75Z" /></svg>
               GitHub
             </a>
@@ -171,7 +170,7 @@ export default function AppPage() {
                 <p>Make room for your next idea.</p>
               </div>
               <div className="flex flex-wrap items-center gap-2.5 [&_a]:whitespace-nowrap [&_a]:rounded-full [&_a]:bg-well [&_a]:px-5 [&_a]:py-[11px] [&_a]:text-lg [&_a]:text-ink [&_a]:no-underline [&_a:hover]:opacity-80 [&_a:last-child]:bg-ink [&_a:last-child]:text-paper">
-                <a href="https://github.com/govijr/agent-phone-v2">GitHub</a>
+                <a href="https://github.com/govijr/vibe">GitHub</a>
                 <a href="#downloads">↓ Download</a>
               </div>
             </div> */}
@@ -179,7 +178,7 @@ export default function AppPage() {
               <a className="font-sans wordmark text-2xl" href="#top">VIBE</a>
               <span className="h-px min-w-8 flex-1 bg-rule" aria-hidden="true" />
               <a href="#demos">Demos</a>
-              <a href="https://github.com/govijr/agent-phone-v2">GitHub</a>
+              <a href="https://github.com/govijr/vibe">GitHub</a>
               <span>© govi 2026</span>
             </div>
           </div>
