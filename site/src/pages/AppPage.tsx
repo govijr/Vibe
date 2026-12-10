@@ -72,17 +72,17 @@ export default function AppPage() {
   return (
     <>
         <header id="top" className="relative flex flex-col">
-          <nav className="fixed top-8 right-6 z-10 flex flex-col items-end gap-2 text-right text-sm font-medium
-          min-[901px]:top-[clamp(32px,5vw,80px)] min-[901px]:right-[clamp(32px,5vw,80px)] 
+          <nav className="fixed top-4 right-4 z-10 flex flex-col items-end gap-1 rounded-xl bg-paper/95 px-3 py-2 text-right text-sm font-medium shadow-sm
+          min-[901px]:top-[clamp(32px,5vw,80px)] min-[901px]:right-[clamp(32px,5vw,80px)] min-[901px]:gap-2 min-[901px]:rounded-none min-[901px]:bg-transparent min-[901px]:p-0 min-[901px]:shadow-none
           [&_a]:text-ink [&_a]:no-underline [&_a:hover]:text-accent [&_a:focus-visible]:outline-2 
           [&_a:focus-visible]:outline-offset-4 [&_button:hover]:text-accent" aria-label="Main navigation">
             <a href="#top">App</a>
             <a href="#demos">Demos</a>
             <a href="#downloads">Download</a>
             
-            <button className="mt-3 border-0 bg-transparent p-0 text-ink focus-visible:outline-2 focus-visible:outline-offset-4" type="button" onClick={() => setPalette(randomPalette())}>↪↩</button>
+            <button className="mt-1 border-0 bg-transparent p-0 text-ink focus-visible:outline-2 focus-visible:outline-offset-4 min-[901px]:mt-3" type="button" aria-label="Change color palette" onClick={() => setPalette(randomPalette())}>↪↩</button>
           </nav>
-          <div className="flex flex-col items-start px-6 pt-16 pb-12 min-[901px]:px-[clamp(32px,5vw,80px)] min-[901px]:pb-16">
+          <div className="flex flex-col items-start px-6 pt-40 pb-12 min-[901px]:px-[clamp(32px,5vw,80px)] min-[901px]:pt-16 min-[901px]:pb-16">
           {/* <span className="vibe-hero-brand" aria-hidden="true">vibe</span> */}
           {/* <img src="/icon-1024.png" alt="govi" className="h-10 mb-3 rounded-xl" /> */}
           <p className="text-[clamp(38px,4.2vw,68px)] leading-[1.02] font-medium tracking-[-0.055em]">
@@ -144,9 +144,9 @@ export default function AppPage() {
           {/* <p className="my-12 text-3xl">Vibe is still early, so things may change or break. Windows and Linux builds are in beta.</p> */}
 
         </div>
-        <footer className="mt-[clamp(100px,12vw,180px)] bg-paper text-ink px-10">
+        <footer className="mt-[clamp(100px,12vw,180px)] bg-paper px-4 text-ink sm:px-10">
           <section id="downloads" className="scroll-mt-6 rounded-2xl bg-well px-[clamp(24px,6vw,100px)] py-[clamp(48px,7vw,100px)]" aria-labelledby="download-heading">
-            <h2 id="download-heading" className="text-9xl wordmark text-center uppercase leading-[1.05] font-medium tracking-[-0.045em]">Download</h2>
+            <h2 id="download-heading" className="wordmark text-center text-[clamp(36px,9vw,96px)] leading-[1.05] font-medium tracking-[-0.045em] uppercase">Download</h2>
             <div className="mt-12 grid grid-cols-1 gap-10 min-[481px]:mt-[70px] min-[481px]:grid-cols-2 min-[801px]:grid-cols-3 min-[801px]:gap-12">
             {DOWNLOADS.map(({ name, description, beta, options }) => (
               <div className="border-t border-rule pt-5" key={name}>
@@ -164,7 +164,7 @@ export default function AppPage() {
             </div>
             {downloadFailed && <p role="alert" className="mt-6 text-ink">Downloads are temporarily unavailable. Please try again shortly.</p>}
           </section>
-          <div className="px-[clamp(24px,4vw,80px)] pb-[38px]">
+          <div className="px-2 pb-[38px] sm:px-[clamp(24px,4vw,80px)]">
             {/* <div className="flex flex-col items-start justify-between gap-8 min-[801px]:flex-row min-[801px]:items-center">
               <div className="flex items-center gap-4 min-[481px]:gap-6 [&_img]:size-[58px] [&_img]:rounded-[14px] [&_img]:object-cover min-[481px]:[&_img]:size-[76px] min-[481px]:[&_img]:rounded-[18px] [&_p]:text-[clamp(25px,2.4vw,40px)] [&_p]:leading-[1.1] [&_p]:tracking-[-0.04em]">
                 <img src="/icon.png" alt="" />
@@ -175,9 +175,9 @@ export default function AppPage() {
                 <a href="#downloads">↓ Download</a>
               </div>
             </div> */}
-            <div className="mt-[90px] flex flex-wrap items-center gap-4 font-mono text-[13px] min-[481px]:flex-nowrap min-[481px]:gap-6 min-[801px]:mt-[130px] [&_a]:text-inherit [&_a]:no-underline [&_a:hover]:underline">
+            <div className="mt-14 flex flex-wrap items-center gap-x-5 gap-y-4 font-mono text-[13px] min-[481px]:mt-[90px] min-[481px]:flex-nowrap min-[481px]:gap-6 min-[801px]:mt-[130px] [&_a]:text-inherit [&_a]:no-underline [&_a:hover]:underline">
               <a className="font-sans wordmark text-2xl" href="#top">VIBE</a>
-              <span className="h-px basis-1/2 bg-rule min-[481px]:basis-auto min-[481px]:flex-1" aria-hidden="true" />
+              <span className="h-px min-w-8 flex-1 bg-rule" aria-hidden="true" />
               <a href="#demos">Demos</a>
               <a href="https://github.com/govijr/agent-phone-v2">GitHub</a>
               <span>© govi 2026</span>
