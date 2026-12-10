@@ -95,9 +95,11 @@ impl Shell {
                 cx.notify();
             })).into_any_element())
     }
-    /// Every conversation in this window, most urgent first.
+    /// The conversations in this window that are working or want you, most
+    /// urgent first. Idle ones (blank, or read and quiet) stay in Chats.
     pub(super) fn inbox_entries(&self, cx: &gpui::App) -> Vec<inbox::Entry> {
         let mut out: Vec<inbox::Entry> = self.views.iter().flat_map(|v| v.gx.read(cx).inbox_entries(&v.gx, v.id, cx)).collect();
+        out.retain(|e| e.state.group() != inbox::Group::Idle);
         inbox::sort(&mut out);
         out
     }
@@ -300,7 +302,7 @@ impl Shell {
                     }
                 }
             }
-            // Mark read: a finished one moves down to Idle.
+            // Mark read: a finished one goes idle and leaves the inbox.
             "x" => {
                 if let Some(e) = picked.filter(|e| e.state.group() == inbox::Group::Finished) {
                     inbox.picked = next;
@@ -433,7 +435,7 @@ impl Shell {
                     .text_size(px(12.5))
                     .text_color(rgb(MUTED))
                     .child(line_icon("icons/inbox.svg", FAINT).size(px(26.)))
-                    .child(only.map_or("No conversations open", inbox::Group::empty)),
+                    .child(only.map_or("No agents working or waiting", inbox::Group::empty)),
             );
         }
 

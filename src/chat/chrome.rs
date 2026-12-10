@@ -384,7 +384,9 @@ impl Gx {
                     .min_w_0()
                     .items_center()
                     .gap_1p5()
-                    .max_w(px(125.))
+                    // Wide enough to read a title; a narrow pane still
+                    // shrinks it, with an ellipsis, before the buttons.
+                    .max_w(px(280.))
                     .px_2()
                     .py_0p5()
                     .rounded_md()

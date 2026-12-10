@@ -170,7 +170,9 @@ impl Gx {
     pub(crate) fn agent_state(&self) -> AgentState {
         match &self.conv.status {
             Status::NeedsFolder => return AgentState::Idle,
-            Status::Starting if self.agent_dormant => return AgentState::Idle,
+            // An agent booting with nothing asked of it isn't working yet:
+            // a fresh pane would otherwise show up as busy.
+            Status::Starting if self.agent_dormant || !self.busy() => return AgentState::Idle,
             Status::Starting => return AgentState::Starting,
             Status::NeedsAuth(_) => return AgentState::NeedsAuth,
             Status::Failed(e) => return AgentState::Failed(e.clone()),
