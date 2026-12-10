@@ -1,26 +1,24 @@
 <div align="center">
 
-<img src="packaging/icon-1024.png" width="96" alt="Vibe icon" />
-
-# Vibe
+<!-- <img width="470" height="155" alt="vibe-wordmark-cutout" src="https://github.com/user-attachments/assets/24fa8318-8c9e-4b3a-9056-d2124c7411f8" /> -->
 
 **Everything you need to build software, together in one quiet window.**
 
 A code editor, terminals, git, coding agents, a browser, iOS and Android simulators,
 remote SSH and extensions you write yourself. It's one small, fast, native app for macOS,
-Windows and Linux.
+Windows and Linux. Vibe is early. Things will change and some will break. The Windows and Linux builds are in beta.
+
+
 
 [Download](https://github.com/govijr/agent-phone-v2/releases/latest) ·
 [Docs](docs/) ·
 [Contributing](CONTRIBUTING.md) ·
 [Report a bug](https://github.com/govijr/agent-phone-v2/issues/new/choose)
 
-<img src="site/public/shots/editor.webp" width="860" alt="Vibe with the editor, terminal and agent side by side" />
+<img width="2624" height="1696" alt="2026-12-10_09-37-43" src="https://github.com/user-attachments/assets/1c2bf4a0-dcb0-46ee-97f4-36c36cfc50d0" />
+
 
 </div>
-
-> [!NOTE]
-> Vibe is early. Things will change and some will break. The Windows and Linux builds are in beta.
 
 ## Why Vibe
 
