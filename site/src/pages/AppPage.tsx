@@ -110,7 +110,7 @@ export default function AppPage() {
           <figure className="min-w-0 px-6 min-[901px]:px-[clamp(32px,5vw,80px)]">
             <video
               className="block h-auto w-full rounded-xl border border-rule"
-              src="/hero.mp4"
+              src="/demos/hero.mp4"
               poster="/shots/hero.png"
               autoPlay muted loop playsInline preload="metadata"
               width={3344} height={2160}
