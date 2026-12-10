@@ -2,10 +2,21 @@
 
 use super::*;
 
+/// Give short drafts a display-sized voice, then make room as they grow.
+fn prompt_font_size(text: &str, width: f32) -> f32 {
+    if text.is_empty() {
+        return 15.;
+    }
+    let max_size = (156. * (width / 580.).clamp(0., 1.).sqrt()).clamp(48., 156.);
+    // Newlines take up vertical space even when the lines themselves are short.
+    let length = text.chars().map(|c| if c == '\n' { 20 } else { 1 }).sum::<usize>() as f32;
+    (max_size * (40. / length.max(40.)).sqrt()).clamp(15., max_size)
+}
+
 impl Gx {
-    pub(crate) fn render_completion(&self, c: &Completion, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_completion(&self, c: &Completion, width: Pixels, max_height: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let commands = c.trigger == Trigger::Slash;
-        let mut list = div().id("completion-list").flex().flex_col().max_h(px(330.)).overflow_y_scroll().track_scroll(&self.completion_scroll);
+        let mut list = div().id("completion-list").flex().flex_col().max_h(max_height).overflow_y_scroll().track_scroll(&self.completion_scroll);
         let mut last = None;
         for (i, ch) in c.choices.iter().enumerate() {
             if last != Some(ch.kind) {
@@ -51,7 +62,7 @@ impl Gx {
             };
             list = list.child(row);
         }
-        let panel = menu_panel().w(px(theme::content_w())).border_0().child(list);
+        let panel = menu_panel().w(width).border_0().child(list);
         fade_in(panel, format!("complete-{}", c.range.start)).into_any_element()
     }
 
@@ -299,7 +310,21 @@ impl Gx {
         }
     }
 
-    pub(crate) fn render_input(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn prompt_expand_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        div().id("prompt-expand").cursor_pointer().flex().items_center()
+            .text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(INK)))
+            .child(svg().path(if self.prompt_expanded { "icons/restore.svg" } else { "icons/maximize.svg" }).size(px(13.)).text_color(rgb(MUTED)))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.prompt_expanded = !this.prompt_expanded;
+                if !this.conv.turns.is_empty() {
+                    this.scroll.scroll_to_bottom();
+                }
+                window.focus(&this.focus);
+                cx.notify();
+            })).into_any_element()
+    }
+
+    pub(crate) fn render_input(&self, width: f32, canvas_height: f32, fit_height: f32, cx: &mut Context<Self>) -> AnyElement {
         let placeholder = match (&self.conv.status, self.quote.is_some(), self.conv.turns.is_empty()) {
             (Status::Starting, _, _) => self.starting_label(),
             (Status::Failed(_) | Status::NeedsAuth(_) | Status::NeedsFolder, _, _) => String::new(),
@@ -310,7 +335,14 @@ impl Gx {
         let prompt = PromptElement {
             view: cx.entity(),
             placeholder: placeholder.into(),
-            width: px(theme::content_w()),
+            width: px((width - if self.prompt_expanded { 24. } else { 0. }).max(1.)),
+            fit_height: (fit_height > 0.).then(|| {
+                let extras = if self.quote.is_some() { 56. } else { 0. }
+                    + if self.attachments.is_empty() { 0. } else { 48. };
+                (px((fit_height - extras - 12.).max(20.)), px(15.))
+            }),
+            reveal_scroll: (fit_height > 0.).then(|| self.scroll.clone()),
+            track_caret: self.completion.is_some(),
             // Only the chat pane with the keyboard shows a caret.
             caret_on: self.caret_on && self.has_focus && !self.side_input(),
             caret: rgb(ACCENT).into(),
@@ -321,19 +353,29 @@ impl Gx {
             takes_input: self.palette.is_none() && !self.side_input(),
             chips: self.prompt_chips(),
         };
+        let font_size = if self.prompt_expanded { prompt_font_size(&self.editor.text, width) } else { 15. };
         let box_ = div()
             .id("prompt")
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_1()
             .pt_2()
+            .when(self.prompt_expanded, |d| d.px(px(12.)))
+            .min_h(px(canvas_height))
             .cursor(CursorStyle::IBeam)
-            .text_size(px(15.))
-            .line_height(relative(1.6))
+            .text_size(px(font_size))
+            .font_weight(FontWeight::NORMAL)
+            .when(cfg!(target_os = "macos") && self.prompt_expanded && !self.editor.text.is_empty(), |d| d.font_family("Helvetica Neue"))
+            .line_height(relative(if !self.prompt_expanded || self.editor.text.is_empty() { 1.6 } else { 1.08 }))
             .text_color(rgb(INK))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down_input))
             .child(prompt);
-        let mut col = div().flex().flex_col().gap_2();
+        let mut col = div().w_full().min_w_0().flex().flex_col().gap_2();
+        if !self.conv.turns.is_empty() && canvas_height == 0. {
+            col = col.child(self.prompt_expand_button(cx));
+        }
         if let Some(quote) = &self.quote {
             col = col.child(self.render_quote_note(quote, cx));
         }
@@ -341,13 +383,25 @@ impl Gx {
             col = col.child(render_chips(&self.attachments, Some(()), cx));
         }
         col = col.child(box_);
-        if let Some(c) = &self.completion {
-            col = col.child(self.render_completion(c, cx));
+        if let (Some(c), Some(caret)) = (&self.completion, self.editor.caret_bounds()) {
+            let viewport = self.scroll.bounds();
+            let panel_width = px(theme::content_w()).min((viewport.size.width - px(16.)).max(px(80.)));
+            let x = caret.left().max(viewport.left() + px(8.))
+                .min((viewport.right() - panel_width - px(8.)).max(viewport.left() + px(8.)));
+            let below = (viewport.bottom() - px(64.) - caret.bottom()).max(px(0.));
+            let above = (caret.top() - viewport.top() - px(64.)).max(px(0.));
+            let show_above = below < px(100.) && above > below;
+            let space = if show_above { above } else { below };
+            let max_height = (space - px(16.)).clamp(px(40.), px(330.));
+            let y = if show_above { caret.top() - px(6.) } else { caret.bottom() + px(6.) };
+            let anchor = if show_above { gpui::Corner::BottomLeft } else { gpui::Corner::TopLeft };
+            let menu = self.render_completion(c, panel_width, max_height, cx);
+            col = col.child(gpui::deferred(gpui::anchored().position(point(x, y)).anchor(anchor).snap_to_window().child(menu)).with_priority(2));
         }
         col.into_any_element()
     }
 
-    pub(crate) fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_empty(&self, prompt_width: f32, canvas_height: f32, fit_height: f32, cx: &mut Context<Self>) -> AnyElement {
         let needs_folder = matches!(self.conv.status, Status::NeedsFolder);
         let blank = self.remote_host.is_none() && blank_workspace::is_managed(&self.workspace);
         let folder = if needs_folder {
@@ -369,15 +423,16 @@ impl Gx {
             .child(div().text_color(rgb(FAINT)).child(keymap::hint("OpenFolder")))
             .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx)));
         let picker = div().flex().items_center().gap_3().child(picker)
+            .when(!needs_folder, |picker| picker.child(self.prompt_expand_button(cx)))
             .when(needs_folder, |picker| picker.child(
                 div().id("no-folder").text_size(px(12.5)).text_color(rgb(INK))
                     .cursor_pointer().hover(|s| s.text_color(rgb(ACCENT))).child("No folder")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(shell::ShellEvent::NewBlankWorkspace))),
             ))
             .children((!needs_folder).then(|| self.render_branch_picker(cx)).flatten());
-        let mut col = div().flex().flex_col().gap_3().child(row(picker, None));
+        let mut col = div().w(px(prompt_width)).max_w_full().flex().flex_col().gap_3().child(picker);
         if !needs_folder {
-            col = col.child(row(self.render_input(cx), None));
+            col = col.child(self.render_input(prompt_width, canvas_height, fit_height, cx));
         }
         if let Status::NeedsAuth(msg) = &self.conv.status {
             col = col.child(row(self.render_auth(msg, cx), None));

@@ -151,6 +151,11 @@ pub struct PromptElement<V: EditorHost> {
     pub takes_input: bool,
     pub placeholder: SharedString,
     pub width: Pixels,
+    /// Available text height and minimum font size for the agent canvas.
+    pub fit_height: Option<(Pixels, Pixels)>,
+    pub reveal_scroll: Option<ScrollHandle>,
+    /// Re-render the host when the caret moves so a popup can follow it.
+    pub track_caret: bool,
     pub caret_on: bool,
     pub caret: Hsla,
     pub selection: Hsla,
@@ -163,6 +168,8 @@ pub struct Prepaint {
     lines: Vec<(usize, Pixels, WrappedLine)>,
     line_height: Pixels,
     height: Pixels,
+    font_size: Pixels,
+    inset: Pixels,
 }
 
 /// A code editor with optional soft wrapping, syntax

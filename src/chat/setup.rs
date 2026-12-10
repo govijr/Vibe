@@ -169,6 +169,7 @@ impl Gx {
             minimap_hover: None,
             minimap_card_hovered: false,
             editor: Editor::default(),
+            prompt_expanded: false,
             caret_on: true,
             caret_since: Instant::now(),
             history: load_state("history")

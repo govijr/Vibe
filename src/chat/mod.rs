@@ -306,6 +306,7 @@ pub(crate) struct Gx {
     pub(crate) minimap_hover: Option<usize>,
     pub(crate) minimap_card_hovered: bool,
     pub(crate) editor: Editor,
+    pub(crate) prompt_expanded: bool,
     pub(crate) caret_on: bool,
     pub(crate) caret_since: Instant,
     /// Sent prompts, oldest first, kept across launches in ~/.gx/history.

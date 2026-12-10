@@ -7,6 +7,9 @@ impl Gx {
 
     pub(crate) fn touch_caret(&mut self) {
         self.bench.file.code.reveal = self.bench.editing_code;
+        if self.palette.is_none() && !self.side_input() {
+            self.editor.reveal = true;
+        }
         self.caret_on = true;
         self.caret_since = Instant::now();
         self.flash = None;

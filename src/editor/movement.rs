@@ -11,6 +11,13 @@ impl Editor {
         if self.reversed { self.sel.start } else { self.sel.end }
     }
 
+    /// The current caret's line box in window coordinates, after layout.
+    pub fn caret_bounds(&self) -> Option<Bounds<Pixels>> {
+        let layout = self.layout.as_ref()?;
+        let p = layout.position_with_affinity(self.cursor(), self.at_wrap_end);
+        Some(Bounds::new(layout.origin + p, size(px(1.), layout.line_height)))
+    }
+
     /// The selection as (start, end) byte offsets.
     pub fn selection_range(&self) -> (usize, usize) {
         (self.sel.start, self.sel.end)

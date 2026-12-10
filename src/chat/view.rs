@@ -127,17 +127,26 @@ impl Render for Gx {
         let controls_end = controls_top(under_bar) + 24.;
 
         self.selection.begin_frame();
+        let prompt_width = if self.prompt_expanded { (pane - 2. * CHAT_GUTTER_NARROW).max(content) } else { content };
+        let canvas = self.prompt_expanded && !self.conv.replaying && (self.conv.turns.is_empty() || (self.active + 1 == self.conv.turns.len() && !self.busy()));
+        let canvas_top = controls_top(under_bar) + 8.;
+        let canvas_height = if canvas { (own_rect.h / z - canvas_top - 96.).max(0.) } else { 0. };
+        let fit_height = if canvas { canvas_height } else if self.conv.turns.is_empty() {
+            (own_rect.h / z - 180. - 125.).max(20.)
+        } else { (own_rect.h / z - controls_end - 120.).max(20.) };
         let page = if self.conv.turns.is_empty() || self.conv.replaying {
             if self.conv.replaying {
                 row(div().text_size(px(13.)).text_color(rgb(FAINT)).child("Opening conversation…"), None)
             } else {
-                self.render_empty(cx)
+                self.render_empty(prompt_width, canvas_height, fit_height, cx)
             }
         } else {
-            self.render_turn(self.active.min(self.conv.turns.len() - 1), cx)
+            self.render_turn(self.active.min(self.conv.turns.len() - 1), prompt_width, canvas_height, fit_height, cx)
         };
-        let top_pad: f32 = if self.conv.turns.is_empty() { 180. } else { 96. };
+        let top_pad: f32 = if canvas && self.conv.turns.is_empty() { canvas_top } else if self.conv.turns.is_empty() { 180. } else { 96. };
         let top_pad = (top_pad - chat_top / z).max(48.);
+        let fade_top = if canvas { controls_top(under_bar) } else { controls_end + 4. };
+        let fade_height = if canvas { 8. } else { 16. };
 
         let doc = if let Some(t) = self.active_tool_tab() {
             Some(self.render_tool_tab(t, chat_w / z, chat_body_h / z, window, cx))
@@ -163,15 +172,15 @@ impl Render for Gx {
                     .on_scroll_wheel(cx.listener(|this, _, _, _| this.follow = false))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_page_mouse_down))
                     // Moving between turns swings the new one in.
-                    .child(div().flex().justify_center().min_w_0().pt(px(top_pad)).pb(px(140.)).child(swing_in(
+                    .child(div().flex().justify_center().min_w_0().pt(px(top_pad)).pb(px(if canvas { 64. } else { 140. })).child(swing_in(
                         div().min_w_0().max_w_full().child(page),
                         format!("turn-in-{}", if self.conv.turns.is_empty() { usize::MAX } else { self.active }),
                         12.,
                     )))
                     .into_any_element())
             // Text scrolling up fades out before it reaches the pane's buttons.
-            .child(div().absolute().top_0().left_0().right_0().h(px(controls_end + 4.)).bg(rgb(0xffffff)))
-            .child(div().absolute().top(px(controls_end + 4.)).left_0().right_0().h(px(16.)).bg(page_fade(180., 0.)))
+            .child(div().absolute().top_0().left_0().right_0().h(px(fade_top)).bg(rgb(0xffffff)))
+            .child(div().absolute().top(px(fade_top)).left_0().right_0().h(px(fade_height)).bg(page_fade(180., 0.)))
             .when(rail_fits && self.conv.turns.len() > 1, |d| {
                 d.child(div().absolute().left(px(RAIL_X)).top(relative(0.36)).child(self.render_minimap(cx)))
             })
