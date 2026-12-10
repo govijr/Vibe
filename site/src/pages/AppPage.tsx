@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import FeatureVideo from '../FeatureVideo'
 import { randomPalette } from '../layout/palette'
+import { useDownloads, type Platform } from '../downloads'
 
 const COL = 'mx-auto w-full max-w-[768px] px-6'
 const DEMOS = [
@@ -22,8 +23,6 @@ const DEMOS = [
   },
 ]
 
-type Platform = 'mac-arm' | 'mac-intel' | 'windows' | 'appimage' | 'deb'
-
 const DOWNLOADS: { name: string; icon: 'mac' | 'windows' | 'linux'; description: string; beta?: boolean; options: { id: Platform; label: string }[] }[] = [
   { name: 'macOS', icon: 'mac', description: 'Choose your Mac’s processor.', options: [{ id: 'mac-arm', label: 'Apple silicon' }, { id: 'mac-intel', label: 'Intel' }] },
   { name: 'Windows', icon: 'windows', description: 'For Windows on x64.', beta: true, options: [{ id: 'windows', label: 'Download' }] },
@@ -31,7 +30,7 @@ const DOWNLOADS: { name: string; icon: 'mac' | 'windows' | 'linux'; description:
 ]
 
 export default function AppPage() {
-  const [sizes, setSizes] = useState<Partial<Record<Platform, number>>>({})
+  const downloads = useDownloads()
   const [palette, setPalette] = useState<[string, string, string] | null>(null)
 
   useEffect(() => {
@@ -51,15 +50,6 @@ export default function AppPage() {
       root.style.removeProperty('color-scheme')
     }
   }, [palette])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    fetch('/api/download', { signal: controller.signal })
-      .then((response) => response.ok ? response.json() : Promise.reject())
-      .then((release: { sizes?: Partial<Record<Platform, number>> }) => setSizes(release.sizes ?? {}))
-      .catch(() => { /* Downloads still work if metadata is unavailable. */ })
-    return () => controller.abort()
-  }, [])
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', 'light')
@@ -156,9 +146,9 @@ export default function AppPage() {
                 <p className="text-base "><span className="text-ink">{name}{beta && ' (beta)'}.</span> {description}</p>
                 <div className="mt-6 flex flex-wrap gap-2 [&_a]:inline-flex [&_a]:items-center [&_a]:gap-2 [&_a]:rounded-full [&_a]:bg-paper [&_a]:px-3.5 [&_a]:py-2.5 [&_a]:text-sm [&_a]:text-ink [&_a]:no-underline [&_a:hover]:text-accent [&_small]:text-[11px] [&_small]:">
                   {options.map(({ id, label }) => (
-                    <a key={id} href={`/api/download/${id}`}>
+                    <a key={id} href={downloads[id].url}>
                       {label}
-                      {sizes[id] && <small>{(sizes[id]! / 1e6).toFixed(1)} MB</small>}
+                      {downloads[id].size && <small>{(downloads[id].size! / 1e6).toFixed(1)} MB</small>}
                     </a>
                   ))}
                 </div>
