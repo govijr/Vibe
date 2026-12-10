@@ -2839,7 +2839,7 @@ dependencies = [
 
 [[package]]
 name = "gx"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "alacritty_terminal",
  "async-channel 2.5.0",
