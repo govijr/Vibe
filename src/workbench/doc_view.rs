@@ -585,7 +585,9 @@ impl Gx {
                 }
             }
         }
-        div().id("markdown-preview-scroll").flex_1().min_h_0().min_w_0().overflow_y_scroll().track_scroll(&self.bench.file.code_scroll)
+        // A definite width: with none, taffy also sizes the column at the pane's width, ignoring
+        // its max_w, and text can keep the lines and bounds from that pass instead of the final one.
+        div().id("markdown-preview-scroll").flex_1().min_h_0().min_w_0().w_full().overflow_y_scroll().track_scroll(&self.bench.file.code_scroll)
             .child(content).into_any_element()
     }
 
