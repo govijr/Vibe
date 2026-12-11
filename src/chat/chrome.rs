@@ -368,8 +368,9 @@ impl Gx {
             .conv.title
             .clone()
             .unwrap_or_else(|| self.workspace.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
-        // Room for the window's traffic lights, in the pane that has them.
-        let lights = f32::from(self.pane.origin.x) < 1. && f32::from(self.pane.origin.y) < 1.;
+        // Room for the window's traffic lights, in the pane that has them,
+        // unless fullscreen has hidden them.
+        let lights = !self.fullscreen && f32::from(self.pane.origin.x) < 1. && f32::from(self.pane.origin.y) < 1.;
         // A pane against a pinned sidebar leaves the chat buttons to the
         // sidebar's header, which shows them for the pane with the keyboard.
         let tools = !(self.docked_w > 0. && f32::from(self.pane.origin.x) <= self.docked_w + 2.);

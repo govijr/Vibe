@@ -189,6 +189,8 @@ pub(crate) struct Gx {
     pub(crate) custom_theme: theme::Palette,
     pub(crate) picker: themes::Picker,
     pub(crate) zoom: f32,
+    /// The window is fullscreen, where macOS hides the traffic lights.
+    pub(crate) fullscreen: bool,
     pub(crate) notify: bool,
     /// Whether the pointer is over the top bar, used to reveal its icons.
     pub(crate) topbar_hovered: bool,

@@ -92,6 +92,7 @@ impl Gx {
             agent_standing_in: false,
             custom_theme: load_state("theme_custom").and_then(|s| theme::Palette::decode(&s)).unwrap_or(theme::DEFAULT_CUSTOM),
             picker: Default::default(),
+            fullscreen: false,
             zoom: theme::clamp_zoom(load_state("zoom").and_then(|z| z.parse().ok()).unwrap_or(1.0)),
             notify: load_state("notify").as_deref() != Some("off"),
             topbar_hovered: false,
