@@ -408,6 +408,10 @@ impl Gx {
             "Open folder…".to_string()
         } else if blank {
             "Blank workspace".to_string()
+        } else if self.remote_host.is_none() && !self.place.is_empty() {
+            // A worktree's folder is named after its branch, which the branch
+            // button beside this already shows: name the project instead.
+            self.place.split(" › ").next().unwrap_or_default().to_string()
         } else {
             self.workspace.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()
         };
