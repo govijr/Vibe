@@ -89,6 +89,17 @@ pub(crate) const LIGHTS_W: f32 = 82.;
 
 pub(crate) const LIGHTS_Y: f32 = 19.;
 
+/// Empty top bar space that acts like a native title bar: a double-click
+/// zooms the window to fill the screen and back (or minimizes, if that's
+/// what macOS is set to do). Windows and Linux keep their own title bars.
+pub(crate) fn titlebar_space(d: gpui::Div) -> gpui::Div {
+    d.on_mouse_down(gpui::MouseButton::Left, |ev, window, _| {
+        if cfg!(target_os = "macos") && ev.click_count == 2 {
+            window.titlebar_double_click();
+        }
+    })
+}
+
 /// Pins a sidebar open beside the panes, or lets it float over them again.
 pub(crate) fn pin_button(id: &'static str, pinned: bool) -> gpui::Stateful<gpui::Div> {
     div()
