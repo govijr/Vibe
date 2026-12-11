@@ -367,14 +367,24 @@ impl Gx {
     fn render_image_diff(&self, images: &DiffImages, change: &Change, width: f32) -> AnyElement {
         let side_width = (width / 2.).max(1.);
         let format = change.path.rsplit('.').next().unwrap_or("image").to_ascii_uppercase();
-        let side = |image: &Option<(Arc<gpui::Image>, usize)>, missing: &'static str| {
+        let (max_w, max_h) = ((side_width - 32.).max(40.), 640.);
+        let side = |image: &Option<DiffImage>, missing: &'static str| {
             let body = match image {
-                Some((image, bytes)) => div().flex().flex_col().items_center().gap_3()
-                    .child(gpui::img(image.clone())
-                        .max_w(px((side_width - 32.).max(40.)))
-                        .max_h(px(640.))
-                        .object_fit(gpui::ObjectFit::Contain))
-                    .child(div().text_size(px(11.5)).text_color(rgb(FAINT)).child(format!("{format} · {}", byte_size(*bytes)))),
+                Some(side) => {
+                    // Size the box to the scaled picture, so it isn't left
+                    // its full height with the picture centred in it.
+                    let picture = gpui::img(side.image.clone()).object_fit(gpui::ObjectFit::Contain);
+                    let picture = match side.size.filter(|(w, h)| *w > 0. && *h > 0.) {
+                        Some((w, h)) => {
+                            let scale = (max_w / w).min(max_h / h).min(1.);
+                            picture.w(px(w * scale)).h(px(h * scale))
+                        }
+                        None => picture.max_w(px(max_w)).max_h(px(max_h)),
+                    };
+                    div().flex().flex_col().items_center().gap_3()
+                        .child(picture)
+                        .child(div().text_size(px(11.5)).text_color(rgb(FAINT)).child(format!("{format} · {}", byte_size(side.bytes))))
+                }
                 None => div().pt_6().text_size(px(12.)).text_color(rgb(FAINT)).child(missing),
             };
             div().w(px(side_width)).flex().flex_col().items_center().py_5().px_4().child(body)

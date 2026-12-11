@@ -194,8 +194,16 @@ pub(crate) enum MediaKind {
 pub(crate) struct DiffImages {
     /// The change these belong to (`Change::key`).
     key: String,
-    old: Option<(Arc<gpui::Image>, usize)>,
-    new: Option<(Arc<gpui::Image>, usize)>,
+    old: Option<DiffImage>,
+    new: Option<DiffImage>,
+}
+
+/// One side of an image diff.
+pub(crate) struct DiffImage {
+    image: Arc<gpui::Image>,
+    bytes: usize,
+    /// Its width and height in pixels, when the format says so cheaply.
+    size: Option<(f32, f32)>,
 }
 
 enum MediaPreview {

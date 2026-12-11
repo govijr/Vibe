@@ -769,8 +769,14 @@ impl Gx {
                     return;
                 }
                 let side = |bytes: Option<Vec<u8>>| {
-                    bytes.filter(|b| !b.is_empty() && b.len() <= MEDIA_PREVIEW_MAX_BYTES)
-                        .map(|b| { let n = b.len(); (Arc::new(gpui::Image::from_bytes(format, b)), n) })
+                    bytes.filter(|b| !b.is_empty() && b.len() <= MEDIA_PREVIEW_MAX_BYTES).map(|b| {
+                        let size = image::ImageReader::new(std::io::Cursor::new(&b))
+                            .with_guessed_format()
+                            .ok()
+                            .and_then(|r| r.into_dimensions().ok())
+                            .map(|(w, h)| (w as f32, h as f32));
+                        DiffImage { bytes: b.len(), size, image: Arc::new(gpui::Image::from_bytes(format, b)) }
+                    })
                 };
                 this.bench.diff_images = Some(DiffImages { key, old: side(old), new: side(new) });
                 cx.notify();
