@@ -72,7 +72,10 @@ impl Gx {
                             cx.notify();
                         }))
                     });
-                self.render_diff_view(lines, &lang_for(&path), width, None, cx)
+                match b.diff_images.as_ref().filter(|images| images.key == change.key()) {
+                    Some(images) => self.render_image_diff(images, change, width),
+                    None => self.render_diff_view(lines, &lang_for(&path), width, None, cx),
+                }
             }
             Doc::File => {
                 let v = b.file.viewing.as_ref()?;
@@ -356,6 +359,38 @@ impl Gx {
                 .child(div().w(px(side_width)).h_full().flex().items_center().px_3().child("NEW")))
             .child(list)
             .child(crate::swipe::keep_for_list(self.bench.diff_scroll.clone()))
+            .into_any_element()
+    }
+
+    /// An image's diff: the old and new pictures side by side, under the
+    /// same OLD and NEW columns as a text diff.
+    fn render_image_diff(&self, images: &DiffImages, change: &Change, width: f32) -> AnyElement {
+        let side_width = (width / 2.).max(1.);
+        let format = change.path.rsplit('.').next().unwrap_or("image").to_ascii_uppercase();
+        let side = |image: &Option<(Arc<gpui::Image>, usize)>, missing: &'static str| {
+            let body = match image {
+                Some((image, bytes)) => div().flex().flex_col().items_center().gap_3()
+                    .child(gpui::img(image.clone())
+                        .max_w(px((side_width - 32.).max(40.)))
+                        .max_h(px(640.))
+                        .object_fit(gpui::ObjectFit::Contain))
+                    .child(div().text_size(px(11.5)).text_color(rgb(FAINT)).child(format!("{format} · {}", byte_size(*bytes)))),
+                None => div().pt_6().text_size(px(12.)).text_color(rgb(FAINT)).child(missing),
+            };
+            div().w(px(side_width)).flex().flex_col().items_center().py_5().px_4().child(body)
+        };
+        let old_missing = if matches!(change.status, '?' | 'A') { "New file" } else { "Couldn't read the old version" };
+        let new_missing = if change.status == 'D' { "Deleted" } else { "Couldn't read the new version" };
+        div().flex_1().min_h_0().flex().flex_col()
+            .child(div().w(px(side_width * 2.)).h(px(26.)).flex().flex_none().items_center()
+                .bg(rgb(0xf7f7f8)).border_b_1().border_color(rgba(0x0000000d))
+                .font_family(crate::platform::MONO_FONT).text_size(px(10.)).text_color(rgb(FAINT))
+                .child(div().w(px(side_width)).h_full().flex().items_center().px_3().border_r_1().border_color(rgba(0x0000000d)).child("OLD"))
+                .child(div().w(px(side_width)).h_full().flex().items_center().px_3().child("NEW")))
+            .child(div().id("image-diff-scroll").flex_1().min_h_0().overflow_y_scroll()
+                .child(div().flex().items_start()
+                    .child(side(&images.old, old_missing).border_r_1().border_color(rgba(0x0000000d)))
+                    .child(side(&images.new, new_missing))))
             .into_any_element()
     }
 

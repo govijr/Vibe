@@ -190,6 +190,14 @@ pub(crate) enum MediaKind {
     Video,
 }
 
+/// Both sides of an image's diff, drawn in place of git's "Binary file".
+pub(crate) struct DiffImages {
+    /// The change these belong to (`Change::key`).
+    key: String,
+    old: Option<(Arc<gpui::Image>, usize)>,
+    new: Option<(Arc<gpui::Image>, usize)>,
+}
+
 enum MediaPreview {
     Image { image: std::sync::Arc<gpui::Image>, bytes: usize },
     External { kind: MediaKind },
@@ -411,6 +419,8 @@ pub struct Workbench {
     pub editing_repo: bool,
     public: bool,
     diff_scroll: gpui::UniformListScrollHandle,
+    /// The open diff's images, once read, when it's an image.
+    diff_images: Option<DiffImages>,
     changes_scroll: gpui::UniformListScrollHandle,
     change_rows: Arc<Vec<ChangeRow>>,
     all_change_rows: Vec<ChangeRow>,

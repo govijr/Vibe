@@ -749,10 +749,33 @@ impl Gx {
         self.bench.find_open = false;
         self.bench.diff_scroll = Default::default();
         self.bench.doc = Some(Doc::Diff { change: c.clone(), lines });
+        self.load_diff_images(c, cx);
         if self.remote_host.is_some() {
             self.bench.last_poll = None;
             self.poll_git(cx);
         }
+    }
+
+    /// For an image, read both sides so the diff can show them.
+    fn load_diff_images(&mut self, c: &Change, cx: &mut Context<Self>) {
+        self.bench.diff_images = None;
+        let Some(MediaKind::Image(format)) = media_kind_for(&c.path) else { return };
+        let dir = Directory::from_view(self);
+        let (change, key) = (c.clone(), c.key());
+        cx.spawn(async move |this, cx| {
+            let (old, new) = cx.background_executor().spawn(async move { read_diff_images(&dir, &change) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if !matches!(&this.bench.doc, Some(Doc::Diff { change, .. }) if change.key() == key) {
+                    return;
+                }
+                let side = |bytes: Option<Vec<u8>>| {
+                    bytes.filter(|b| !b.is_empty() && b.len() <= MEDIA_PREVIEW_MAX_BYTES)
+                        .map(|b| { let n = b.len(); (Arc::new(gpui::Image::from_bytes(format, b)), n) })
+                };
+                this.bench.diff_images = Some(DiffImages { key, old: side(old), new: side(new) });
+                cx.notify();
+            });
+        }).detach();
     }
 
     /// Close the diff or active file.
