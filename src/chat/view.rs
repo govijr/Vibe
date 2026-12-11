@@ -128,7 +128,7 @@ impl Render for Gx {
 
         self.selection.begin_frame();
         let prompt_width = if self.prompt_expanded { (pane - 2. * CHAT_GUTTER_NARROW).max(content) } else { content };
-        let canvas = self.prompt_expanded && !self.conv.replaying && (self.conv.turns.is_empty() || (self.active + 1 == self.conv.turns.len() && !self.busy()));
+        let canvas = self.canvas_open();
         let canvas_top = controls_top(under_bar) + 8.;
         let canvas_height = if canvas { (own_rect.h / z - canvas_top - 96.).max(0.) } else { 0. };
         let fit_height = if canvas { canvas_height } else if self.conv.turns.is_empty() {

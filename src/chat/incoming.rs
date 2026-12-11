@@ -215,7 +215,9 @@ impl Gx {
         if let Some(due) = self.code_search.due {
             next = next.min(due.saturating_duration_since(now));
         }
-        if changed && self.follow && self.active + 1 == self.conv.turns.len() {
+        // The canvas below a finished reply is a pane tall: following it
+        // down would scroll the reply out of sight.
+        if changed && self.follow && self.active + 1 == self.conv.turns.len() && !self.canvas_open() {
             self.scroll.scroll_to_bottom();
         }
         if redraw {
@@ -425,6 +427,11 @@ impl Gx {
             }
             Pending::Prompt => {
                 self.unread = true;
+                // Stay on the reply: the canvas only scrolls to its caret once
+                // someone types in it.
+                if self.prompt_expanded {
+                    self.editor.reveal = false;
+                }
                 if let Some(t) = self.conv.turns.last_mut() {
                     t.running = false;
                     t.ended = Some(Instant::now());
