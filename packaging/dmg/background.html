@@ -10,47 +10,27 @@
 <head>
 <meta charset="utf-8">
 <style>
-  @font-face {
-    font-family: 'Vibe Display';
-    src: url('../../assets/fonts/vibe-Medium.ttf') format('truetype');
-  }
   html, body { margin: 0; width: 640px; height: 400px; overflow: hidden; }
-  body {
-    position: relative;
-    background: #f4f4f2;
-    color: #111;
-    font-family: 'Vibe Display', -apple-system, sans-serif;
-    -webkit-font-smoothing: antialiased;
-  }
-  svg.waves { position: absolute; inset: 0; }
-  .wordmark {
-    position: absolute; left: 32px; top: 28px;
-    width: 52px; height: 22px;
-    background: #111;
-    -webkit-mask: url('../../site/public/vibe-script.svg') left center / contain no-repeat;
-  }
-  h1 {
-    position: absolute; left: 0; right: 0; top: 76px; margin: 0;
-    text-align: center; font-size: 27px; font-weight: 500; letter-spacing: -0.02em;
-  }
-  p {
-    position: absolute; left: 0; right: 0; bottom: 26px; margin: 0;
-    text-align: center; font-family: -apple-system, sans-serif; font-size: 12.5px; color: #777;
+  body { position: relative; background: #f4f4f2; }
+  svg { position: absolute; inset: 0; }
+  .app-icon {
+    position: absolute; left: 30px; top: 22px;
+    width: 34px; height: 34px;
+    border-radius: 22.37%;
+    box-shadow: 0 0 0 .5px rgba(0, 0, 0, .1), 0 1px 3px rgba(0, 0, 0, .14);
   }
 </style>
 </head>
 <body>
-  <svg class="waves" width="640" height="400" viewBox="0 0 640 400">
+  <svg width="640" height="400" viewBox="0 0 640 400">
     <path d="M0 268 C 140 238, 300 236, 420 250 S 590 262, 640 246 L 640 400 L 0 400 Z" fill="#ebebe8"/>
     <path d="M0 300 C 120 286, 260 318, 400 306 S 560 282, 640 296 L 640 400 L 0 400 Z" fill="#e3e3e0"/>
     <path d="M0 352 C 160 336, 330 346, 470 340 S 600 332, 640 338 L 640 400 L 0 400 Z" fill="#efefec"/>
     <path d="M0 268 C 140 238, 300 236, 420 250 S 590 262, 640 246" fill="none" stroke="#fff" stroke-opacity=".7" stroke-width="1"/>
-    <!-- Curved arrow from the app to Applications, in the site's accent orange. -->
-    <path d="M262 214 C 300 190, 348 190, 380 206" fill="none" stroke="#f0915f" stroke-width="3" stroke-linecap="round"/>
-    <path d="M366 196 L 382 207 L 365 214" fill="none" stroke="#f0915f" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="320" y="104" fill="#303034" font-family="Helvetica" font-size="23" font-weight="700" text-anchor="middle">Drag Vibe into Applications.</text>
+    <path d="M270 205Q320 180 370 205M358 191L370 205L351 210" stroke="#505057" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="320" y="367" fill="#626269" font-family="Helvetica" font-size="12" font-weight="400" text-anchor="middle">Once copied, open it from Applications.</text>
   </svg>
-  <div class="wordmark" role="img" aria-label="vibe"></div>
-  <h1>Drag Vibe into Applications.</h1>
-  <p>Once copied, open it from Applications.</p>
+  <img class="app-icon" src="../icon-1024.png" alt="Vibe">
 </body>
 </html>
