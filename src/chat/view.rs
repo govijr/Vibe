@@ -27,6 +27,7 @@ impl Render for Gx {
             Appearance::Custom => theme::set_palette(Some(self.live_custom_theme())),
         }
         theme::set_zoom(self.zoom);
+        self.fullscreen = window.is_fullscreen();
         let vp = window.viewport_size();
         self.window_size = (f32::from(vp.width), f32::from(vp.height));
         // Drawn in a window in front: whatever finished here has been seen.

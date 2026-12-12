@@ -646,6 +646,8 @@ impl Gx {
     /// them (they don't scale with text size, so neither does this spot).
     pub(crate) fn render_chat_tools(&self, history_on: bool, lights: bool, hide_icons: bool, cx: &mut Context<Self>) -> AnyElement {
         let z = self.zoom;
+        // Fullscreen hides the lights, so the buttons take their place.
+        let lights = lights && !self.fullscreen;
         let mut tools = div()
             .absolute()
             .left(gpui::px(if lights { LIGHTS_W } else { 8. }))
