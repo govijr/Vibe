@@ -329,6 +329,14 @@ impl Gx {
         self.conv.running() || self.conv.replaying
     }
 
+    /// The expanded prompt fills the pane: in an empty chat, or below the
+    /// latest reply once it's done.
+    pub(crate) fn canvas_open(&self) -> bool {
+        self.prompt_expanded
+            && !self.conv.replaying
+            && (self.conv.turns.is_empty() || (self.active + 1 == self.conv.turns.len() && !self.busy()))
+    }
+
     /// The MCP servers that are on, in the agent's format. Remote ones are
     /// left out when the agent can't speak their transport.
     pub(crate) fn session_mcp_servers(&mut self) -> Vec<Value> {
