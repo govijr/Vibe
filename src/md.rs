@@ -79,11 +79,13 @@ pub fn parse(src: &str) -> Vec<MdBlock> {
         let header = lines.get(1).is_some_and(|l| is_sep(l));
         let rows = lines
             .iter()
-            .filter(|l| !is_sep(l))
-            .map(|l| {
-                let l = l.trim().trim_start_matches('|');
-                let l = l.strip_suffix('|').unwrap_or(l);
-                l.split('|').map(|c| inline(c.trim())).collect()
+            .enumerate()
+            .filter(|(i, _)| !(header && *i == 1))
+            .map(|(_, l)| {
+                let l = l.trim();
+                let l = l.strip_prefix('|').unwrap_or(l);
+                let l = if l.ends_with("\\|") { l } else { l.strip_suffix('|').unwrap_or(l) };
+                split_cells(l).iter().map(|c| inline(c.trim())).collect()
             })
             .collect();
         out.push(MdBlock::Table { rows, header });
@@ -163,6 +165,31 @@ pub fn parse(src: &str) -> Vec<MdBlock> {
     flush_para(&mut quote, ParaKind::Quote, &mut out);
     flush_para(&mut para, ParaKind::Body, &mut out);
     out
+}
+
+/// A table row's cells. A `|` is a cell break unless it is written `\|` or sits in a code span.
+fn split_cells(row: &str) -> Vec<String> {
+    let (mut cells, mut cell, mut rest) = (Vec::new(), String::new(), row);
+    while let Some(c) = rest.chars().next() {
+        let len = match c {
+            '|' => {
+                cells.push(std::mem::take(&mut cell));
+                rest = &rest[1..];
+                continue;
+            }
+            '\\' if rest[1..].starts_with(['|', '`']) => 2,
+            // A code span runs to a closing run of as many backticks; with none they are text.
+            '`' => {
+                let ticks = rest.len() - rest.trim_start_matches('`').len();
+                rest[ticks..].find(&rest[..ticks]).map_or(ticks, |n| n + 2 * ticks)
+            }
+            _ => c.len_utf8(),
+        };
+        cell.push_str(&rest[..len].replace("\\|", "|"));
+        rest = &rest[len..];
+    }
+    cells.push(cell);
+    cells
 }
 
 /// A paragraph, split wherever there's media so that sits on its own.
@@ -522,6 +549,29 @@ mod tests {
         assert!(matches!(blocks[3], MdBlock::Rule));
         assert!(matches!(&blocks[4], MdBlock::Code { lang, .. } if lang == "rust"));
         assert!(matches!(&blocks[5], MdBlock::Para { text, .. } if text == "•  one\n☑  done"));
+    }
+
+    #[test]
+    fn table_cells_split_only_on_bare_pipes() {
+        let cells = |row: &str| -> Vec<String> {
+            let blocks = parse(&format!("| h |\n|---|\n{row}"));
+            let MdBlock::Table { rows, .. } = &blocks[0] else { panic!("expected a table") };
+            rows[1].iter().map(|(text, _)| text.clone()).collect()
+        };
+        assert_eq!(cells("| x \\| y | `p|q` and z |"), ["x | y", "p|q and z"]);
+        assert_eq!(cells("| ``a|b`` | c |"), ["a|b", "c"]);
+        assert_eq!(cells("| it's 5` | foo | bar |"), ["it's 5", "foo", "bar"]);
+        assert_eq!(cells("| a | b \\|"), ["a", "b |"]);
+        assert_eq!(cells("|| a |"), ["", "a"]);
+    }
+
+    #[test]
+    fn only_the_header_rule_is_dropped_from_a_table() {
+        let blocks = parse("| k | v |\n|---|---|\n| - | - |");
+        let MdBlock::Table { rows, header } = &blocks[0] else { panic!("expected a table") };
+        assert!(*header);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1][0].0, "-");
     }
 
     #[test]

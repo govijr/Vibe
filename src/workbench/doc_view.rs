@@ -599,19 +599,19 @@ impl Gx {
                 }
                 md::MdBlock::Table { rows, header } => {
                     let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-                    let mut table = div().flex().flex_col().text_size(px(12.5)).line_height(relative(1.5));
+                    // A grid gives every column a definite width before its text wraps.
+                    let mut table = div().grid().grid_cols(columns as u16).text_size(px(12.5)).line_height(relative(1.5)).text_color(rgb(BODY));
                     for (row_index, cells) in rows.into_iter().enumerate() {
                         let is_header = header && row_index == 0;
-                        let mut row = div().flex().gap_3().py_1p5().border_b_1()
-                            .border_color(rgb(if is_header { 0xdedee2 } else { 0xf0f0f2 }))
-                            .when(is_header, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)));
                         let mut cells = cells.into_iter();
                         for _ in 0..columns {
                             let (text, spans) = cells.next().unwrap_or_default();
                             let styled = StyledText::new(SharedString::from(text)).with_highlights(markdown_span_styles(&spans));
-                            row = row.child(div().flex_1().flex_basis(px(0.)).min_w_0().child(styled));
+                            table = table.child(div().min_w_0().pr_3().py_1p5().border_b_1()
+                                .border_color(rgb(if is_header { 0xdedee2 } else { 0xf0f0f2 }))
+                                .when(is_header, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)))
+                                .child(styled));
                         }
-                        table = table.child(row);
                     }
                     content = content.child(table);
                 }
@@ -630,7 +630,9 @@ impl Gx {
                 }
             }
         }
-        div().id("markdown-preview-scroll").flex_1().min_h_0().min_w_0().overflow_y_scroll().track_scroll(&self.bench.file.code_scroll)
+        // A definite width: with none, taffy also sizes the column at the pane's width, ignoring
+        // its max_w, and text can keep the lines and bounds from that pass instead of the final one.
+        div().id("markdown-preview-scroll").flex_1().min_h_0().min_w_0().w_full().overflow_y_scroll().track_scroll(&self.bench.file.code_scroll)
             .child(content).into_any_element()
     }
 
