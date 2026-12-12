@@ -362,6 +362,12 @@ impl Gx {
     /// panel, rather than leaving the panel's top empty.
     /// `fade`: where the chat area is (left and width, in window pixels
     /// within the pane), so text scrolling under the bar fades there only.
+    /// Empty top bar space; along the window's top edge a double-click there
+    /// zooms the window, as on a native title bar.
+    fn titlebar_space(&self, d: gpui::Div) -> gpui::Div {
+        if f32::from(self.pane.origin.y) < 1. { crate::ui::titlebar_space(d) } else { d }
+    }
+
     pub(crate) fn render_topbar(&self, fade: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
         let hide_icons = crate::app_state::topbar_icons_auto_hide() && !(self.topbar_hovered || self.pane_controls_hovered);
         let label = self
@@ -440,7 +446,7 @@ impl Gx {
             .child(div().absolute().top(px(38.)).left(gpui::px(fade.0)).w(gpui::px(fade.1)).h(px(22.)).bg(page_fade(180., 0.)))
             // History, the inbox, search and a new chat, beside the traffic lights; they
             // act on the chat pane with the keyboard.
-            .child(div().flex_1().min_w(gpui::px(if lights { LIGHTS_W } else { 8. }) + if tools { px(7. * 24. + 6. * 2. + 12.) } else { px(0.) }))
+            .child(self.titlebar_space(div().flex_1().h_full().min_w(gpui::px(if lights { LIGHTS_W } else { 8. }) + if tools { px(7. * 24. + 6. * 2. + 12.) } else { px(0.) })))
             .when(tools, |d| d.child(self.render_chat_tools(self.focused_chat_sidebar(cx), lights, hide_icons, cx)))
             // The workspace picker.
             .child(div().flex().flex_shrink().min_w_0().max_w_full().h_full().items_center()
@@ -448,6 +454,7 @@ impl Gx {
             .child(
                 div()
                     .flex_1()
+                    .h_full()
                     .min_w(px(160.))
                     .flex()
                     .justify_end()
@@ -456,6 +463,8 @@ impl Gx {
                     .pl_2()
                     .pr(px(12.))
                     .when(hide_icons, |d| d.opacity(0.))
+                    // The gap left of the buttons.
+                    .child(self.titlebar_space(div().flex_1().h_full()))
                     .child(self.topbar_icon("top-files", "icons/files.svg", self.workspace_pane_shown(&PaneKind::Files, cx), false).on_click(
                         cx.listener(|_, _, _, cx| {
                             cx.emit(shell::ShellEvent::TogglePane(PaneKind::Files));
