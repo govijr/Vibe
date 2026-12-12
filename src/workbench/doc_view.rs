@@ -34,7 +34,7 @@ impl Gx {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(rgb(INK)).child(file_name(&path).to_string()))
-                    .child(div().min_w_0().text_ellipsis().text_size(px(11.5)).text_color(rgb(FAINT)).child(path.clone()))
+                    .child(div().flex_1().min_w_0().one_line_ellipsis().text_size(px(11.5)).text_color(rgb(FAINT)).child(path.clone()))
                     .child(div().flex_none().text_size(px(11.)).text_color(rgb(MUTED)).child(if staged { "Staged" } else { "Working tree" })),
             );
         }

@@ -524,7 +524,7 @@ impl Gx {
         let actions = self.row_actions(&group, staged, &section_key, None, None, cx);
         let toggle_key = section_key.clone();
         div().id(ElementId::Name(format!("section-head-{staged}").into())).group(group)
-            .w_full().flex().items_center().gap_1().h(px(26.)).px_1p5().rounded_md()
+            .relative().w_full().flex().items_center().gap_1().h(px(26.)).px_1p5().rounded_md()
             .hover(|s| s.bg(rgb(HOVER_BG))).cursor_pointer().child(chevron(open))
             .child(div().flex_1().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(BODY))
                 .child(if staged { "Staged Changes" } else { "Changes" }))
@@ -551,9 +551,17 @@ impl Gx {
         let confirming = self.bench.confirm.as_deref() == Some(confirm_key);
         let discard_target = target.clone();
         let id = |name: &str| ElementId::Name(format!("{name}-{confirm_key}").into());
+        // Over the end of the row, left of the status column, so a hidden
+        // set doesn't take room from the names.
         let mut row = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right(px(32.))
+            .pl_1()
+            .rounded_md()
+            .bg(rgb(HOVER_BG))
             .flex()
-            .flex_none()
             .items_center()
             .opacity(if confirming { 1. } else { 0. })
             .group_hover(group.clone(), |s| s.opacity(1.));
@@ -618,6 +626,7 @@ impl Gx {
         div()
             .id(ElementId::Name(format!("cdir-{k}").into()))
             .group(group)
+            .relative()
             .w_full()
             .flex()
             .items_center()
@@ -652,6 +661,7 @@ impl Gx {
         div()
             .id(ElementId::Name(format!("cfile-{}", c.key()).into()))
             .group(group)
+            .relative()
             .w_full()
             .flex()
             .items_center()
@@ -675,7 +685,9 @@ impl Gx {
                     .whitespace_nowrap()
                     .child(
                         div()
-                            .flex_none()
+                            .flex_1()
+                            .min_w_0()
+                            .one_line_ellipsis()
                             .text_size(px(12.5))
                             .text_color(rgb(if deleted { MUTED } else { INK }))
                             .when(deleted, |d| d.line_through())
@@ -685,6 +697,7 @@ impl Gx {
                         d.child(
                             div()
                                 .flex()
+                                .flex_none()
                                 .gap_1()
                                 .font_family(crate::platform::MONO_FONT)
                                 .text_size(px(10.))
