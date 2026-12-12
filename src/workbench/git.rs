@@ -210,6 +210,37 @@ pub(super) fn read_diff(dir: &Directory, change: &Change) -> Vec<DiffLine> {
     parse_diff(&text)
 }
 
+/// A file's bytes as git has them: `spec` is `HEAD:path`, or `:path` for the index.
+fn git_blob(dir: &Directory, spec: &str) -> Option<Vec<u8>> {
+    if dir.host.is_some() {
+        return dir.remote(&format!("GIT_OPTIONAL_LOCKS=0 git show {}", crate::platform::quote_posix(spec)), None).ok();
+    }
+    let out = crate::platform::background_command("git")
+        .args(["show", spec])
+        .current_dir(&dir.path)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+/// An image change's two sides, like its diff: the last commit against the
+/// index when staged, or the index against the working tree when not.
+pub(super) fn read_diff_images(dir: &Directory, change: &Change) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let (head, index) = (format!("HEAD:{}", change.path), format!(":{}", change.path));
+    let old = match change.status {
+        '?' => None,
+        'A' if change.staged => None,
+        _ => git_blob(dir, if change.staged { &head } else { &index }),
+    };
+    let new = match change.status {
+        'D' => None,
+        _ if change.staged => git_blob(dir, &index),
+        _ => dir.read_file_preview(&change.path).ok(),
+    };
+    (old, new)
+}
+
 pub(crate) fn parse_diff(text: &str) -> Vec<DiffLine> {
     let mut out = Vec::new();
     let (mut old, mut new) = (0usize, 0usize);
