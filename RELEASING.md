@@ -206,7 +206,11 @@ Every package also includes the project’s MIT `LICENSE`.
 ## Local packaging
 
 `python3 packaging/package.py` builds the packages for the current OS into
-`target/packages` (Velopack's output in `target/packages/velopack`). It passes
+`target/packages` (Velopack's output in `target/packages/velopack`). On macOS
+it needs `dmgbuild` (`python3 -m pip install dmgbuild`), which lays out the
+DMG's drag-to-Applications window. The window's background is
+`packaging/dmg/background.png` (and `@2x`); edit `background.html` and run
+`packaging/dmg/render_background.sh` (needs Google Chrome) to regenerate it. It passes
 these to `vpk pack` and the DMG step when they are set:
 
 - macOS: `GX_MACOS_SIGN_APP_IDENTITY`, `GX_MACOS_NOTARY_PROFILE` (made with

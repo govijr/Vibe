@@ -219,15 +219,44 @@ def macos(binary, output, version, arch, legal, *, strip_symbols, with_updater=T
         packages.append(archive)
     report_size(app, arch)
     dmg = output / f"gx-{version}-macos-{arch}.dmg"
-    with tempfile.TemporaryDirectory(dir=output) as temp:
-        stage = Path(temp)
-        shutil.copytree(app, stage / "Vibe.app", symlinks=True)
-        (stage / "Applications").symlink_to("/Applications")
-        run("hdiutil", "create", "-ov", "-volname", "Vibe", "-srcfolder", stage, "-format", "UDZO", dmg)
+    build_dmg(app, dmg, icon, version)
     if with_updater:
         notarize_dmg(app, dmg)
     packages.append(dmg)
     return packages
+
+
+def build_dmg(app, dmg, icon, version):
+    """The drag-to-install DMG: Vibe.app, an arrow, then an Applications link.
+
+    hdiutil alone makes a plain folder window; the layout lives in the volume's
+    .DS_Store, which dmgbuild writes without scripting Finder (so it works in CI).
+    The background is packaging/dmg/background.png (and @2x), rendered from
+    background.html; the icon positions below must match it.
+    """
+    try:
+        import dmgbuild
+    except ImportError:
+        raise SystemExit("The macOS DMG needs dmgbuild: python3 -m pip install dmgbuild")
+    dmg.unlink(missing_ok=True)
+    dmgbuild.build_dmg(str(dmg), f"Vibe {version} Installer", settings={
+        "files": [str(app)],
+        "symlinks": {"Applications": "/Applications"},
+        "format": "UDZO",
+        "icon": str(icon),
+        "background": str(ROOT / "packaging/dmg/background.png"),
+        # The window's height includes its title bar, so the content is 640x400.
+        "window_rect": ((200, 120), (640, 433)),
+        "default_view": "icon-view",
+        "show_toolbar": False,
+        "show_status_bar": False,
+        "show_sidebar": False,
+        "show_tab_view": False,
+        "show_pathbar": False,
+        "icon_size": 112,
+        "text_size": 13,
+        "icon_locations": {app.name: (170, 215), "Applications": (470, 215)},
+    })
 
 
 def notarize_dmg(app, dmg):
