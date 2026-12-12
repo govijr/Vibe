@@ -145,6 +145,7 @@ impl Gx {
                 if workspace_changed && !self.save_before_workspace_change() { return; }
                 if workspace_changed {
                     self.workspace = PathBuf::from(&cwd);
+                    self.place = shell::workspace_label(&self.workspace, self.remote_host.as_ref());
                     self.reset_workbench();
                 }
                 self.restore_session = Some(id);
@@ -173,6 +174,7 @@ impl Gx {
         self.reset_for_agent(agent);
         if workspace_changed {
             self.workspace = PathBuf::from(&cwd);
+            self.place = shell::workspace_label(&self.workspace, self.remote_host.as_ref());
             self.reset_workbench();
             save_workspace(&self.workspace);
         } else {
@@ -492,6 +494,7 @@ impl Gx {
         self.wanted = session::Choice::load(&id, self.conv.agent.id());
         if workspace_changed {
             self.workspace = PathBuf::from(&cwd);
+            self.place = shell::workspace_label(&self.workspace, self.remote_host.as_ref());
             self.reset_workbench();
             save_workspace(&self.workspace);
         } else {
