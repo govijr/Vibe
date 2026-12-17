@@ -594,7 +594,7 @@ impl Gx {
         if let Some(side) = self.docks.resizing {
             let (x, y, pane_w, pane_h) = self.pane_rect(window);
             let (mx, my, z) = (f32::from(ev.position.x), f32::from(ev.position.y), self.zoom);
-            let side_min = if self.pane_kind == PaneKind::Editor { 120. } else { 240. };
+            let side_min = if self.pane_kind == PaneKind::Editor { (pane_w / z * 0.45).min(200.) } else { 240. };
             let side_max = if self.pane_kind == PaneKind::Editor { (pane_w / z * 0.45).max(side_min) }
                 else { (pane_w / z - 380.).max(side_min) };
             match side {
