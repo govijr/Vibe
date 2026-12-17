@@ -114,6 +114,7 @@ impl Gx {
             .items_center()
             .gap_1p5()
             .min_w_0()
+            .overflow_hidden()
             .h(px(26.))
             .px_2()
             .rounded_md()
@@ -170,15 +171,19 @@ impl Gx {
                     }))
                 })
         });
+        // Wraps Sync onto its own line when the branch button would get under ~55px for its name
+        // (the worktree badge needs 55px more); flex_1's zero basis would squeeze the name away first.
+        let basis = if b.linked_worktree == Some(true) { 165. } else { 110. };
         Some(
             div()
                 .flex_none()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .px_3()
                 .pb_2()
-                .child(div().relative().flex_1().min_w_0().flex().child(button).children(self.render_branch_menu(true, cx)))
+                .child(div().relative().flex_basis(px(basis)).flex_grow().flex_shrink().min_w_0().flex().child(button).children(self.render_branch_menu(true, cx)))
                 .children(sync_btn)
                 .into_any_element(),
         )

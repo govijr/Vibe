@@ -68,7 +68,8 @@ impl Render for Gx {
             (side == docks::Side::Left && self.bench.open).then_some(docks::Tool::Workbench)
         } else if host { self.tool_at(side) } else { None };
         let (left, right, bottom) = (at(docks::Side::Left), at(docks::Side::Right), at(docks::Side::Bottom));
-        let side_min = if editor_pane { 120. } else { 240. };
+        // Narrower than 200 and the Changes list has no room left for file names.
+        let side_min = if editor_pane { (pane_w / z * 0.45).min(200.) } else { 240. };
         let side_max = if editor_pane { (pane_w / z * 0.45).max(side_min) } else { (pane_w / z - 380.).max(side_min) };
         let default_w = browser::panel_width(pane_w) / z;
         // An editor with nothing open is just its file list; the workspace
